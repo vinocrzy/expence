@@ -8,7 +8,8 @@ import {
     MoreHorizontal, Home, Settings, CloudOff, RefreshCw, CloudUpload, FileDown,
     Users,
     ChartBar,
-    TrendingUp
+    TrendingUp,
+    ClipboardCheck
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useState, useCallback, useMemo, useEffect } from 'react';
@@ -107,6 +108,13 @@ export default function Navbar() {
                         className={`text-sm font-medium transition-colors hover:text-white ${pathname === '/transactions' ? 'text-white' : 'text-gray-400'}`}
                     >
                         Activity
+                    </Link>
+
+                    <Link 
+                        href="/daily" 
+                        className={`text-sm font-medium transition-colors hover:text-white ${pathname === '/daily' ? 'text-white' : 'text-gray-400'}`}
+                    >
+                        Daily Tally
                     </Link>
 
                     {/* Finances Dropdown (Simple Hover Group) */}
@@ -376,6 +384,13 @@ export default function Navbar() {
                                     <ArrowRightLeft className="h-5 w-5" />
                                 </div>
                                 <span className="text-base font-medium flex-1">All Activity</span>
+                                <div className="text-gray-500"><ChevronDown className="h-4 w-4 -rotate-90" /></div>
+                            </Link>
+                            <Link href="/daily" onClick={handleCloseMobileMenu} className="flex items-center gap-4 p-4 border-b border-white/5 active:bg-gray-800 transition-colors">
+                                <div className="w-8 h-8 rounded-lg bg-purple-500/20 flex items-center justify-center text-purple-400">
+                                    <ClipboardCheck className="h-5 w-5" />
+                                </div>
+                                <span className="text-base font-medium flex-1">Daily Tally</span>
                                 <div className="text-gray-500"><ChevronDown className="h-4 w-4 -rotate-90" /></div>
                             </Link>
                             <Link href="/settings/categories" onClick={handleCloseMobileMenu} className="flex items-center gap-4 p-4 active:bg-gray-800 transition-colors">
