@@ -6,6 +6,9 @@ import Navbar from '../../../components/Navbar';
 import NativeHeader from '../../../components/dashboard/NativeHeader';
 import PrepaymentModal from '../../../components/PrepaymentModal';
 import { loanService } from '../../../lib/localdb-services';
+import { buildEmiSchedule, computeLedgerPosition, getNextLedgerDue, isLedgerMode, summarizePayments } from '../../../lib/loan-math';
+import GoldLoanPanel from '../../../components/GoldLoanPanel';
+import LoanPaymentHistory from '../../../components/LoanPaymentHistory';
 import { 
     Calendar, Percent, Landmark, TrendingDown, ArrowRight, CheckCircle, Clock, AlertCircle, RefreshCw, Trash2 
 } from 'lucide-react';
@@ -42,7 +45,7 @@ export default function LoanDetailsPage({ params }: { params: Promise<{ id: stri
   // Transaction Modal State
   const [isTransactionModalOpen, setIsTransactionModalOpen] = useState(false);
   const [transactionInitialData, setTransactionInitialData] = useState<any>(null);
-  const [pendingPaymentUpdate, setPendingPaymentUpdate] = useState<{amount: number} | null>(null);
+  const [pendingPaymentUpdate, setPendingPaymentUpdate] = useState<{amount: number, date: string} | null>(null);
 
   useEffect(() => {
     fetchLoan();
@@ -52,11 +55,8 @@ export default function LoanDetailsPage({ params }: { params: Promise<{ id: stri
     try {
       const data = await loanService.getById(id);
       if (data) {
-          // Generate EMI schedule if missing
           const fullLoan: any = { ...data };
-          if (!fullLoan.emis || fullLoan.emis.length === 0) {
-              fullLoan.emis = generateEmiSchedule(data);
-          }
+          fullLoan.emis = isLedgerMode(data.repaymentMode) ? [] : buildEmiSchedule(data);
           setLoan(fullLoan);
       }
     } catch (e) {
@@ -66,40 +66,16 @@ export default function LoanDetailsPage({ params }: { params: Promise<{ id: stri
     }
   };
 
-  const generateEmiSchedule = (loan: any) => {
-      const emis = [];
-      const p = loan.principal;
-      const r = loan.interestRate / 12 / 100;
-      const n = loan.tenureMonths;
-      const emiAmount = loan.emiAmount || (p * r * Math.pow(1 + r, n)) / (Math.pow(1 + r, n) - 1);
-      
-      let outstanding = p;
-      const startDate = new Date(loan.startDate);
-
-      for (let i = 1; i <= n; i++) {
-        const interest = outstanding * r;
-        const principalComponent = emiAmount - interest;
-        const dueDate = new Date(startDate);
-        dueDate.setMonth(startDate.getMonth() + i);
-        
-        emis.push({
-            id: `emi_${i}`,
-            emiNumber: i,
-            dueDate: dueDate.toISOString(),
-            totalAmount: emiAmount,
-            principalComponent,
-            interestComponent: interest,
-            status: i <= ((loan.initialPaidEmis || 0) + (loan.paidEmis || 0)) ? 'PAID' : 'PENDING'
-        });
-        outstanding -= principalComponent;
+  const withErrors = async (fn: () => Promise<unknown>) => {
+      try {
+          await fn();
+          await fetchLoan();
+      } catch (e: any) {
+          alert(e?.message || 'Something went wrong');
       }
-      return emis;
   };
 
   const handlePayEmi = (emiNumber?: number) => {
-      // If payment for specific EMI, we can use that data, but LoanPaymentModal is generic for now.
-      // We can improve LoanPaymentModal to accept pre-filled amount later if needed.
-      // For now, it defaults to loan.emiAmount which is what we want.
       setPaymentModalOpen(true);
   };
   
@@ -110,31 +86,30 @@ export default function LoanDetailsPage({ params }: { params: Promise<{ id: stri
           // Open Transaction Modal
           setTransactionInitialData({
               amount: amount,
-              description: `EMI Payment for ${loan.name}`,
+              description: `${isLedgerMode(loan.repaymentMode) ? 'Loan Payment' : 'EMI Payment'} for ${loan.name}`,
               categoryId: '', 
               accountId: loan.linkedAccountId || '',
               date: date,
               type: 'EXPENSE'
           });
-          setPendingPaymentUpdate({ amount });
+          setPendingPaymentUpdate({ amount, date });
           setIsTransactionModalOpen(true);
       } else {
           // Just update loan
-          await loanService.recordPayment(loan.id, amount);
-          await fetchLoan();
+          await withErrors(() => loanService.recordPayment(loan.id, amount, { date }));
       }
   };
   
   const handleTransactionSuccess = async () => {
       if (pendingPaymentUpdate) {
-          await loanService.recordPayment(loan.id, pendingPaymentUpdate.amount);
-          await fetchLoan();
+          const { amount, date } = pendingPaymentUpdate;
           setPendingPaymentUpdate(null);
+          await withErrors(() => loanService.recordPayment(loan.id, amount, { date }));
       }
   };
 
   const handlePrepayment = async (data: any) => {
-      // await api.post(`/loans/${id}/prepay`, data);
+      await loanService.prepay(loan.id, data.amount, { date: data.date, strategy: data.strategy });
       await fetchLoan();
   };
 
@@ -159,24 +134,40 @@ export default function LoanDetailsPage({ params }: { params: Promise<{ id: stri
   }
 
   // Analytics logic
-  const totalPrincipalPaid = loan.emis.filter((e: any) => e.status === 'PAID')
-    .reduce((op: number, e: any) => op + Number(e.principalComponent), 0);
+  const ledgerMode = isLedgerMode(loan.repaymentMode);
+  const paymentSummary = summarizePayments(loan.payments);
+  const ledgerPos = ledgerMode ? computeLedgerPosition(loan, new Date()) : null;
+  const nextLedgerDue = ledgerMode ? getNextLedgerDue(loan) : null;
+  const outstandingNow = ledgerPos ? ledgerPos.principal : Number(loan.outstandingPrincipal);
+  const totalBorrowed = Number(loan.principal) + paymentSummary.drawn;
+  const progressPct = totalBorrowed > 0 ? Math.min(100, Math.max(0, ((totalBorrowed - outstandingNow) / totalBorrowed) * 100)) : 0;
+
+  const totalPrincipalPaid = ledgerMode
+    ? paymentSummary.principalPaid
+    : loan.emis.filter((e: any) => e.status === 'PAID')
+        .reduce((op: number, e: any) => op + Number(e.principalComponent), 0);
   
-  const totalInterestPaid = loan.emis.filter((e: any) => e.status === 'PAID')
-    .reduce((op: number, e: any) => op + Number(e.interestComponent), 0);
+  const totalInterestPaid = ledgerMode
+    ? paymentSummary.interestPaid
+    : loan.emis.filter((e: any) => e.status === 'PAID')
+        .reduce((op: number, e: any) => op + Number(e.interestComponent), 0);
     
-  // Projected Future Interest
-  const projectedInterest = loan.emis.filter((e: any) => e.status === 'PENDING')
-    .reduce((op: number, e: any) => op + Number(e.interestComponent), 0);
+  // Projected Future Interest (ledger loans: interest accrued so far and still unpaid)
+  const projectedInterest = ledgerPos
+    ? ledgerPos.accruedInterest
+    : loan.emis.filter((e: any) => e.status === 'PENDING')
+        .reduce((op: number, e: any) => op + Number(e.interestComponent), 0);
 
   const pieData = [
       { name: 'Principal Paid', value: totalPrincipalPaid, color: '#10B981' }, // Green
       { name: 'Interest Paid', value: totalInterestPaid, color: '#EF4444' },   // Red
-      { name: 'Remaining Principal', value: Number(loan.outstandingPrincipal), color: '#3B82F6' }, // Blue
-      { name: 'Projected Interest', value: projectedInterest, color: '#F59E0B' } // Orange
+      { name: 'Remaining Principal', value: outstandingNow, color: '#3B82F6' }, // Blue
+      { name: ledgerMode ? 'Accrued Interest' : 'Projected Interest', value: projectedInterest, color: '#F59E0B' } // Orange
   ];
 
   const nextEmi = loan.emis.find((e: any) => e.status === 'PENDING');
+  const paymentLabel = ledgerMode ? 'Make Payment' : 'Pay EMI';
+  const canAct = loan.status !== 'CLOSED';
   
   return (
     <div className="min-h-screen bg-black text-white font-sans selection:bg-purple-500 selection:text-white pb-32 md:pb-8">
@@ -206,6 +197,7 @@ export default function LoanDetailsPage({ params }: { params: Promise<{ id: stri
                     <Trash2 className="h-4 w-4" />
                     Delete
                 </button>
+                {canAct && !ledgerMode && (
                 <button 
                   onClick={() => setIsPrepaymentOpen(true)}
                   className="px-4 py-2 bg-gray-800 border border-gray-700 text-white rounded-xl hover:bg-gray-700 transition-colors font-medium flex items-center gap-2"
@@ -213,30 +205,37 @@ export default function LoanDetailsPage({ params }: { params: Promise<{ id: stri
                     <TrendingDown className="h-4 w-4 text-purple-400" />
                     Prepay
                 </button>
+                )}
+                {canAct && (
                 <button 
                   onClick={() => handlePayEmi()}
                   className="px-4 py-2 bg-purple-600 hover:bg-purple-500 text-white rounded-xl shadow-lg shadow-purple-500/25 transition-all font-bold flex items-center gap-2"
                 >
                     <CheckCircle className="h-4 w-4" />
-                    Pay EMI
+                    {paymentLabel}
                 </button>
+                )}
             </div>
         </div>
 
         {/* Mobile Actions (Visible only on mobile) */}
         <div className="grid grid-cols-3 gap-3 mb-6 md:hidden">
+             {canAct && (
              <button 
                   onClick={() => handlePayEmi()}
                   className="col-span-3 py-3 bg-purple-600 text-white rounded-2xl font-bold shadow-lg shadow-purple-500/25 flex items-center justify-center gap-2"
             >
-                <CheckCircle className="h-5 w-5" /> Pay EMI
+                <CheckCircle className="h-5 w-5" /> {paymentLabel}
             </button>
+            )}
+            {canAct && !ledgerMode && (
             <button 
                   onClick={() => setIsPrepaymentOpen(true)}
                   className="py-3 bg-[#1c1c1e] border border-white/10 text-white rounded-2xl font-medium flex flex-col items-center justify-center gap-1 text-xs"
             >
                 <TrendingDown className="h-5 w-5 text-purple-400" /> Prepay
             </button>
+            )}
              <button 
                   onClick={handleDelete}
                   className="py-3 bg-[#1c1c1e] border border-white/10 text-red-400 rounded-2xl font-medium flex flex-col items-center justify-center gap-1 text-xs"
@@ -254,23 +253,34 @@ export default function LoanDetailsPage({ params }: { params: Promise<{ id: stri
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4 md:gap-6 mb-8">
             <div className="bg-[#1c1c1e] border border-white/5 p-6 rounded-3xl shadow-lg">
                 <div className="text-gray-400 text-sm font-medium mb-1">Outstanding Balance</div>
-                <div className="text-2xl font-bold text-white">₹ {Number(loan.outstandingPrincipal).toLocaleString()}</div>
+                <div className="text-2xl font-bold text-white font-mono">₹ {outstandingNow.toLocaleString()}</div>
                 <div className="text-xs text-gray-500 mt-2">
-                    of ₹ {Number(loan.principal).toLocaleString()} Principal
+                    {ledgerPos && ledgerPos.accruedInterest > 0
+                        ? `+ ₹ ${ledgerPos.accruedInterest.toLocaleString()} accrued interest = ₹ ${ledgerPos.totalDue.toLocaleString()} due`
+                        : `of ₹ ${totalBorrowed.toLocaleString()} Principal`}
                 </div>
             </div>
              <div className="bg-[#1c1c1e] border border-white/5 p-6 rounded-3xl shadow-lg">
                 <div className="text-gray-400 text-sm font-medium mb-1">Interest Rate</div>
                 <div className="text-2xl font-bold text-white mb-2">{loan.interestRate}%</div>
                 <div className="inline-block bg-purple-500/10 text-purple-400 text-xs px-2 py-1 rounded-md font-medium border border-purple-500/20">
-                    {loan.interestType}
+                    {loan.repaymentMode && loan.repaymentMode !== 'EMI' ? loan.repaymentMode.replace('_', ' ') : loan.interestType}
                 </div>
             </div>
              <div className="bg-[#1c1c1e] border border-white/5 p-6 rounded-3xl shadow-lg">
-                <div className="text-gray-400 text-sm font-medium mb-1">Next EMI</div>
-                {nextEmi ? (
+                <div className="text-gray-400 text-sm font-medium mb-1">
+                    {ledgerMode ? (nextLedgerDue?.kind === 'INTEREST' ? 'Next Interest' : 'Due at Maturity') : 'Next EMI'}
+                </div>
+                {ledgerMode && nextLedgerDue ? (
                      <>
-                        <div className="text-2xl font-bold text-white">₹ {Number(nextEmi.totalAmount).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</div>
+                        <div className="text-2xl font-bold text-white font-mono">₹ {nextLedgerDue.amount.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</div>
+                        <div className={`text-xs mt-2 flex items-center gap-1 font-medium ${nextLedgerDue.overdue ? 'text-red-400' : 'text-orange-400'}`}>
+                            <Clock className="h-3 w-3" /> {nextLedgerDue.overdue ? 'Overdue since' : 'Due'} {new Date(nextLedgerDue.date).toLocaleDateString()}
+                        </div>
+                     </>
+                ) : !ledgerMode && nextEmi ? (
+                     <>
+                        <div className="text-2xl font-bold text-white font-mono">₹ {Number(nextEmi.totalAmount).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</div>
                         <div className="text-xs text-orange-400 mt-2 flex items-center gap-1 font-medium">
                             <Clock className="h-3 w-3" /> Due {new Date(nextEmi.dueDate).toLocaleDateString()}
                         </div>
@@ -284,16 +294,25 @@ export default function LoanDetailsPage({ params }: { params: Promise<{ id: stri
              <div className="bg-[#1c1c1e] border border-white/5 p-6 rounded-3xl shadow-lg">
                 <div className="text-gray-400 text-sm font-medium mb-1">Progress</div>
                 <div className="text-2xl font-bold text-white">
-                    {Math.round(((Number(loan.principal) - Number(loan.outstandingPrincipal)) / Number(loan.principal)) * 100)}%
+                    {Math.round(progressPct)}%
                 </div>
                 <div className="h-2 bg-gray-700 rounded-full mt-3 overflow-hidden">
                     <div 
                         className="h-full bg-gradient-to-r from-blue-500 to-green-500" 
-                        style={{ width: `${((Number(loan.principal) - Number(loan.outstandingPrincipal)) / Number(loan.principal)) * 100}%` }}
+                        style={{ width: `${progressPct}%` }}
                     ></div>
                 </div>
             </div>
         </div>
+
+        {loan.goldDetails && (
+            <GoldLoanPanel
+                loan={loan}
+                onUpdateRate={(rate) => withErrors(() => loanService.updateGoldRate(loan.id, rate)) as Promise<void>}
+                onRelease={(ids) => withErrors(() => loanService.releaseItems(loan.id, ids)) as Promise<void>}
+                onDraw={(amount) => withErrors(() => loanService.draw(loan.id, amount)) as Promise<void>}
+            />
+        )}
         
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-8 mb-8">
             {/* Chart */}
@@ -329,7 +348,8 @@ export default function LoanDetailsPage({ params }: { params: Promise<{ id: stri
             
             {/* Recent Prepayments */}
             <div className="lg:col-span-2 bg-gray-800 border border-gray-700/50 p-6 rounded-2xl shadow-lg">
-                <h3 className="text-lg font-bold text-white mb-4">Loan Timeline & Schedule</h3>
+                <h3 className="text-lg font-bold text-white mb-4">{ledgerMode ? 'Payment History' : 'Loan Timeline & Schedule'}</h3>
+                {ledgerMode && <LoanPaymentHistory payments={loan.payments || []} />}
                 <div className="space-y-3">
                     {loan.emis.map((emi: any) => {
                         const isNext = emi.id === nextEmi?.id;
@@ -416,6 +436,12 @@ export default function LoanDetailsPage({ params }: { params: Promise<{ id: stri
                         );
                     })}
                 </div>
+                {!ledgerMode && (loan.payments?.length ?? 0) > 0 && (
+                    <div className="mt-8">
+                        <h4 className="text-sm font-bold text-gray-300 mb-3">Payment History</h4>
+                        <LoanPaymentHistory payments={loan.payments} />
+                    </div>
+                )}
             </div>
         </div>
 
@@ -431,6 +457,8 @@ export default function LoanDetailsPage({ params }: { params: Promise<{ id: stri
             onClose={() => setPaymentModalOpen(false)}
             loan={loan}
             onPayment={handlePayment}
+            title={paymentLabel}
+            defaultAmount={ledgerMode ? nextLedgerDue?.amount : undefined}
         />
         
         {isTransactionModalOpen && (

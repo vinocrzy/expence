@@ -37,7 +37,7 @@ export default function PrepaymentModal({ isOpen, onClose, onSubmit, maxAmount }
       onClose();
     } catch (err: any) {
       console.error(err);
-      setError(err.response?.data?.error || 'Failed to process prepayment');
+      setError(err.response?.data?.error || err.message || 'Failed to process prepayment');
     } finally {
       setLoading(false);
     }

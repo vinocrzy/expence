@@ -9,18 +9,22 @@ interface LoanPaymentModalProps {
   onClose: () => void;
   loan: Loan | null;
   onPayment: (amount: number, recordTransaction: boolean, date: string) => void;
+  /** Overrides the pre-filled amount (defaults to the loan's EMI) */
+  defaultAmount?: number;
+  title?: string;
 }
 
-export default function LoanPaymentModal({ isOpen, onClose, loan, onPayment }: LoanPaymentModalProps) {
+export default function LoanPaymentModal({ isOpen, onClose, loan, onPayment, defaultAmount, title = 'Pay EMI' }: LoanPaymentModalProps) {
   const [amount, setAmount] = useState('');
   const [date, setDate] = useState(new Date().toISOString().split('T')[0]);
 
   useEffect(() => {
     if (isOpen && loan) {
-      setAmount(loan.emiAmount?.toString() || '');
+      const initial = defaultAmount ?? loan.emiAmount;
+      setAmount(initial ? String(initial) : '');
       setDate(new Date().toISOString().split('T')[0]);
     }
-  }, [isOpen, loan]);
+  }, [isOpen, loan, defaultAmount]);
 
   if (!isOpen || !loan) return null;
 
@@ -29,7 +33,7 @@ export default function LoanPaymentModal({ isOpen, onClose, loan, onPayment }: L
       <div className="bg-gray-800 border border-gray-700 rounded-2xl w-full max-w-md shadow-xl">
         <div className="flex items-center justify-between p-6 border-b border-gray-700/50">
           <div>
-            <h2 className="text-xl font-bold text-white">Pay EMI</h2>
+            <h2 className="text-xl font-bold text-white">{title}</h2>
             <p className="text-sm text-gray-400">{loan.name}</p>
           </div>
           <button onClick={onClose} className="text-gray-400 hover:text-white transition-colors">

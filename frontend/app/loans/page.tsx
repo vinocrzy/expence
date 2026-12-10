@@ -5,6 +5,7 @@ import Navbar from '../../components/Navbar';
 import NativeHeader from '../../components/dashboard/NativeHeader';
 import LoanModal from '../../components/LoanModal';
 import { useLoans, useAccounts } from '../../hooks/useLocalData';
+import { computeLedgerPosition, getGoldSnapshot, getNextLedgerDue, isLedgerMode } from '../../lib/loan-math';
 import { Plus, Percent, Calendar, Landmark, ChevronRight } from 'lucide-react';
 import Link from 'next/link';
 import { motion } from 'framer-motion';
@@ -49,7 +50,11 @@ export default function LoansPage() {
         ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
                 {loans.map((loan, index) => {
-                    const progress = loan.principal > 0 ? ((loan.principal - loan.outstandingPrincipal) / loan.principal) * 100 : 0;
+                    const ledger = isLedgerMode(loan.repaymentMode);
+                    const goldSnap = loan.goldDetails && loan.status !== 'CLOSED' ? getGoldSnapshot(loan) : null;
+                    const outstanding = ledger ? computeLedgerPosition(loan, new Date()).principal : loan.outstandingPrincipal;
+                    const progress = loan.principal > 0 ? Math.max(0, Math.min(100, ((loan.principal - outstanding) / loan.principal) * 100)) : 0;
+                    const nextDue = ledger ? getNextLedgerDue(loan) : null;
                     
                     return (
                         <motion.div 
@@ -72,6 +77,16 @@ export default function LoansPage() {
                                                     <span className="bg-gray-800 px-2 py-0.5 rounded text-xs">{loan.lender}</span>
                                                     <span>•</span>
                                                     <span>{loan.type}</span>
+                                                    {goldSnap && (
+                                                        <span className={clsx(
+                                                            'px-2 py-0.5 rounded text-xs font-bold',
+                                                            goldSnap.risk === 'SAFE' && 'bg-emerald-500/10 text-emerald-400',
+                                                            goldSnap.risk === 'WARNING' && 'bg-amber-500/10 text-amber-400',
+                                                            goldSnap.risk === 'BREACH' && 'bg-red-500/10 text-red-400'
+                                                        )}>
+                                                            LTV {goldSnap.ltvPercent}%
+                                                        </span>
+                                                    )}
                                                 </div>
                                             </div>
                                             <div className="bg-gray-800/80 px-3 py-1.5 rounded-full text-xs font-bold text-gray-300 border border-gray-700/50">
@@ -82,7 +97,7 @@ export default function LoansPage() {
                                         <div className="mb-6">
                                             <div className="flex justify-between items-end mb-2">
                                                 <span className="text-3xl font-bold text-white tracking-tight">
-                                                    ₹{Number(loan.outstandingPrincipal).toLocaleString()}
+                                                    ₹{Number(outstanding).toLocaleString()}
                                                 </span>
                                             </div>
                                             <div className="text-sm text-gray-500 mb-3 flex justify-between">
@@ -105,8 +120,12 @@ export default function LoansPage() {
 
                                     <div className="relative z-10 bg-gray-900/50 rounded-2xl p-4 flex items-center justify-between border border-white/5">
                                         <div>
-                                            <div className="text-xs text-gray-500 uppercase font-bold tracking-wider mb-1">Monthly EMI</div>
-                                            <div className="text-lg font-bold text-white">₹{Number(loan.emiAmount).toLocaleString()}</div>
+                                            <div className="text-xs text-gray-500 uppercase font-bold tracking-wider mb-1">
+                                                {ledger ? (nextDue?.kind === 'INTEREST' ? 'Next Interest' : 'Due at Maturity') : 'Monthly EMI'}
+                                            </div>
+                                            <div className="text-lg font-bold text-white font-mono">
+                                                ₹{Number(ledger ? nextDue?.amount ?? 0 : loan.emiAmount).toLocaleString()}
+                                            </div>
                                         </div>
                                         <div className="h-8 w-[1px] bg-gray-700" />
                                         <div className="text-right">

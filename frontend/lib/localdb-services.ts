@@ -22,6 +22,7 @@ import type {
   Transaction,
   CreditCard,
   Loan,
+  LoanPayment,
   Budget,
   Household,
   SharedTransaction,
@@ -33,6 +34,19 @@ import type {
   SalaryCycleSettings,
 } from './db-types';
 import { buildInitialEnvelopeConfig, applyRollover, calculateEnvelopeState, getBudgetPeriodWindow } from './budget-engine';
+import {
+  addMonths,
+  allocateEmiPayment,
+  allocateLedgerPayment,
+  calculateEmi,
+  calculateGoldValue,
+  calculateLtvPercent,
+  computeLedgerPosition,
+  isLedgerMode,
+  remainingEmiMonths,
+  round2,
+  toDayNumber,
+} from './loan-math';
 
 // Helper to generate IDs
 const generateId = () => uuidv4();
@@ -822,20 +836,18 @@ export const loanService = {
     const now = new Date().toISOString();
     const id = generateId();
     
-    // Calculate EMI if not provided
-    let emiAmount = data.emiAmount;
-    if (!emiAmount && data.principal && data.interestRate && data.tenureMonths) {
-        // Simple EMI calculation
-        const p = data.principal;
-        const r = data.interestRate / 12 / 100;
-        const n = data.tenureMonths;
-        emiAmount = (p * r * Math.pow(1 + r, n)) / (Math.pow(1 + r, n) - 1);
-        emiAmount = Math.round(emiAmount * 100) / 100;
+    const repaymentMode = data.repaymentMode ?? 'EMI';
+    const ledgerMode = isLedgerMode(repaymentMode);
+
+    // Calculate EMI if not provided (EMI mode only)
+    let emiAmount = ledgerMode ? undefined : data.emiAmount;
+    if (!ledgerMode && !emiAmount && data.principal && data.tenureMonths) {
+        emiAmount = calculateEmi(data.principal, data.interestRate || 0, data.tenureMonths);
     }
 
     // Calculate outstanding principal if initial EMIs are paid
     let outstandingPrincipal = data.outstandingPrincipal ?? data.principal;
-    if (data.initialPaidEmis && data.initialPaidEmis > 0 && emiAmount) {
+    if (!ledgerMode && data.initialPaidEmis && data.initialPaidEmis > 0 && emiAmount) {
         let balance = data.principal;
         const r = data.interestRate / 12 / 100;
         
@@ -844,24 +856,31 @@ export const loanService = {
             const principalComponent = emiAmount - interest;
             balance -= principalComponent;
         }
-        outstandingPrincipal = Math.max(0, Math.round(balance * 100) / 100);
+        outstandingPrincipal = Math.max(0, round2(balance));
     }
+
+    const startDate = typeof data.startDate === 'string' ? data.startDate : (data.startDate as any) instanceof Date ? (data.startDate as any).toISOString() : undefined;
 
     const loan: Loan = {
        ...data,
        id,
        householdId,
-       outstandingPrincipal, // Use calculated or provided outstanding
+       repaymentMode,
+       outstandingPrincipal: ledgerMode ? data.principal : outstandingPrincipal,
        status: data.status ?? 'ACTIVE',
        emiAmount,
+       initialPaidEmis: ledgerMode ? 0 : data.initialPaidEmis,
+       maturityDate: ledgerMode && startDate ? addMonths(startDate, data.tenureMonths).toISOString() : data.maturityDate,
+       payments: data.payments ?? [],
        createdAt: now,
        updatedAt: now,
-       startDate: typeof data.startDate === 'string' ? data.startDate : (data.startDate as any) instanceof Date ? (data.startDate as any).toISOString() : undefined
-    } as Loan;
+       startDate: startDate as string,
+    };
     const docToSave = { ...loan, _id: id };
     const response = await loansDB.put(docToSave);
     return { ...loan, _rev: response.rev };
   },
+
 
   async update(id: string, data: Partial<Loan>): Promise<Loan> {
      const doc = await loansDB.get(id) as any;
@@ -884,27 +903,166 @@ export const loanService = {
   },
   
   calculateEMI(principal: number, annualRate: number, tenureMonths: number): number {
-    const monthlyRate = annualRate / 12 / 100;
-    if (monthlyRate === 0) return principal / tenureMonths;
-    const emi = principal * monthlyRate * Math.pow(1 + monthlyRate, tenureMonths) / 
-                (Math.pow(1 + monthlyRate, tenureMonths) - 1);
-    return Math.round(emi * 100) / 100;
+    return calculateEmi(principal, annualRate, tenureMonths);
   },
 
-  async recordPayment(id: string, amount: number): Promise<void> {
+  /** Appends a ledger entry and recomputes the loan balance/status from it. */
+  async _applyEntry(
+    loan: Loan,
+    entry: Omit<LoanPayment, 'id'>,
+    extra: Partial<Loan> = {}
+  ): Promise<Loan> {
+    const payments = [...(loan.payments || []), { ...entry, id: generateId() }];
+    const next: Loan = { ...loan, ...extra, payments };
+
+    let outstanding = round2(Math.max(0, loan.outstandingPrincipal - entry.principalPaid));
+    let closed = outstanding <= 0.005;
+    if (isLedgerMode(loan.repaymentMode)) {
+      const pos = computeLedgerPosition(next, entry.date);
+      outstanding = pos.principal;
+      closed = pos.principal <= 0.005 && pos.accruedInterest <= 0.005;
+    }
+
+    const patch: Partial<Loan> = {
+      ...extra,
+      payments,
+      outstandingPrincipal: closed ? 0 : outstanding,
+      status: closed ? 'CLOSED' : loan.status || 'ACTIVE',
+    };
+    if (closed && loan.goldDetails) {
+      patch.goldDetails = { ...(extra.goldDetails || loan.goldDetails), pledgeStatus: 'RELEASED' };
+    }
+    return this.update(loan.id, patch);
+  },
+
+  _assertNotBackdated(loan: Loan, date: string) {
+    const last = (loan.payments || []).reduce((max, p) => Math.max(max, toDayNumber(p.date)), toDayNumber(loan.startDate));
+    if (toDayNumber(date) < last) {
+      throw new Error('Date cannot be earlier than the last recorded entry for this loan');
+    }
+  },
+
+  /**
+   * Records a regular payment. EMI loans split it into interest + principal and count one EMI;
+   * ledger loans (bullet / yearly interest / overdraft) clear accrued interest first, then principal.
+   */
+  async recordPayment(
+    id: string,
+    amount: number,
+    options: { date?: string; note?: string } = {}
+  ): Promise<Loan> {
     const loan = await this.getById(id);
     if (!loan) throw new Error('Loan not found');
+    if (!(amount > 0)) throw new Error('Payment amount must be greater than zero');
 
-    const updatedOutstanding = (loan.outstandingPrincipal || 0) - amount;
-    // Check if fully paid? Optionally update status.
-    const newStatus = updatedOutstanding <= 0 ? 'CLOSED' : loan.status || 'ACTIVE';
-    
-    const normalizedPaidEmis = (loan.paidEmis || 0) + 1;
+    const date = options.date || new Date().toISOString();
+    this._assertNotBackdated(loan, date);
 
-    await this.update(id, {
-        outstandingPrincipal: Math.max(0, updatedOutstanding),
-        paidEmis: normalizedPaidEmis,
-        status: newStatus
+    if (isLedgerMode(loan.repaymentMode)) {
+      const alloc = allocateLedgerPayment(loan, amount, date);
+      if (alloc.applied <= 0) throw new Error('Nothing is due on this loan for the selected date');
+      return this._applyEntry(loan, {
+        date, kind: 'PAYMENT', amount: alloc.applied,
+        principalPaid: alloc.principal, interestPaid: alloc.interest, note: options.note,
+      });
+    }
+
+    const alloc = allocateEmiPayment(loan.outstandingPrincipal || 0, loan.interestRate, amount);
+    // Absorb sub-rupee rounding residue so the final EMI closes the loan
+    if (loan.outstandingPrincipal - alloc.principal < 1) alloc.principal = loan.outstandingPrincipal;
+    return this._applyEntry(
+      loan,
+      {
+        date, kind: 'EMI', amount: round2(alloc.interest + alloc.principal),
+        principalPaid: alloc.principal, interestPaid: alloc.interest, note: options.note,
+      },
+      { paidEmis: (loan.paidEmis || 0) + 1 }
+    );
+  },
+
+  /** Pays only principal. For EMI loans the strategy decides whether the tenure or the EMI shrinks. */
+  async prepay(
+    id: string,
+    amount: number,
+    options: { date?: string; strategy?: 'REDUCE_TENURE' | 'REDUCE_EMI' } = {}
+  ): Promise<Loan> {
+    const loan = await this.getById(id);
+    if (!loan) throw new Error('Loan not found');
+    if (isLedgerMode(loan.repaymentMode)) return this.recordPayment(id, amount, { date: options.date });
+
+    const date = options.date || new Date().toISOString();
+    this._assertNotBackdated(loan, date);
+    const principal = round2(Math.min(amount, loan.outstandingPrincipal));
+    if (!(principal > 0)) throw new Error('Prepayment amount must be greater than zero');
+
+    const remainingBalance = loan.outstandingPrincipal - principal;
+    const extra: Partial<Loan> = {};
+    if (options.strategy === 'REDUCE_EMI' && remainingBalance > 0) {
+      const months = remainingEmiMonths(loan);
+      if (months > 0) extra.emiAmount = calculateEmi(remainingBalance, loan.interestRate, months);
+    }
+    return this._applyEntry(
+      loan,
+      { date, kind: 'PREPAYMENT', amount: principal, principalPaid: principal, interestPaid: 0 },
+      extra
+    );
+  },
+
+  /** Overdraft gold loans: draw more cash against the sanctioned limit. */
+  async draw(id: string, amount: number, date: string = new Date().toISOString()): Promise<Loan> {
+    const loan = await this.getById(id);
+    if (!loan) throw new Error('Loan not found');
+    if (loan.repaymentMode !== 'OVERDRAFT') throw new Error('Only overdraft loans allow additional draws');
+    if (!(amount > 0)) throw new Error('Draw amount must be greater than zero');
+    this._assertNotBackdated(loan, date);
+
+    const limit = loan.goldDetails?.overdraftLimit ?? Infinity;
+    const pos = computeLedgerPosition(loan, date);
+    if (pos.principal + amount > limit) throw new Error('Draw exceeds the sanctioned overdraft limit');
+    if (loan.goldDetails) {
+      const goldValue = calculateGoldValue(loan.goldDetails.items, loan.goldDetails.ratePerGram24K);
+      if (calculateLtvPercent(pos.totalDue + amount, goldValue) > loan.goldDetails.ltvCapPercent) {
+        throw new Error('Draw would push the LTV above the lender cap for the gold currently pledged');
+      }
+    }
+
+    return this._applyEntry(loan, { date, kind: 'DRAW', amount, principalPaid: -amount, interestPaid: 0 });
+  },
+
+  /** Stores a new gold rate (INR/gram, 24K) and keeps the history. */
+  async updateGoldRate(id: string, ratePerGram24K: number, date: string = new Date().toISOString()): Promise<Loan> {
+    const loan = await this.getById(id);
+    if (!loan?.goldDetails) throw new Error('Gold loan not found');
+    if (!(ratePerGram24K > 0)) throw new Error('Gold rate must be greater than zero');
+    const gold = loan.goldDetails;
+    return this.update(id, {
+      goldDetails: {
+        ...gold,
+        ratePerGram24K,
+        rateUpdatedAt: date,
+        rateHistory: [...(gold.rateHistory || []), { date, ratePerGram24K }].slice(-60),
+      },
+    });
+  },
+
+  /** Returns pledged items to the borrower; blocked if the remaining gold would breach the LTV cap. */
+  async releaseItems(id: string, itemIds: string[]): Promise<Loan> {
+    const loan = await this.getById(id);
+    if (!loan?.goldDetails) throw new Error('Gold loan not found');
+    const gold = loan.goldDetails;
+    const items = gold.items.map(i => (itemIds.includes(i.id) ? { ...i, released: true } : i));
+
+    const remainingValue = calculateGoldValue(items, gold.ratePerGram24K);
+    const pos = isLedgerMode(loan.repaymentMode)
+      ? computeLedgerPosition(loan, new Date()).totalDue
+      : loan.outstandingPrincipal;
+    if (items.some(i => !i.released) && calculateLtvPercent(pos, remainingValue) > gold.ltvCapPercent) {
+      throw new Error('Releasing these items would push the LTV above the lender cap. Repay part of the loan first.');
+    }
+
+    const allReleased = items.every(i => i.released);
+    return this.update(id, {
+      goldDetails: { ...gold, items, pledgeStatus: allReleased ? 'RELEASED' : 'PART_RELEASED' },
     });
   },
 };

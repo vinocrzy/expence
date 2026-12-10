@@ -88,10 +88,13 @@ interface Loan {
   emiAmount: number;           // Calculated client-side via financial-math.ts
   startDate: string;
   householdId: string;
+  repaymentMode?: 'EMI' | 'BULLET' | 'YEARLY_INTEREST' | 'OVERDRAFT'; // non-EMI modes use the daily-accrual ledger
+  payments?: LoanPayment[];    // Ledger embedded in the loan doc (interest/principal split per entry)
+  goldDetails?: GoldLoanDetails; // type 'GOLD': pledged items, 24K rate/gram, LTV cap, overdraft limit
+  fees?: { processingFee?: number; gst?: number; otherCharges?: number };
 }
 ```
-
-### Budget
+All loan maths (EMI, schedules, accrued interest, gold value, LTV, margin-call rate, APR) lives in `frontend/lib/loan-math.ts` — do not re-implement it in components.
 ```typescript
 interface Budget {
   id: string;
@@ -165,7 +168,11 @@ loanService.create(data)           // Calculates EMI via financial-math.ts
 loanService.update(id, data)
 loanService.delete(id)
 loanService.getAll(householdId)
-loanService.recordPayment(loanId, amount)  // Updates outstandingPrincipal
+loanService.recordPayment(loanId, amount, { date?, note? })  // Splits interest/principal, appends to payments[]
+loanService.prepay(loanId, amount, { date?, strategy? })     // Principal-only; REDUCE_TENURE | REDUCE_EMI
+loanService.draw(loanId, amount, date?)                      // OVERDRAFT gold loans only
+loanService.updateGoldRate(loanId, ratePerGram24K, date?)
+loanService.releaseItems(loanId, itemIds)                    // Blocked if remaining gold breaches the LTV cap
 ```
 
 ### budgetService

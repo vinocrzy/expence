@@ -80,6 +80,65 @@ export interface CreditCard {
   _rev?: string;
 }
 
+/**
+ * EMI: reducing-balance monthly instalments.
+ * BULLET: principal + interest paid at maturity.
+ * YEARLY_INTEREST: interest paid every year, principal at maturity.
+ * OVERDRAFT: revolving limit against gold; interest only on the drawn balance.
+ */
+export type LoanRepaymentMode = 'EMI' | 'BULLET' | 'YEARLY_INTEREST' | 'OVERDRAFT';
+
+export type LoanPaymentKind = 'EMI' | 'PAYMENT' | 'PREPAYMENT' | 'DRAW' | 'CLOSURE';
+
+/** A single ledger entry stored on the Loan document. */
+export interface LoanPayment {
+  id: string;
+  date: string;
+  kind: LoanPaymentKind;
+  /** Cash amount moved (for DRAW this is the amount drawn). */
+  amount: number;
+  /** Portion that reduced the principal (negative for DRAW). */
+  principalPaid: number;
+  interestPaid: number;
+  note?: string;
+}
+
+export interface GoldItem {
+  id: string;
+  description: string;
+  grossWeightGrams?: number;
+  netWeightGrams: number;
+  karat: number;
+  /** True once the item has been returned to the borrower (part-release). */
+  released?: boolean;
+}
+
+export interface GoldRateEntry {
+  date: string;
+  /** INR per gram of 24K gold */
+  ratePerGram24K: number;
+}
+
+export interface GoldLoanDetails {
+  items: GoldItem[];
+  /** Latest INR/gram (24K) rate used for valuation */
+  ratePerGram24K: number;
+  rateUpdatedAt: string;
+  rateHistory?: GoldRateEntry[];
+  /** Maximum LTV (%) the lender allows; breaching it risks auction */
+  ltvCapPercent: number;
+  /** Sanctioned limit for OVERDRAFT mode */
+  overdraftLimit?: number;
+  pledgeStatus?: 'PLEDGED' | 'PART_RELEASED' | 'RELEASED' | 'AUCTIONED';
+  branch?: string;
+}
+
+export interface LoanFees {
+  processingFee?: number;
+  gst?: number;
+  otherCharges?: number;
+}
+
 export interface Loan {
   id: string;
   name: string;
@@ -94,6 +153,11 @@ export interface Loan {
   emiAmount?: number;
   outstandingPrincipal: number;
   status?: 'ACTIVE' | 'CLOSED';
+  repaymentMode?: LoanRepaymentMode;
+  maturityDate?: string;
+  fees?: LoanFees;
+  payments?: LoanPayment[];
+  goldDetails?: GoldLoanDetails;
   linkedAccountId?: string;
   isArchived?: boolean;
   householdId: string;

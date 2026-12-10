@@ -1,5 +1,6 @@
 
 import { Account, CreditCard, Loan, Transaction, Budget } from './db-types';
+import { calculatePledgedGoldValue } from './loan-math';
 
 /**
  * Calculates the total balance of all liquid accounts (Bank, Cash, etc.)
@@ -35,7 +36,7 @@ export function calculateTotalLoanOutstanding(loans: Loan[]): number {
 
 /**
  * Calculates Net Worth.
- * Formula: (Liquid Cash + Investments) - (Credit Card Debt + Loan Outstanding)
+ * Formula: (Liquid Cash + Investments + Pledged Gold) - (Credit Card Debt + Loan Outstanding)
  * @param investmentsTotal Current value of investments (sum of investment txns or current value if tracked)
  */
 export function calculateNetWorth(
@@ -47,8 +48,9 @@ export function calculateNetWorth(
     const cash = calculateTotalLiquidCash(accounts);
     const ccDebt = calculateTotalCreditCardDebt(creditCards);
     const loanDebt = calculateTotalLoanOutstanding(loans);
+    const pledgedGold = calculatePledgedGoldValue(loans);
     
-    return (cash + investmentsTotal) - (ccDebt + loanDebt);
+    return (cash + investmentsTotal + pledgedGold) - (ccDebt + loanDebt);
 }
 
 /**
