@@ -6,6 +6,7 @@ import { Plus, Trash2, Wand2, CheckCircle2, ArrowDownLeft, ArrowUpRight, ArrowRi
 import clsx from 'clsx';
 import type { Category } from '@/lib/db-types';
 import ProgressRing from './ProgressRing';
+import { usePiggyWithdrawalGuard } from '@/components/piggy/PiggyWithdrawalGuard';
 import {
   type AccountTally,
   type TallyAccount,
@@ -57,6 +58,7 @@ export default function TallyPanel({
   const [tagInput, setTagInput] = useState('');
   const [error, setError] = useState('');
   const amountRef = useRef<HTMLInputElement>(null);
+  const { confirmWithdrawal: confirmPiggyWithdrawal, guardElement: piggyGuardElement } = usePiggyWithdrawalGuard('tally');
 
   const accountMap = useMemo(() => Object.fromEntries(accounts.map(a => [a.id, a])), [accounts]);
   const activeTally = tallies.find(t => t.accountId === activeAccountId);
@@ -123,7 +125,7 @@ export default function TallyPanel({
     return tagSuggestions.filter(t => !tags.includes(t) && (!q || t.toLowerCase().includes(q))).slice(0, 8);
   }, [tagSuggestions, tags, tagInput]);
 
-  const handleAdd = () => {
+  const handleAdd = async () => {
     const value = parseAmount(amount);
     if (!activeAccountId) return setError('Pick an account first');
     if (value === undefined || value <= 0) return setError('Enter an amount greater than 0');
@@ -135,6 +137,8 @@ export default function TallyPanel({
 
     const transferTarget = type === 'TRANSFER' ? accountMap[transferAccountId] : undefined;
     const defaultDescription = transferTarget?.kind === 'CARD' ? `Bill payment – ${transferTarget.name}` : undefined;
+
+    if (!(await confirmPiggyWithdrawal({ accountId: activeAccountId, type, amount: value }))) return;
 
     onAddDraft({
       accountId: activeAccountId,
@@ -459,6 +463,7 @@ export default function TallyPanel({
           </ul>
         )}
       </div>
+      {piggyGuardElement}
     </div>
   );
 }

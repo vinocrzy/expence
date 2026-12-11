@@ -149,6 +149,21 @@ export const accountService = {
     return this.update(id, { isArchived: true });
   },
 
+  async getPiggyBank(householdId: string): Promise<Account | undefined> {
+    const accounts = await this.getAllActive(householdId);
+    return accounts.find(a => a.isPiggyBank);
+  },
+
+  /** Marks one account as the piggy bank (unmarking any other); pass null to clear. */
+  async setPiggyBank(id: string | null): Promise<void> {
+    const householdId = await getHouseholdId();
+    const accounts = await this.getAll(householdId);
+    for (const acc of accounts) {
+      const shouldBe = acc.id === id;
+      if (!!acc.isPiggyBank !== shouldBe) await this.update(acc.id, { isPiggyBank: shouldBe });
+    }
+  },
+
   async hasTransactions(id: string): Promise<boolean> {
     const result = await transactionsDB.find({
       selector: {

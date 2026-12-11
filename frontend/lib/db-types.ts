@@ -5,6 +5,10 @@ export interface Account {
   balance?: number;
   currency: string;
   isArchived?: boolean;
+  /** The one account the user treats as their savings "piggy bank". */
+  isPiggyBank?: boolean;
+  /** Monthly savings goal for the piggy bank account. */
+  piggyMonthlyGoal?: number;
   householdId: string;
   userId?: string; // ID of the user who owns/created this account
   createdByName?: string; // Name of the creator

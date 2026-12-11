@@ -16,6 +16,7 @@ export interface TallyAccount {
   name: string;
   kind: TallyAccountKind;
   balance: number;
+  isPiggyBank?: boolean;
 }
 
 /** What the user sees/types: balance for accounts, outstanding for cards. */

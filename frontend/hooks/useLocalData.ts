@@ -5,7 +5,7 @@
 
 'use client';
 
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useMemo } from 'react';
 import {
   transactionService,
   accountService,
@@ -33,6 +33,7 @@ import type {
   HouseholdSettings,
 } from '@/lib/db-types';
 import { events, EVENTS } from '@/lib/events';
+import { computePiggyStats } from '@/lib/piggy-bank';
 
 // Helper to get role
 const getUserRole = () => {
@@ -445,4 +446,29 @@ export function useHouseholdSettings() {
   );
 
   return { settings, loading, updateSettings };
+}
+
+
+// ============================================
+// PIGGY BANK HOOK
+// ============================================
+
+export function usePiggyBank() {
+  const { accounts, loading: accLoading, updateAccount } = useAccounts();
+  const { transactions, loading: txLoading } = useTransactions();
+
+  const piggy = useMemo(() => accounts.find(a => a.isPiggyBank && !a.isArchived), [accounts]);
+  const stats = useMemo(
+    () => (piggy ? computePiggyStats(transactions, piggy.id, piggy.piggyMonthlyGoal) : null),
+    [piggy, transactions]
+  );
+
+  const setGoal = useCallback(
+    async (goal: number | undefined) => {
+      if (piggy) await updateAccount(piggy.id, { piggyMonthlyGoal: goal });
+    },
+    [piggy, updateAccount]
+  );
+
+  return { piggy, stats, loading: accLoading || txLoading, setGoal };
 }

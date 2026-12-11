@@ -32,6 +32,7 @@ import FinancialHealth from '../../components/dashboard/FinancialHealth';
 import BudgetWidget from '../../components/dashboard/BudgetWidget';
 import { InsightsWidget } from '../../components/dashboard/InsightsWidget';
 import TransactionModal from '../../components/TransactionModal';
+import PiggyBankCard from '../../components/piggy/PiggyBankCard';
 
 import LoadingScreen from '../../components/ui/LoadingScreen';
 
@@ -312,6 +313,7 @@ export default function DashboardPage() {
             
             {/* Right Column: Insights */}
             <div className="space-y-4 md:space-y-6">
+                <PiggyBankCard />
                 <InsightsWidget />
 
                 {/* Portfolio Summary Widget */}

@@ -6,8 +6,9 @@ import NativeHeader from '../../components/dashboard/NativeHeader';
 import AccountModal from '../../components/AccountModal';
 import { useAccounts } from '../../hooks/useLocalData';
 import { accountService } from '../../lib/localdb-services';
+import { events, EVENTS } from '../../lib/events';
 import ConfirmationModal from '../../components/ConfirmationModal';
-import { Plus, Pencil, Trash2, Archive, Wifi, CreditCard, Wallet, MoreHorizontal } from 'lucide-react';
+import { Plus, Pencil, Trash2, Archive, Wifi, CreditCard, Wallet, MoreHorizontal, PiggyBank } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import clsx from 'clsx';
 // import {
@@ -66,6 +67,16 @@ export default function AccountsPage() {
         confirmText: 'Delete',
         onConfirm: () => handleDelete(id)
     });
+  };
+
+  const handleTogglePiggy = async (account: any) => {
+    try {
+      await accountService.setPiggyBank(account.isPiggyBank ? null : account.id);
+      events.emit(EVENTS.ACCOUNTS_CHANGED);
+    } catch (e) {
+      console.error(e);
+      alert('Failed to update piggy bank');
+    }
   };
 
   const handleArchive = async (id: string) => {
@@ -177,7 +188,8 @@ export default function AccountsPage() {
                         onClick={() => router.push(`/accounts/${account.id}`)}
                         className={clsx(
                             "relative h-56 rounded-3xl p-6 flex flex-col justify-between shadow-2xl overflow-hidden cursor-pointer group border transition-all hover:scale-[1.02]",
-                            getCardStyle(account, index)
+                            getCardStyle(account, index),
+                            account.isPiggyBank && "ring-2 ring-pink-400/60"
                         )}
                     >
                         {/* Background Decoration */}
@@ -226,8 +238,25 @@ export default function AccountsPage() {
                                 </span>
                             </div>
                             
-                            {/* Contactless Icon */}
+                        {account.type !== 'CREDIT_CARD' ? (
+                            <button
+                                type="button"
+                                onClick={e => { e.stopPropagation(); handleTogglePiggy(account); }}
+                                aria-pressed={!!account.isPiggyBank}
+                                title={account.isPiggyBank ? 'Remove as piggy bank' : 'Use this account as your savings piggy bank'}
+                                className={clsx(
+                                    "flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold border transition-colors",
+                                    account.isPiggyBank
+                                        ? "bg-pink-500/25 border-pink-400/50 text-pink-100"
+                                        : "bg-black/20 border-white/10 text-white/60 hover:text-white hover:bg-black/40"
+                                )}
+                            >
+                                <PiggyBank className="w-4 h-4" />
+                                {account.isPiggyBank ? 'Piggy bank' : 'Set as piggy'}
+                            </button>
+                        ) : (
                             <Wifi className="w-6 h-6 text-white/30 rotate-90" />
+                        )}
                         </div>
                     </motion.div>
                 ))}

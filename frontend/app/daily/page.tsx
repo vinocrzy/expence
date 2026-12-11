@@ -55,7 +55,7 @@ export default function DailyTallyPage() {
     () => [
       ...allAccounts
         .filter(a => !a.isArchived)
-        .map(a => ({ id: a.id, name: a.name, kind: 'ACCOUNT' as const, balance: a.balance || 0 })),
+        .map(a => ({ id: a.id, name: a.name, kind: 'ACCOUNT' as const, balance: a.balance || 0, isPiggyBank: a.isPiggyBank })),
       ...creditCards
         .filter(c => !c.isArchived)
         .map(c => ({

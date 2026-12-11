@@ -1,9 +1,11 @@
 'use client';
 
 import { useState, useEffect, useMemo, memo } from 'react';
-import { X, Split, Tag } from 'lucide-react';
+import { X, Split, Tag, PiggyBank } from 'lucide-react';
 import { Category } from '../lib/db-types';
 import { categoryService, transactionService, budgetService, getHouseholdId } from '../lib/localdb-services';
+import { events, EVENTS } from '../lib/events';
+import { usePiggyWithdrawalGuard } from './piggy/PiggyWithdrawalGuard';
 import SplitTransactionForm from './SplitTransactionForm';
 import SmartTransactionInput from './SmartTransactionInput';
 import { isGeminiConfigured } from '../app/actions/gemini-transaction';
@@ -12,6 +14,7 @@ interface Account {
   id: string;
   name: string;
   currency: string;
+  isPiggyBank?: boolean;
 }
 
 interface TransactionModalProps {
@@ -21,6 +24,8 @@ interface TransactionModalProps {
   onSuccess?: () => void;
   initialData?: any;
   initialType?: string;
+  /** Pre-selects the transfer destination for new transactions (e.g. "Add to piggy bank"). */
+  defaultTransferAccountId?: string;
   accounts: Account[];
 }
 
@@ -31,6 +36,7 @@ function TransactionModal({
   onSuccess,
   initialData, 
   initialType = 'EXPENSE',
+  defaultTransferAccountId,
   accounts 
 }: TransactionModalProps) {
   const [amount, setAmount] = useState('');
@@ -55,6 +61,10 @@ function TransactionModal({
 
   // Edit Mode Flag
   const isEditMode = !!initialData;
+
+  const { confirmWithdrawal: confirmPiggyWithdrawal, guardElement: piggyGuardElement } = usePiggyWithdrawalGuard();
+  const piggyWithdrawalSelected =
+    !isEditMode && type !== 'INCOME' && !!accounts.find(a => a.id === accountId)?.isPiggyBank;
 
   // Split Transaction State
   const [isSplit, setIsSplit] = useState(false);
@@ -195,7 +205,7 @@ function TransactionModal({
             setAccountId('');
             setCategoryId('');
             setSubCategoryId('');
-            setTransferAccountId('');
+            setTransferAccountId(defaultTransferAccountId || '');
             setType(initialType);
             setDescription('');
             setTags([]);
@@ -208,7 +218,7 @@ function TransactionModal({
              setSplits([]);
         }
     }
-  }, [initialData, isOpen, initialType]);
+  }, [initialData, isOpen, initialType, defaultTransferAccountId]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -255,6 +265,12 @@ function TransactionModal({
         return;
     }
 
+    const previous = initialData?.id ? initialData : undefined;
+    if (!(await confirmPiggyWithdrawal(transactionData, previous))) {
+        setLoading(false);
+        return;
+    }
+
     try {
       if (onSubmit) {
         await onSubmit(transactionData);
@@ -264,6 +280,9 @@ function TransactionModal({
         } else {
             await transactionService.create(transactionData);
         }
+        events.emit(EVENTS.TRANSACTIONS_CHANGED);
+        events.emit(EVENTS.ACCOUNTS_CHANGED);
+        events.emit(EVENTS.CREDIT_CARDS_CHANGED);
       }
       onSuccess?.();
       onClose();
@@ -564,9 +583,15 @@ function TransactionModal({
                     >
                     <option value="" disabled>Select Account</option>
                     {accounts.map(acc => (
-                        <option key={acc.id} value={acc.id}>{acc.name} ({acc.currency})</option>
+                        <option key={acc.id} value={acc.id}>{acc.name} ({acc.currency}){acc.isPiggyBank ? ' · Piggy bank' : ''}</option>
                     ))}
                     </select>
+                    {piggyWithdrawalSelected && (
+                        <p className="flex items-start gap-1.5 text-xs text-pink-300 bg-pink-500/10 border border-pink-500/20 rounded-xl px-3 py-2">
+                            <PiggyBank className="w-4 h-4 flex-shrink-0" />
+                            This is your piggy bank. Try paying from another account to keep your savings growing.
+                        </p>
+                    )}
                 </div>
 
                 {type === 'TRANSFER' && (
@@ -581,7 +606,7 @@ function TransactionModal({
                         >
                         <option value="" disabled>Select Destination</option>
                         {accounts.filter(a => a.id !== accountId).map(acc => (
-                            <option key={acc.id} value={acc.id}>{acc.name} ({acc.currency})</option>
+                            <option key={acc.id} value={acc.id}>{acc.name} ({acc.currency}){acc.isPiggyBank ? ' · Piggy bank' : ''}</option>
                         ))}
                         </select>
                     </div>
@@ -619,6 +644,7 @@ function TransactionModal({
           </div>
         </form>
       </div>
+      {piggyGuardElement}
     </div>
   );
 }

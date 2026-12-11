@@ -1,7 +1,7 @@
 'use client';
 
 import { motion } from 'framer-motion';
-import { Wallet, CreditCard, Equal } from 'lucide-react';
+import { Wallet, CreditCard, Equal, PiggyBank } from 'lucide-react';
 import clsx from 'clsx';
 import { fadeInUp, staggerContainer } from '@/lib/motion';
 import { type TallyAccount, displayAmount, formatINR, parseAmount, roundMoney, balanceFromDisplay } from '@/lib/daily-tally';
@@ -44,7 +44,14 @@ function AccountCard({ acc, value, onChange }: { acc: TallyAccount; value: strin
           <Icon className="w-5 h-5" />
         </div>
         <div className="flex-1 min-w-0">
-          <p className="font-semibold truncate">{acc.name}</p>
+          <p className="font-semibold truncate flex items-center gap-1.5">
+            {acc.name}
+            {acc.isPiggyBank && (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-pink-500/15 border border-pink-500/30 text-pink-300 text-[10px] font-semibold">
+                <PiggyBank className="w-3 h-3" /> Piggy bank
+              </span>
+            )}
+          </p>
           <p className="text-xs text-gray-500">
             {isCard ? 'Outstanding in app' : 'In app'}:{' '}
             <span className="font-mono">{shown < 0 ? '-' : ''}{formatINR(shown)}</span>
