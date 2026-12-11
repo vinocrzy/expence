@@ -10,10 +10,12 @@ import NativeHeader from '@/components/dashboard/NativeHeader';
 import BalanceEntryPanel from '@/components/daily/BalanceEntryPanel';
 import TallyPanel from '@/components/daily/TallyPanel';
 import ConfirmSaveSheet from '@/components/daily/ConfirmSaveSheet';
-import { useAccounts, useCategories, useTransactions } from '@/hooks/useLocalData';
+import { useAccounts, useCategories, useCreditCards, useTransactions } from '@/hooks/useLocalData';
 import { fadeInUp } from '@/lib/motion';
 import {
   type DraftTransaction,
+  type TallyAccount,
+  balanceFromDisplay,
   computeTally,
   formatINR,
   parseAmount,
@@ -45,10 +47,27 @@ const newId = () =>
 export default function DailyTallyPage() {
   const isDesktop = useIsDesktop();
   const { accounts: allAccounts, loading: accLoading } = useAccounts();
+  const { creditCards, loading: ccLoading } = useCreditCards();
   const { categories } = useCategories();
   const { transactions, addTransaction } = useTransactions();
 
-  const accounts = useMemo(() => allAccounts.filter(a => !a.isArchived), [allAccounts]);
+  const accounts = useMemo<TallyAccount[]>(
+    () => [
+      ...allAccounts
+        .filter(a => !a.isArchived)
+        .map(a => ({ id: a.id, name: a.name, kind: 'ACCOUNT' as const, balance: a.balance || 0 })),
+      ...creditCards
+        .filter(c => !c.isArchived)
+        .map(c => ({
+          id: c.id,
+          name: [c.name || c.bankName || 'Credit Card', c.lastFourDigits && `••${c.lastFourDigits}`].filter(Boolean).join(' '),
+          kind: 'CARD' as const,
+          balance: balanceFromDisplay('CARD', Number(c.currentOutstanding || 0)),
+        })),
+    ],
+    [allAccounts, creditCards]
+  );
+  const accountKinds = useMemo(() => Object.fromEntries(accounts.map(a => [a.id, a.kind])), [accounts]);
 
   const [date, setDate] = useState(todayLocal);
   const [closingInputs, setClosingInputs] = useState<Record<string, string>>({});
@@ -61,9 +80,12 @@ export default function DailyTallyPage() {
 
   const closingBalances = useMemo(() => {
     const map: Record<string, number | undefined> = {};
-    for (const [id, raw] of Object.entries(closingInputs)) map[id] = parseAmount(raw);
+    for (const [id, raw] of Object.entries(closingInputs)) {
+      const value = parseAmount(raw);
+      map[id] = value === undefined || !accountKinds[id] ? undefined : balanceFromDisplay(accountKinds[id], value);
+    }
     return map;
-  }, [closingInputs]);
+  }, [closingInputs, accountKinds]);
 
   const tallies = useMemo(() => computeTally(accounts, closingBalances, drafts), [accounts, closingBalances, drafts]);
   const summary = useMemo(() => summarizeTally(tallies, drafts), [tallies, drafts]);
@@ -222,7 +244,7 @@ export default function DailyTallyPage() {
           <p className="text-sm mt-1">Nothing to tally today.</p>
         </>
       ) : (
-        <p>Enter a closing balance to start tallying.</p>
+        <p>Enter a closing balance or card outstanding to start tallying.</p>
       )}
     </div>
   );
@@ -239,12 +261,12 @@ export default function DailyTallyPage() {
             <h1 className="text-2xl font-bold bg-clip-text text-transparent bg-gradient-to-r from-blue-400 to-purple-600 hidden md:block">
               Daily Tally
             </h1>
-            <p className="text-sm text-gray-500 hidden md:block">Enter closing balances, then explain every rupee.</p>
+            <p className="text-sm text-gray-500 hidden md:block">Enter closing balances and card outstanding, then explain every rupee.</p>
           </div>
           {dateField}
         </div>
 
-        {accLoading ? (
+        {accLoading || ccLoading ? (
           <div className="flex justify-center p-12">
             <div className="animate-spin rounded-full h-8 w-8 border-t-2 border-b-2 border-white" />
           </div>
@@ -301,7 +323,7 @@ export default function DailyTallyPage() {
       </main>
 
       {/* Sticky action bar (sits above the mobile bottom nav) */}
-      {!accLoading && accounts.length > 0 && (
+      {!accLoading && !ccLoading && accounts.length > 0 && (
         <div className="fixed left-4 right-4 bottom-28 lg:bottom-6 z-40 lg:left-auto lg:right-8 lg:w-[min(56rem,calc(100%-4rem))]">
           <div className="bg-[#1c1c1e]/90 backdrop-blur-xl border border-white/10 rounded-3xl p-3 pl-5 flex items-center justify-between gap-3 shadow-2xl shadow-black/60">
             {totalsStrip}

@@ -2,12 +2,13 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { Plus, Trash2, Wand2, CheckCircle2, ArrowDownLeft, ArrowUpRight, ArrowRightLeft, Tag, X } from 'lucide-react';
+import { Plus, Trash2, Wand2, CheckCircle2, ArrowDownLeft, ArrowUpRight, ArrowRightLeft, Tag, X, CreditCard } from 'lucide-react';
 import clsx from 'clsx';
-import type { Account, Category } from '@/lib/db-types';
+import type { Category } from '@/lib/db-types';
 import ProgressRing from './ProgressRing';
 import {
   type AccountTally,
+  type TallyAccount,
   type DraftTransaction,
   type DraftType,
   formatINR,
@@ -17,7 +18,7 @@ import {
 } from '@/lib/daily-tally';
 
 interface TallyPanelProps {
-  accounts: Account[];
+  accounts: TallyAccount[];
   tallies: AccountTally[];
   summary: { totalRemaining: number; totalToExplain: number; progress: number; allTallied: boolean };
   drafts: DraftTransaction[];
@@ -60,10 +61,23 @@ export default function TallyPanel({
   const accountMap = useMemo(() => Object.fromEntries(accounts.map(a => [a.id, a])), [accounts]);
   const activeTally = tallies.find(t => t.accountId === activeAccountId);
   const fill = activeTally ? suggestFill(activeTally.remaining) : null;
+  const isCardActive = accountMap[activeAccountId]?.kind === 'CARD';
+  // Set by "Log bill payment"; applied once the source account becomes active.
+  const pendingPayment = useRef<{ cardId: string; amount: number } | null>(null);
 
   // Default the entry type to whichever direction closes the gap when switching accounts.
   useEffect(() => {
+    const payment = pendingPayment.current;
+    pendingPayment.current = null;
+    if (payment) {
+      setType('TRANSFER');
+      setTransferAccountId(payment.cardId);
+      setAmount(String(payment.amount));
+      amountRef.current?.focus();
+      return;
+    }
     if (fill) setType(fill.type);
+    else if (isCardActive) setType(prev => (prev === 'TRANSFER' ? 'EXPENSE' : prev));
     setTransferAccountId('');
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeAccountId]);
@@ -77,9 +91,21 @@ export default function TallyPanel({
   );
 
   // Only accounts with a closing balance, so both sides of a transfer are reconciled.
-  const transferTargets = accounts.filter(
-    a => a.id !== activeAccountId && tallies.some(t => t.accountId === a.id)
-  );
+  // Cards can receive a transfer (bill payment) but not send one.
+  const transferTargets = isCardActive
+    ? []
+    : accounts.filter(a => a.id !== activeAccountId && tallies.some(t => t.accountId === a.id));
+
+  // Bank accounts that could have paid the active card's bill.
+  const paymentSources = accounts.filter(a => a.kind === 'ACCOUNT' && tallies.some(t => t.accountId === a.id));
+  const showBillPaymentHint =
+    isCardActive && activeTally && !activeTally.isTallied && activeTally.remaining > 0 && paymentSources.length > 0;
+
+  const startBillPayment = (sourceId: string) => {
+    if (!activeTally) return;
+    pendingPayment.current = { cardId: activeAccountId, amount: activeTally.remaining };
+    onActiveAccountChange(sourceId);
+  };
 
   // A category picked for one type (e.g. Expense) shouldn't leak into another.
   useEffect(() => {
@@ -107,12 +133,15 @@ export default function TallyPanel({
     const pending = tagInput.trim();
     const finalTags = pending && !tags.includes(pending) ? [...tags, pending] : tags;
 
+    const transferTarget = type === 'TRANSFER' ? accountMap[transferAccountId] : undefined;
+    const defaultDescription = transferTarget?.kind === 'CARD' ? `Bill payment – ${transferTarget.name}` : undefined;
+
     onAddDraft({
       accountId: activeAccountId,
       type,
       amount: value,
       categoryId: type === 'TRANSFER' ? undefined : categoryId || undefined,
-      description: description.trim() || undefined,
+      description: description.trim() || defaultDescription,
       transferAccountId: type === 'TRANSFER' ? transferAccountId : undefined,
       tags: finalTags.length > 0 ? finalTags : undefined,
     });
@@ -171,7 +200,10 @@ export default function TallyPanel({
                 : 'bg-white/5 border-white/10 hover:bg-white/10'
             )}
           >
-            <p className="text-sm font-semibold">{accountMap[t.accountId]?.name}</p>
+            <p className="text-sm font-semibold flex items-center gap-1.5">
+              {accountMap[t.accountId]?.kind === 'CARD' && <CreditCard className="w-3.5 h-3.5 text-orange-300" />}
+              {accountMap[t.accountId]?.name}
+            </p>
             <p
               className={clsx(
                 'text-xs font-mono',
@@ -186,6 +218,27 @@ export default function TallyPanel({
 
       {/* Quick entry */}
       <div className="bg-[#1c1c1e]/80 backdrop-blur-xl border border-white/5 rounded-3xl p-4 space-y-3">
+        {showBillPaymentHint && activeTally && (
+          <div className="rounded-2xl bg-orange-500/10 border border-orange-500/20 p-3 text-xs text-orange-200 space-y-2">
+            <p>
+              Outstanding dropped by <span className="font-mono">{formatINR(activeTally.remaining)}</span>. Paid the bill? Log
+              it from the bank account you paid with:
+            </p>
+            <div className="flex flex-wrap gap-2">
+              {paymentSources.map(a => (
+                <button
+                  key={a.id}
+                  type="button"
+                  onClick={() => startBillPayment(a.id)}
+                  className="px-3 py-1.5 rounded-full bg-orange-500/20 border border-orange-500/30 text-orange-100 font-medium hover:bg-orange-500/30"
+                >
+                  Paid from {a.name}
+                </button>
+              ))}
+            </div>
+            <p className="text-orange-200/60">For a refund or cashback, use Income instead.</p>
+          </div>
+        )}
         <div className="flex bg-white/5 rounded-2xl p-1 border border-white/10">
           {TYPE_OPTIONS.map(opt => (
             <button
@@ -233,20 +286,21 @@ export default function TallyPanel({
 
         {type === 'TRANSFER' ? (
           <div className="flex flex-wrap gap-2">
-            <span className="text-xs text-gray-500 w-full">To account</span>
+            <span className="text-xs text-gray-500 w-full">To account or card</span>
             {transferTargets.map(a => (
               <button
                 key={a.id}
                 type="button"
                 onClick={() => setTransferAccountId(a.id)}
                 className={clsx(
-                  'px-3 py-1.5 rounded-full text-xs font-medium border',
+                  'px-3 py-1.5 rounded-full text-xs font-medium border inline-flex items-center gap-1',
                   transferAccountId === a.id
                     ? 'bg-blue-500/20 border-blue-500/50 text-blue-200'
                     : 'bg-white/5 border-white/10 text-gray-400'
                 )}
               >
-                {a.name}
+                {a.kind === 'CARD' && <CreditCard className="w-3 h-3" />}
+                {a.kind === 'CARD' ? `Pay ${a.name}` : a.name}
               </button>
             ))}
           </div>

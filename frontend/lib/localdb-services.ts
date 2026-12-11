@@ -239,6 +239,26 @@ export const categoryService = {
 // TRANSACTION OPERATIONS
 // ============================================
 
+/**
+ * Applies a transfer's effect on its destination. `delta` is the money moved in
+ * (negative to revert). Bank accounts gain balance; credit cards (e.g. bill
+ * payments) have their outstanding reduced.
+ */
+async function applyTransferToDestination(destinationId: string, delta: number, now: string): Promise<void> {
+  try {
+    const accountDoc = await accountsDB.get(destinationId) as any;
+    await accountsDB.put({ ...accountDoc, balance: (accountDoc.balance || 0) + delta, updatedAt: now });
+  } catch (err: any) {
+    if (err.status !== 404) throw err;
+    const ccDoc = await creditcardsDB.get(destinationId) as any;
+    await creditcardsDB.put({
+      ...ccDoc,
+      currentOutstanding: Number(ccDoc.currentOutstanding || 0) - delta,
+      updatedAt: now,
+    });
+  }
+}
+
 export const transactionService = {
   async getAll(householdId: string): Promise<Transaction[]> {
     const result = await transactionsDB.find({
@@ -365,16 +385,7 @@ export const transactionService = {
     // Handle Transfer Destination Account
     if (data.type === 'TRANSFER' && data.transferAccountId) {
         try {
-            const transferAccountDoc = await accountsDB.get(data.transferAccountId) as any;
-            const currentBalance = transferAccountDoc.balance || 0;
-            // Transfer adds to the destination account
-            const newBalance = currentBalance + data.amount;
-            
-            await accountsDB.put({
-                ...transferAccountDoc,
-                balance: newBalance,
-                updatedAt: now
-            });
+            await applyTransferToDestination(data.transferAccountId, data.amount, now);
         } catch (err: any) {
             console.error('Failed to update transfer account balance', err);
         }
@@ -476,17 +487,7 @@ export const transactionService = {
     // Revert old transfer effect on destination account
     if (oldTx.type === 'TRANSFER' && oldTx.transferAccountId) {
         try {
-            const oldTransferAccountDoc = await accountsDB.get(oldTx.transferAccountId) as any;
-            if (oldTransferAccountDoc) {
-                const balance = oldTransferAccountDoc.balance || 0;
-                // Revert: Transfer added to dest, so revert means subtract
-                const newBalance = balance - oldTx.amount;
-                await accountsDB.put({
-                    ...oldTransferAccountDoc,
-                    balance: newBalance,
-                    updatedAt: now
-                });
-            }
+            await applyTransferToDestination(oldTx.transferAccountId, -oldTx.amount, now);
         } catch (err) {
             console.error('Failed to revert old transfer account balance', err);
         }
@@ -499,17 +500,7 @@ export const transactionService = {
 
     if (newType === 'TRANSFER' && newTransferAccountId) {
          try {
-            const transferAccountDoc = await accountsDB.get(newTransferAccountId) as any;
-            if (transferAccountDoc) {
-                const balance = transferAccountDoc.balance || 0;
-                // Apply: Transfer adds to dest
-                const newBalance = balance + newAmount;
-                await accountsDB.put({
-                    ...transferAccountDoc,
-                    balance: newBalance,
-                    updatedAt: now
-                });
-            }
+            await applyTransferToDestination(newTransferAccountId, newAmount, now);
         } catch (err) {
             console.error('Failed to apply new transfer account balance', err);
         }
@@ -593,17 +584,7 @@ export const transactionService = {
     // Revert transfer effect on destination account
     if (tx.type === 'TRANSFER' && tx.transferAccountId) {
         try {
-            const transferAccountDoc = await accountsDB.get(tx.transferAccountId) as any;
-            if (transferAccountDoc) {
-                const balance = transferAccountDoc.balance || 0;
-                // Revert: Transfer added to dest, so revert means subtract
-                const newBalance = balance - tx.amount;
-                await accountsDB.put({
-                    ...transferAccountDoc,
-                    balance: newBalance,
-                    updatedAt: new Date().toISOString()
-                });
-            }
+            await applyTransferToDestination(tx.transferAccountId, -tx.amount, new Date().toISOString());
         } catch (err) {
              console.error('Failed to revert transfer account balance on delete', err);
         }

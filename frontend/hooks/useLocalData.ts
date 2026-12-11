@@ -75,6 +75,7 @@ export function useTransactions() {
     const transaction = await transactionService.create(data);
     events.emit(EVENTS.TRANSACTIONS_CHANGED);
     events.emit(EVENTS.ACCOUNTS_CHANGED); // Adding transaction might change account balance
+    events.emit(EVENTS.CREDIT_CARDS_CHANGED); // ...or a credit card's outstanding
     return transaction;
   }, []);
 
@@ -82,12 +83,14 @@ export function useTransactions() {
     await transactionService.update(id, data);
     events.emit(EVENTS.TRANSACTIONS_CHANGED);
     events.emit(EVENTS.ACCOUNTS_CHANGED);
+    events.emit(EVENTS.CREDIT_CARDS_CHANGED);
   }, []);
 
   const deleteTransaction = useCallback(async (id: string) => {
     await transactionService.delete(id);
     events.emit(EVENTS.TRANSACTIONS_CHANGED);
     events.emit(EVENTS.ACCOUNTS_CHANGED);
+    events.emit(EVENTS.CREDIT_CARDS_CHANGED);
   }, []);
 
   return {

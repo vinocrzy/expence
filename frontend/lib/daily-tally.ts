@@ -5,6 +5,23 @@
 
 export type DraftType = 'EXPENSE' | 'INCOME' | 'TRANSFER';
 
+export type TallyAccountKind = 'ACCOUNT' | 'CARD';
+
+/**
+ * Unified view of bank accounts and credit cards. For cards, `balance` is the
+ * negated outstanding, so spending lowers it exactly like a bank account.
+ */
+export interface TallyAccount {
+  id: string;
+  name: string;
+  kind: TallyAccountKind;
+  balance: number;
+}
+
+/** What the user sees/types: balance for accounts, outstanding for cards. */
+export const displayAmount = (kind: TallyAccountKind, balance: number) => (kind === 'CARD' ? -balance : balance);
+export const balanceFromDisplay = (kind: TallyAccountKind, value: number) => (kind === 'CARD' ? -value : value);
+
 export interface DraftTransaction {
   id: string;
   accountId: string;
