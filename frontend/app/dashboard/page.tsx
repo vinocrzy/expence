@@ -46,6 +46,7 @@ export default function DashboardPage() {
   const { user, loading: authLoading } = useAuth();
   const { transactions, loading: txLoading } = useTransactions(); 
   const { accounts, loading: accLoading } = useAccounts();
+  const { creditCards } = useCreditCards();
 
   // Portfolio data for dashboard widget
   const {
@@ -196,10 +197,9 @@ export default function DashboardPage() {
     }
 
     loadDashboardData();
-  }, [authLoading, transactions, accounts]); 
+  }, [authLoading, transactions, accounts, creditCards]); 
 
   // Prepare Account Map for Recent Activity
-  const { creditCards } = useCreditCards(); // Added hook
   const accountMap = useMemo(() => {
     const map: Record<string, any> = {};
     accounts.forEach(acc => map[acc.id] = acc);

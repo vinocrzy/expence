@@ -90,21 +90,23 @@ export default function ReportBuilderModal({ isOpen, onClose, onExport }: Report
 
   const fetchMetadata = async () => {
     try {
-      const { accountService, categoryService, creditCardService, getHouseholdId } = await import('@/lib/localdb-services');
+      const { accountService, categoryService, creditCardService, getHouseholdId, getIncognitoFilterContext } = await import('@/lib/localdb-services');
+      const { filterVisibleAccounts, filterVisibleCreditCards } = await import('@/lib/incognito');
       
       const householdId = await getHouseholdId();
       if (!householdId) return;
       
-      const [accountsData, categoriesData, creditCardsData] = await Promise.all([
+      const [{ incognitoMode }, accountsData, categoriesData, creditCardsData] = await Promise.all([
+        getIncognitoFilterContext(householdId),
         accountService.getAll(householdId),
         categoryService.getAll(householdId),
         creditCardService.getAll(householdId)
       ]);
       
-      // Merge accounts and credit cards for the filter list
+      // Merge visible accounts and credit cards for the filter list
       const allAccounts = [
-          ...(accountsData || []),
-          ...(creditCardsData || []).map(cc => ({ ...cc, type: 'Credit Card', currency: 'INR' })) // Normalize type
+          ...filterVisibleAccounts(accountsData || [], incognitoMode),
+          ...filterVisibleCreditCards(creditCardsData || [], incognitoMode).map(cc => ({ ...cc, type: 'Credit Card', currency: 'INR' })) // Normalize type
       ] as any[]; // Type assertion for UI
       
       setAccounts(allAccounts);

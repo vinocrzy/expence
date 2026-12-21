@@ -4,14 +4,14 @@ export const dynamic = 'force-dynamic';
 
 import React, { useState } from 'react';
 import { downloadBackup, readBackupFile, importBackup } from '@/lib/backup';
-import { Loader2, Download, Upload, AlertTriangle, CheckCircle, Database, ChevronRight, User, Folder, Shield, Cloud, RefreshCw, CreditCard, ArchiveRestore } from 'lucide-react';
+import { Loader2, Download, Upload, AlertTriangle, CheckCircle, Database, ChevronRight, User, Folder, Shield, Cloud, RefreshCw, CreditCard, ArchiveRestore, EyeOff } from 'lucide-react';
 import { useUser } from '@clerk/nextjs';
 import Navbar from '@/components/Navbar';
 import Link from 'next/link';
 import NativeHeader from '@/components/dashboard/NativeHeader';
 import SyncStatusIndicator from '@/components/ui/SyncStatus';
 import { useServiceWorker } from '@/hooks/useServiceWorker';
-import { useCreditCards } from '@/hooks/useLocalData';
+import { useCreditCards, useAccounts, useHouseholdSettings } from '@/hooks/useLocalData';
 import { useToast } from '@/context/ToastContext';
 
 export default function SettingsPage() {
@@ -130,7 +130,10 @@ export default function SettingsPage() {
 
                  <div className="space-y-6">
                     
-                    {/* Group 1: General */}
+                    {/* Group 1: Privacy / Incognito Mode */}
+                    <IncognitoModeSection />
+
+                    {/* Group 2: General */}
                     <div>
                         <h2 className="text-xs font-bold text-gray-500 uppercase tracking-wider mb-2 px-4">General</h2>
                         <div className="bg-[#1c1c1e] rounded-2xl overflow-hidden divide-y divide-gray-800">
@@ -202,8 +205,84 @@ export default function SettingsPage() {
     );
 }
 
+function IncognitoModeSection() {
+    const { incognitoMode, loading: settingsLoading, updateSettings } = useHouseholdSettings();
+    const { accounts } = useAccounts({ includeIncognito: true });
+    const { creditCards } = useCreditCards({ includeIncognito: true });
+    const { showToast } = useToast();
+    const [saving, setSaving] = useState(false);
+
+    const incognitoAccountCount = accounts.filter((a) => a.isIncognito).length;
+    const incognitoCardCount = creditCards.filter((c) => c.isIncognito).length;
+    const totalMarked = incognitoAccountCount + incognitoCardCount;
+
+    const handleToggle = async (checked: boolean) => {
+        try {
+            setSaving(true);
+            await updateSettings({ incognitoMode: checked });
+            showToast(
+                checked
+                    ? 'Incognito Mode enabled — incognito accounts and transactions are now visible.'
+                    : 'Incognito Mode disabled — incognito accounts and transactions are now hidden.',
+                'success'
+            );
+        } catch (err) {
+            console.error('Failed to toggle Incognito Mode', err);
+            showToast('Failed to update Incognito Mode', 'error');
+        } finally {
+            setSaving(false);
+        }
+    };
+
+    return (
+        <div>
+            <h2 className="text-xs font-bold text-gray-500 uppercase tracking-wider mb-2 px-4">Privacy</h2>
+            <div className="bg-[#1c1c1e] rounded-2xl overflow-hidden divide-y divide-gray-800">
+                <div className="flex items-center justify-between gap-4 p-4">
+                    <div className="flex items-center gap-3 min-w-0">
+                        <div className={`w-9 h-9 rounded-lg flex items-center justify-center shrink-0 transition-colors ${incognitoMode ? 'bg-amber-500/20 text-amber-300' : 'bg-gray-800 text-gray-400'}`}>
+                            <EyeOff className="w-5 h-5" />
+                        </div>
+                        <div className="min-w-0">
+                            <div className="font-medium text-white">Incognito Mode</div>
+                            <p className="text-xs text-gray-400">
+                                {incognitoMode
+                                    ? 'Including incognito accounts, cards, and their transactions everywhere.'
+                                    : 'Excluding incognito accounts, cards, and their transactions from the app.'}
+                            </p>
+                            {totalMarked > 0 ? (
+                                <p className="text-[11px] text-amber-300/80 mt-1">
+                                    {incognitoAccountCount > 0 ? `${incognitoAccountCount} account${incognitoAccountCount === 1 ? '' : 's'}` : ''}
+                                    {incognitoAccountCount > 0 && incognitoCardCount > 0 ? ' · ' : ''}
+                                    {incognitoCardCount > 0 ? `${incognitoCardCount} card${incognitoCardCount === 1 ? '' : 's'}` : ''}
+                                    {' '}marked incognito
+                                </p>
+                            ) : (
+                                <p className="text-[11px] text-gray-500 mt-1">
+                                    Mark accounts or cards as Incognito from Accounts or Credit Cards.
+                                </p>
+                            )}
+                        </div>
+                    </div>
+                    <label className="relative inline-flex items-center cursor-pointer shrink-0">
+                        <input
+                            type="checkbox"
+                            className="sr-only peer"
+                            checked={incognitoMode}
+                            disabled={settingsLoading || saving}
+                            onChange={(e) => handleToggle(e.target.checked)}
+                            aria-label="Toggle Incognito Mode"
+                        />
+                        <div className="w-11 h-6 bg-gray-700 peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-amber-800/50 rounded-full peer peer-checked:after:translate-x-full rtl:peer-checked:after:-translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:start-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-amber-500 peer-disabled:opacity-50"></div>
+                    </label>
+                </div>
+            </div>
+        </div>
+    );
+}
+
 function ArchivedCreditCardsSection() {
-    const { creditCards, loading, updateCreditCard } = useCreditCards();
+    const { creditCards, loading, updateCreditCard } = useCreditCards({ includeIncognito: true });
     const { showToast } = useToast();
     const [restoringId, setRestoringId] = useState<string | null>(null);
 

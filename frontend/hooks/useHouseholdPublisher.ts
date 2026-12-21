@@ -1,5 +1,5 @@
 import { useEffect } from 'react';
-import { transactionsDB, accountsDB } from '../lib/pouchdb';
+import { transactionsDB, accountsDB, creditcardsDB, settingsDB } from '../lib/pouchdb';
 import { sharedDataService, getHouseholdId } from '../lib/localdb-services';
 
 export function useHouseholdPublisher(isOwner: boolean) {
@@ -29,9 +29,29 @@ export function useHouseholdPublisher(isOwner: boolean) {
        publish();
     });
 
+    const ccChanges = creditcardsDB.changes({
+      since: 'now',
+      live: true,
+      include_docs: false
+    }).on('change', () => {
+       console.log('Credit card changed, republishing shared data...');
+       publish();
+    });
+
+    const settingsChanges = settingsDB.changes({
+      since: 'now',
+      live: true,
+      include_docs: false
+    }).on('change', () => {
+       console.log('Settings changed, republishing shared data...');
+       publish();
+    });
+
     return () => {
       txChanges.cancel();
       accChanges.cancel();
+      ccChanges.cancel();
+      settingsChanges.cancel();
     };
   }, [isOwner]);
 

@@ -3,6 +3,7 @@
 import { useState, useEffect } from 'react';
 import { Sparkles, TrendingUp, AlertTriangle, CheckCircle, Info, RefreshCw, Zap } from 'lucide-react';
 import { transactionService, categoryService, getHouseholdId } from '@/lib/localdb-services';
+import { events, EVENTS } from '@/lib/events';
 
 // v2 Types
 type InsightPriority = 'CRITICAL' | 'HIGH' | 'MEDIUM' | 'LOW';
@@ -67,6 +68,13 @@ export function InsightsWidget() {
 
   useEffect(() => {
     fetchInsights();
+    const unsubs = [
+      events.on(EVENTS.TRANSACTIONS_CHANGED, fetchInsights),
+      events.on(EVENTS.ACCOUNTS_CHANGED, fetchInsights),
+      events.on(EVENTS.CREDIT_CARDS_CHANGED, fetchInsights),
+      events.on(EVENTS.SETTINGS_CHANGED, fetchInsights),
+    ];
+    return () => unsubs.forEach(fn => fn());
   }, []);
 
   const getIcon = (type: string) => {

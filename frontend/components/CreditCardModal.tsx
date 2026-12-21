@@ -1,7 +1,7 @@
 'use client';
 
 import { useState, useEffect } from 'react';
-import { X, CreditCard as CardIcon } from 'lucide-react';
+import { X, CreditCard as CardIcon, EyeOff } from 'lucide-react';
 import type { CreditCard } from '@/lib/db-types';
 
 interface CreditCardModalProps {
@@ -21,6 +21,7 @@ export default function CreditCardModal({ isOpen, onClose, onSubmit, initialData
   const [billingDay, setBillingDay] = useState('1');
   const [dueDays, setDueDays] = useState('20');
   const [apr, setApr] = useState('');
+  const [isIncognito, setIsIncognito] = useState(false);
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
@@ -52,6 +53,7 @@ export default function CreditCardModal({ isOpen, onClose, onSubmit, initialData
           ? String(initialData.apr)
           : ''
       );
+      setIsIncognito(Boolean(initialData.isIncognito));
     } else {
       setName('');
       setIssuer('');
@@ -60,6 +62,7 @@ export default function CreditCardModal({ isOpen, onClose, onSubmit, initialData
       setBillingDay('1');
       setDueDays('20');
       setApr('');
+      setIsIncognito(false);
     }
     setError('');
   }, [initialData, isOpen]);
@@ -89,6 +92,7 @@ export default function CreditCardModal({ isOpen, onClose, onSubmit, initialData
         billingCycle: Number.isNaN(parsedBillingDay) ? 1 : parsedBillingDay,
         paymentDueDay: Number.isNaN(parsedDueDays) ? 20 : parsedDueDays,
         apr: Number.isNaN(parsedApr) ? 0 : parsedApr,
+        isIncognito,
       });
       onClose();
     } catch (err: any) {
@@ -225,6 +229,24 @@ export default function CreditCardModal({ isOpen, onClose, onSubmit, initialData
               <p className="text-[10px] text-gray-500">Annual Interest</p>
             </div>
           </div>
+
+          <label className="flex items-center justify-between gap-3 p-3.5 rounded-xl bg-white/5 border border-white/10 cursor-pointer hover:bg-white/10 transition-colors">
+            <div className="flex items-center gap-3 min-w-0">
+              <div className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${isIncognito ? 'bg-amber-500/20 text-amber-300' : 'bg-white/5 text-gray-400'}`}>
+                <EyeOff className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <div className="text-sm font-medium text-white">Incognito Card</div>
+                <div className="text-xs text-gray-400">Hidden unless Incognito Mode is enabled in Settings</div>
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              checked={isIncognito}
+              onChange={(e) => setIsIncognito(e.target.checked)}
+              className="w-4 h-4 accent-purple-500 shrink-0 cursor-pointer"
+            />
+          </label>
 
           <div className="flex justify-end pt-4 gap-3">
             <button

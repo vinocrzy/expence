@@ -17,6 +17,7 @@ import {
   householdSettingsService,
   getHouseholdId,
 } from '@/lib/localdb-services';
+import { filterVisibleAccounts, filterVisibleCreditCards } from '@/lib/incognito';
 import {
   calculateMonthlyStats,
   calculateCategoryBreakdown,
@@ -51,25 +52,32 @@ const getUserRole = () => {
 // TRANSACTION HOOKS
 // ============================================
 
-export function useTransactions() {
+export function useTransactions(options?: { includeIncognito?: boolean }) {
+  const includeIncognito = options?.includeIncognito ?? false;
   const [transactions, setTransactions] = useState<Transaction[]>([]);
   const [loading, setLoading] = useState(true);
 
   const loadTransactions = useCallback(async () => {
     try {
       const householdId = await getHouseholdId();
-      const data = await transactionService.getAll(householdId);
+      const data = await transactionService.getAll(householdId, { includeIncognito });
       setTransactions(data);
     } catch (error) {
       console.error('Failed to load transactions:', error);
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [includeIncognito]);
 
   useEffect(() => {
     loadTransactions();
-    return events.on(EVENTS.TRANSACTIONS_CHANGED, loadTransactions);
+    const unsubs = [
+      events.on(EVENTS.TRANSACTIONS_CHANGED, loadTransactions),
+      events.on(EVENTS.ACCOUNTS_CHANGED, loadTransactions),
+      events.on(EVENTS.CREDIT_CARDS_CHANGED, loadTransactions),
+      events.on(EVENTS.SETTINGS_CHANGED, loadTransactions),
+    ];
+    return () => unsubs.forEach(fn => fn());
   }, [loadTransactions]);
 
   const addTransaction = useCallback(async (data: Omit<Transaction, 'id' | 'createdAt' | 'updatedAt' | 'householdId'>) => {
@@ -108,25 +116,36 @@ export function useTransactions() {
 // ACCOUNT HOOKS
 // ============================================
 
-export function useAccounts() {
+export function useAccounts(options?: { includeIncognito?: boolean }) {
+  const includeIncognito = options?.includeIncognito ?? false;
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [loading, setLoading] = useState(true);
 
   const loadAccounts = useCallback(async () => {
     try {
       const householdId = await getHouseholdId();
-      const data = await accountService.getAll(householdId);
-      setAccounts(data);
+      const [data, settings] = await Promise.all([
+        accountService.getAll(householdId),
+        includeIncognito ? Promise.resolve(null) : householdSettingsService.get(householdId),
+      ]);
+      const visible = includeIncognito
+        ? data
+        : filterVisibleAccounts(data, Boolean(settings?.incognitoMode));
+      setAccounts(visible);
     } catch (error) {
       console.error('Failed to load accounts:', error);
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [includeIncognito]);
 
   useEffect(() => {
     loadAccounts();
-    return events.on(EVENTS.ACCOUNTS_CHANGED, loadAccounts);
+    const unsubs = [
+      events.on(EVENTS.ACCOUNTS_CHANGED, loadAccounts),
+      events.on(EVENTS.SETTINGS_CHANGED, loadAccounts),
+    ];
+    return () => unsubs.forEach(fn => fn());
   }, [loadAccounts]);
 
   const addAccount = useCallback(async (data: Omit<Account, 'id' | 'createdAt' | 'updatedAt' | 'householdId'>) => {
@@ -211,25 +230,36 @@ export function useCategories() {
 // CREDIT CARD HOOKS
 // ============================================
 
-export function useCreditCards() {
+export function useCreditCards(options?: { includeIncognito?: boolean }) {
+  const includeIncognito = options?.includeIncognito ?? false;
   const [creditCards, setCreditCards] = useState<CreditCard[]>([]);
   const [loading, setLoading] = useState(true);
 
   const loadCreditCards = useCallback(async () => {
     try {
       const householdId = await getHouseholdId();
-      const data = await creditCardService.getAll(householdId);
-      setCreditCards(data);
+      const [data, settings] = await Promise.all([
+        creditCardService.getAll(householdId),
+        includeIncognito ? Promise.resolve(null) : householdSettingsService.get(householdId),
+      ]);
+      const visible = includeIncognito
+        ? data
+        : filterVisibleCreditCards(data, Boolean(settings?.incognitoMode));
+      setCreditCards(visible);
     } catch (error) {
       console.error('Failed to load credit cards:', error);
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [includeIncognito]);
 
   useEffect(() => {
     loadCreditCards();
-    return events.on(EVENTS.CREDIT_CARDS_CHANGED, loadCreditCards);
+    const unsubs = [
+      events.on(EVENTS.CREDIT_CARDS_CHANGED, loadCreditCards),
+      events.on(EVENTS.SETTINGS_CHANGED, loadCreditCards),
+    ];
+    return () => unsubs.forEach(fn => fn());
   }, [loadCreditCards]);
 
   const addCreditCard = useCallback(async (data: Omit<CreditCard, 'id' | 'createdAt' | 'updatedAt' | 'householdId'>) => {
@@ -395,6 +425,13 @@ export function useAnalytics(months: number = 12) {
 
   useEffect(() => {
     loadAnalytics();
+    const unsubs = [
+      events.on(EVENTS.TRANSACTIONS_CHANGED, loadAnalytics),
+      events.on(EVENTS.ACCOUNTS_CHANGED, loadAnalytics),
+      events.on(EVENTS.CREDIT_CARDS_CHANGED, loadAnalytics),
+      events.on(EVENTS.SETTINGS_CHANGED, loadAnalytics),
+    ];
+    return () => unsubs.forEach(fn => fn());
   }, [loadAnalytics]);
 
   return {
@@ -436,7 +473,11 @@ export function useHouseholdSettings() {
   }, [loadSettings]);
 
   const updateSettings = useCallback(
-    async (patch: Partial<Pick<HouseholdSettings['salaryCycle'], 'cycleType'>>) => {
+    async (
+      patch: Partial<Pick<HouseholdSettings['salaryCycle'], 'cycleType'>> & {
+        incognitoMode?: boolean;
+      },
+    ) => {
       const householdId = await getHouseholdId();
       const updated = await householdSettingsService.upsert(householdId, patch);
       setSettings(updated);
@@ -445,7 +486,12 @@ export function useHouseholdSettings() {
     [],
   );
 
-  return { settings, loading, updateSettings };
+  return {
+    settings,
+    incognitoMode: Boolean(settings?.incognitoMode),
+    loading,
+    updateSettings,
+  };
 }
 
 

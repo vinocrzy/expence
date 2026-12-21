@@ -5,6 +5,8 @@ export interface Account {
   balance?: number;
   currency: string;
   isArchived?: boolean;
+  /** When true, excluded from the app unless Incognito Mode is enabled in Settings. */
+  isIncognito?: boolean;
   /** The one account the user treats as their savings "piggy bank". */
   isPiggyBank?: boolean;
   /** Monthly savings goal for the piggy bank account. */
@@ -78,6 +80,8 @@ export interface CreditCard {
   apr?: number;
   statements?: CreditCardStatement[];
   isArchived?: boolean;
+  /** When true, excluded from the app unless Incognito Mode is enabled in Settings. */
+  isIncognito?: boolean;
   householdId: string;
   createdAt?: string;
   updatedAt?: string;
@@ -350,6 +354,8 @@ export interface HouseholdSettings {
   id: string;
   householdId: string;
   salaryCycle: SalaryCycleSettings;
+  /** When true, incognito accounts/cards and their transactions are included across the app. Defaults to false. */
+  incognitoMode?: boolean;
   /** Future: additional income sources beyond the primary salary */
   incomeSourceRules?: IncomeSourceRule[];
   createdAt?: string;

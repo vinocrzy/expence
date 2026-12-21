@@ -4,7 +4,9 @@ import { useState, useEffect, useMemo } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import Navbar from '@/components/Navbar';
 import NativeHeader from '@/components/dashboard/NativeHeader';
-import { budgetService, transactionService, categoryService, accountService, creditCardService, getHouseholdId } from '@/lib/localdb-services';
+import { budgetService, transactionService, categoryService, accountService, creditCardService, getHouseholdId, getIncognitoFilterContext } from '@/lib/localdb-services';
+import { filterVisibleAccounts, filterVisibleCreditCards } from '@/lib/incognito';
+import { events, EVENTS } from '@/lib/events';
 import { getBudgetPeriodWindow, getSalaryCycleWindow, getLastWorkingDay, filterActiveCategories } from '@/lib/budget-engine';
 import { 
     ArrowLeft, PieChart, TrendingUp, AlertCircle, 
@@ -39,7 +41,15 @@ export default function BudgetDetailPage() {
   const [activeTab, setActiveTab] = useState<'analytics' | 'envelopes'>('analytics');
 
   useEffect(() => {
-    if (id) fetchInitialData();
+    if (!id) return;
+    fetchInitialData();
+    const unsubs = [
+      events.on(EVENTS.TRANSACTIONS_CHANGED, fetchInitialData),
+      events.on(EVENTS.ACCOUNTS_CHANGED, fetchInitialData),
+      events.on(EVENTS.CREDIT_CARDS_CHANGED, fetchInitialData),
+      events.on(EVENTS.SETTINGS_CHANGED, fetchInitialData),
+    ];
+    return () => unsubs.forEach(fn => fn());
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id]);
 
@@ -48,12 +58,13 @@ export default function BudgetDetailPage() {
       setLoading(true);
       const householdId = await getHouseholdId();
       
-      const [fetchedBudget, txs, cats, accs, ccs] = await Promise.all([
+      const [fetchedBudget, txs, cats, accs, ccs, { incognitoMode }] = await Promise.all([
           budgetService.getById(id as string),
           transactionService.getAll(householdId),
           categoryService.getAll(householdId),
           accountService.getAll(householdId),
-          creditCardService.getAll(householdId)
+          creditCardService.getAll(householdId),
+          getIncognitoFilterContext(householdId)
       ]);
 
       if (!fetchedBudget) throw new Error('Budget not found');
@@ -61,7 +72,10 @@ export default function BudgetDetailPage() {
       setBudget(fetchedBudget);
       setAllTransactions(txs);
       setCategories(cats);
-      setAllAccounts([...accs, ...ccs]);
+      setAllAccounts([
+          ...filterVisibleAccounts(accs, incognitoMode),
+          ...filterVisibleCreditCards(ccs, incognitoMode),
+      ]);
       
       // If event budget, set viewDate to start date to ensure we see relevant period immediately
       if (fetchedBudget.budgetMode === 'EVENT' && fetchedBudget.startDate) {

@@ -40,7 +40,7 @@ export function usePiggyWithdrawalGuard(context: GuardContext = 'transaction') {
         const extra = tx.amount - prevAmount;
         if (extra <= 0) return true;
 
-        const txs = await transactionService.getAll(householdId);
+        const txs = await transactionService.getAll(householdId, { includeIncognito: true });
         const stats = computePiggyStats(txs, piggy.id, piggy.piggyMonthlyGoal);
         return await new Promise<boolean>(resolve => {
           const check = { piggy, amount: extra, stats, context, resolve };

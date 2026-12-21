@@ -1,10 +1,9 @@
 'use client';
 
-import { useState, useEffect } from 'react';
+import { useState } from 'react';
 import Navbar from '../../components/Navbar';
 import NativeHeader from '../../components/dashboard/NativeHeader';
-import { useBudgets, useHouseholdSettings } from '../../hooks/useLocalData';
-import { transactionService, getHouseholdId } from '../../lib/localdb-services';
+import { useBudgets, useHouseholdSettings, useTransactions } from '../../hooks/useLocalData';
 import { calculateBudgetSpent, getBudgetPeriodWindow } from '../../lib/budget-engine';
 import ConfirmationModal from '../../components/ConfirmationModal';
 import { Plus, Calendar, Target, AlertTriangle, Trash2, ArrowRight, PieChart, MoreVertical, Flag } from 'lucide-react';
@@ -16,8 +15,7 @@ export default function BudgetsPage() {
   const router = useRouter();
   const { budgets, loading: budgetsLoading, updateBudget, deleteBudget, refresh } = useBudgets();
   const { settings } = useHouseholdSettings();
-  const [transactions, setTransactions] = useState<any[]>([]);
-  const [txLoading, setTxLoading] = useState(true);
+  const { transactions, loading: txLoading } = useTransactions();
   
   const [confirmModal, setConfirmModal] = useState({
     isOpen: false,
@@ -27,22 +25,6 @@ export default function BudgetsPage() {
     isDangerous: false,
     confirmText: 'Confirm'
   });
-
-  useEffect(() => {
-    loadTransactions();
-  }, []);
-
-  const loadTransactions = async () => {
-      try {
-          const householdId = await getHouseholdId();
-          const txs = await transactionService.getAll(householdId);
-          setTransactions(txs);
-      } catch (e) {
-          console.error('Failed to load transactions', e);
-      } finally {
-          setTxLoading(false);
-      }
-  };
 
   const loading = budgetsLoading || txLoading;
 

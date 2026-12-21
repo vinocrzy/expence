@@ -5,6 +5,7 @@ import Link from 'next/link';
 import { motion } from 'framer-motion';
 import { format, differenceInDays } from 'date-fns';
 import { recurringService, transactionService, accountService, getHouseholdId } from '@/lib/localdb-services';
+import { events, EVENTS } from '@/lib/events';
 import { RecurringTransaction, Account } from '@/lib/db-types';
 import RecurringModal from '@/components/RecurringModal';
 import NativeHeader from '@/components/dashboard/NativeHeader';
@@ -47,6 +48,12 @@ export default function RecurringPage() {
 
   useEffect(() => {
     loadData();
+    const unsubs = [
+      events.on(EVENTS.ACCOUNTS_CHANGED, loadData),
+      events.on(EVENTS.CREDIT_CARDS_CHANGED, loadData),
+      events.on(EVENTS.SETTINGS_CHANGED, loadData),
+    ];
+    return () => unsubs.forEach(fn => fn());
   }, []);
 
   useEffect(() => {

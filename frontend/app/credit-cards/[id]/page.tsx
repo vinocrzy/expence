@@ -8,14 +8,15 @@ import CreditCardModal from '../../../components/CreditCardModal';
 import CreditCardPaymentModal from '../../../components/CreditCardPaymentModal';
 import ConfirmationModal from '../../../components/ConfirmationModal';
 import TransactionModal from '../../../components/TransactionModal';
-import { creditCardService, transactionService, categoryService } from '../../../lib/localdb-services';
+import Link from 'next/link';
+import { creditCardService, transactionService, categoryService, householdSettingsService } from '../../../lib/localdb-services';
 import { useAccounts } from '../../../hooks/useLocalData';
 import { useToast } from '../../../context/ToastContext';
 import { events, EVENTS } from '../../../lib/events';
 import type { CreditCard } from '../../../lib/db-types';
 import { 
     CreditCard as CreditCardIcon, Calendar, Upload, TrendingUp, DollarSign, List,
-    Pencil, Trash2
+    Pencil, Trash2, EyeOff
 } from 'lucide-react';
 
 // Wrapper
@@ -44,6 +45,7 @@ export default function CreditCardDetailsPage({ params }: { params: Promise<{ id
   });
   const [transactions, setTransactions] = useState<any[]>([]);
   const [categories, setCategories] = useState<any[]>([]);
+  const [incognitoHidden, setIncognitoHidden] = useState(false);
   
   // Transaction Modal State
   const [isTransactionModalOpen, setIsTransactionModalOpen] = useState(false);
@@ -52,6 +54,12 @@ export default function CreditCardDetailsPage({ params }: { params: Promise<{ id
 
   useEffect(() => {
     fetchData();
+    const unsubs = [
+      events.on(EVENTS.TRANSACTIONS_CHANGED, fetchData),
+      events.on(EVENTS.CREDIT_CARDS_CHANGED, fetchData),
+      events.on(EVENTS.SETTINGS_CHANGED, fetchData),
+    ];
+    return () => unsubs.forEach(fn => fn());
   }, [id]);
 
   const fetchData = async () => {
@@ -62,6 +70,16 @@ export default function CreditCardDetailsPage({ params }: { params: Promise<{ id
       if (!cardData) {
         throw new Error("Credit card not found");
       }
+
+      const settings = await householdSettingsService.get(cardData.householdId);
+      if (cardData.isIncognito && !settings?.incognitoMode) {
+        setCard(cardData);
+        setTransactions([]);
+        setCategories([]);
+        setIncognitoHidden(true);
+        return;
+      }
+      setIncognitoHidden(false);
 
       // Use getByAccount for better performance and to ensure we get transactions even if limit was an issue before
       const myTx = await transactionService.getByAccount(id);
@@ -207,6 +225,34 @@ export default function CreditCardDetailsPage({ params }: { params: Promise<{ id
   const lastStatement = (card && card.statements && card.statements.length > 0) ? card.statements[0] : null;
   const minDue = lastStatement ? Number(lastStatement.minimumDue) : 0;
   const totalDue = lastStatement ? Number(lastStatement.closingBalance) : outstanding;
+
+  if (incognitoHidden) {
+    return (
+      <div className="min-h-screen bg-black text-white font-sans pb-32 md:pb-8">
+        <Navbar />
+        <main className="max-w-xl mx-auto px-4 pt-12">
+          <NativeHeader title="Hidden Card" backUrl="/credit-cards" />
+          <div className="bg-[#1c1c1e]/80 backdrop-blur-xl border border-white/5 rounded-3xl p-8 text-center space-y-4">
+            <div className="w-14 h-14 mx-auto rounded-2xl bg-amber-500/15 border border-amber-400/20 flex items-center justify-center text-amber-300">
+              <EyeOff className="w-7 h-7" />
+            </div>
+            <h1 className="text-xl font-bold text-white">Incognito Mode is Disabled</h1>
+            <p className="text-sm text-gray-400">
+              This card is marked as Incognito. Enable Incognito Mode in Settings to view its balance, statements, and transactions.
+            </p>
+            <div className="flex items-center justify-center gap-3 pt-2">
+              <Link href="/credit-cards" className="px-4 py-2.5 rounded-xl bg-white/5 border border-white/10 text-sm font-medium text-gray-200 hover:bg-white/10 transition-colors">
+                Back to Credit Cards
+              </Link>
+              <Link href="/settings" className="px-4 py-2.5 rounded-xl bg-gradient-to-r from-blue-500 to-purple-600 text-sm font-bold text-white">
+                Open Settings
+              </Link>
+            </div>
+          </div>
+        </main>
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen bg-black text-white font-sans selection:bg-purple-500 selection:text-white pb-32 md:pb-8">

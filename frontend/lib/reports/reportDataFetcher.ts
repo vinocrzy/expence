@@ -5,8 +5,10 @@ import {
   loanService, 
   creditCardService, 
   budgetService, 
-  householdService
+  householdService,
+  getIncognitoFilterContext
 } from '../localdb-services';
+import { filterVisibleAccounts, filterVisibleCreditCards } from '../incognito';
 import { ReportFilters, ReportType, ReportData } from './types';
 import { format } from 'date-fns';
 import { getStockTransactionsByHousehold, getLatestQuotes } from '../portfolio/repository';
@@ -18,10 +20,15 @@ export async function fetchReportData(type: ReportType, filters: ReportFilters):
   const householdId = household.id;
   const generatedAt = new Date().toISOString();
 
-  // Common data
-  const accounts = await accountService.getAll(householdId);
-  const creditCards = await creditCardService.getAll(householdId);
-  const categories = await categoryService.getAll(householdId);
+  // Common data (respects global Incognito Mode)
+  const [{ incognitoMode }, allAccounts, allCreditCards, categories] = await Promise.all([
+    getIncognitoFilterContext(householdId),
+    accountService.getAll(householdId),
+    creditCardService.getAll(householdId),
+    categoryService.getAll(householdId),
+  ]);
+  const accounts = filterVisibleAccounts(allAccounts, incognitoMode);
+  const creditCards = filterVisibleCreditCards(allCreditCards, incognitoMode);
   
   const accountMap = new Map();
   accounts.forEach(a => accountMap.set(a.id, a.name));

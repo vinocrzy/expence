@@ -8,7 +8,7 @@ import { useAccounts } from '../../hooks/useLocalData';
 import { accountService } from '../../lib/localdb-services';
 import { events, EVENTS } from '../../lib/events';
 import ConfirmationModal from '../../components/ConfirmationModal';
-import { Plus, Pencil, Trash2, Archive, Wifi, CreditCard, Wallet, MoreHorizontal, PiggyBank } from 'lucide-react';
+import { Plus, Pencil, Trash2, Archive, Wifi, CreditCard, Wallet, MoreHorizontal, PiggyBank, EyeOff } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import clsx from 'clsx';
 // import {
@@ -24,7 +24,7 @@ import { useRouter } from 'next/navigation';
 
 export default function AccountsPage() {
   const router = useRouter();
-  const { accounts, loading, updateAccount, deleteAccount, refresh } = useAccounts();
+  const { accounts, loading, updateAccount, deleteAccount, refresh } = useAccounts({ includeIncognito: true });
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingAccount, setEditingAccount] = useState<any>(null);
   
@@ -76,6 +76,15 @@ export default function AccountsPage() {
     } catch (e) {
       console.error(e);
       alert('Failed to update piggy bank');
+    }
+  };
+
+  const handleToggleIncognito = async (account: any) => {
+    try {
+      await updateAccount(account.id, { isIncognito: !account.isIncognito });
+    } catch (e) {
+      console.error(e);
+      alert('Failed to update incognito status');
     }
   };
 
@@ -195,15 +204,34 @@ export default function AccountsPage() {
                         {/* Background Decoration */}
                         <div className="absolute -right-10 -top-10 w-40 h-40 bg-white/5 rounded-full blur-3xl" />
                         
-                        <div className="relative z-10 flex justify-between items-start">
-                            <div className="flex items-center gap-2 text-white/70">
-                                {account.type === 'CREDIT_CARD' ? <CreditCard className="w-5 h-5" /> : <Wallet className="w-5 h-5" />}
-                                <span className="text-xs font-bold tracking-widest uppercase opacity-80">{account.type.replace('_', ' ')}</span>
+                        <div className="relative z-10 flex justify-between items-start gap-2">
+                            <div className="flex items-center gap-2 text-white/70 min-w-0">
+                                {account.type === 'CREDIT_CARD' ? <CreditCard className="w-5 h-5 shrink-0" /> : <Wallet className="w-5 h-5 shrink-0" />}
+                                <span className="text-xs font-bold tracking-widest uppercase opacity-80 truncate">{account.type.replace('_', ' ')}</span>
+                                {account.isIncognito && (
+                                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/20 text-amber-200 border border-amber-400/30 shrink-0">
+                                        <EyeOff className="w-3 h-3" /> Incognito
+                                    </span>
+                                )}
                             </div>
                             
-                            {/* Actions Menu Trigger (Visual only, simulates chip if no actions needed, but we need edit/delete) */}
-                            {/* We'll use a simple row of refined buttons for quick actions instead of a menu for speed */}
-                            <div className="flex gap-2 opacity-0 group-hover:opacity-100 transition-opacity" onClick={e => e.stopPropagation()}>
+                            {/* Quick actions */}
+                            <div className="flex gap-1.5 opacity-100 md:opacity-0 md:group-hover:opacity-100 md:focus-within:opacity-100 transition-opacity shrink-0" onClick={e => e.stopPropagation()}>
+                                <button
+                                    type="button"
+                                    onClick={() => handleToggleIncognito(account)}
+                                    aria-pressed={!!account.isIncognito}
+                                    title={account.isIncognito ? 'Remove Incognito' : 'Mark as Incognito'}
+                                    aria-label={account.isIncognito ? `Remove incognito from ${account.name}` : `Mark ${account.name} as incognito`}
+                                    className={clsx(
+                                        "p-1.5 rounded-lg transition-colors",
+                                        account.isIncognito
+                                            ? "bg-amber-500/30 text-amber-100 hover:bg-amber-500/40"
+                                            : "bg-black/20 hover:bg-black/40 text-white/80"
+                                    )}
+                                >
+                                    <EyeOff className="w-3.5 h-3.5" />
+                                </button>
                                 <button onClick={() => handleEdit(account)} className="p-1.5 bg-black/20 hover:bg-black/40 rounded-lg text-white/80">
                                     <Pencil className="w-3.5 h-3.5" />
                                 </button>

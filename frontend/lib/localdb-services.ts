@@ -35,6 +35,14 @@ import type {
 } from './db-types';
 import { buildInitialEnvelopeConfig, applyRollover, calculateEnvelopeState, getBudgetPeriodWindow } from './budget-engine';
 import {
+  getIncognitoIds,
+  filterVisibleAccounts,
+  filterVisibleCreditCards,
+  filterVisibleTransactions,
+  filterVisibleRecurring,
+  type IncognitoFilterContext,
+} from './incognito';
+import {
   addMonths,
   allocateEmiPayment,
   allocateLedgerPayment,
@@ -85,7 +93,7 @@ export const accountService = {
     return result.docs.filter((doc: any) => doc._id !== 'household_metadata') as unknown as Account[];
   },
 
-  async getAllActive(householdId: string): Promise<Account[]> {
+  async getAllActive(householdId: string, options?: { includeIncognito?: boolean }): Promise<Account[]> {
     const result = await accountsDB.find({
       selector: {
         householdId: { $eq: householdId },
@@ -93,7 +101,10 @@ export const accountService = {
       }
     });
     
-    return result.docs.filter((doc: any) => doc._id !== 'household_metadata') as unknown as Account[];
+    const active = result.docs.filter((doc: any) => doc._id !== 'household_metadata') as unknown as Account[];
+    if (options?.includeIncognito) return active;
+    const { incognitoMode } = await getIncognitoFilterContext(householdId);
+    return filterVisibleAccounts(active, incognitoMode);
   },
 
   async getById(id: string): Promise<Account | undefined> {
@@ -150,7 +161,7 @@ export const accountService = {
   },
 
   async getPiggyBank(householdId: string): Promise<Account | undefined> {
-    const accounts = await this.getAllActive(householdId);
+    const accounts = await this.getAllActive(householdId, { includeIncognito: true });
     return accounts.find(a => a.isPiggyBank);
   },
 
@@ -175,8 +186,8 @@ export const accountService = {
   },
 
 
-  async calculateTotalBalance(householdId: string): Promise<number> {
-    const accounts = await this.getAllActive(householdId);
+  async calculateTotalBalance(householdId: string, options?: { includeIncognito?: boolean }): Promise<number> {
+    const accounts = await this.getAllActive(householdId, options);
     return accounts.reduce((sum, acc) => sum + (acc.balance || 0), 0);
   },
 };
@@ -275,7 +286,7 @@ async function applyTransferToDestination(destinationId: string, delta: number, 
 }
 
 export const transactionService = {
-  async getAll(householdId: string): Promise<Transaction[]> {
+  async getAll(householdId: string, options?: { includeIncognito?: boolean }): Promise<Transaction[]> {
     const result = await transactionsDB.find({
       selector: {
         householdId: { $eq: householdId },
@@ -283,15 +294,19 @@ export const transactionService = {
       },
       limit: 10000
     });
-    return (result.docs as unknown as Transaction[]).sort(
+    const sorted = (result.docs as unknown as Transaction[]).sort(
       (a, b) => new Date(b.date).getTime() - new Date(a.date).getTime()
     );
+    if (options?.includeIncognito) return sorted;
+    const { incognitoMode, incognitoIds } = await getIncognitoFilterContext(householdId);
+    return filterVisibleTransactions(sorted, incognitoIds, incognitoMode);
   },
 
   async getByDateRange(
     householdId: string,
     startDate: Date,
-    endDate: Date
+    endDate: Date,
+    options?: { includeIncognito?: boolean }
   ): Promise<Transaction[]> {
     const startStr = startDate.toISOString();
     const endStr = endDate.toISOString();
@@ -306,9 +321,12 @@ export const transactionService = {
       },
       limit: 10000
     });
-    return (result.docs as unknown as Transaction[]).sort(
+    const sorted = (result.docs as unknown as Transaction[]).sort(
       (a, b) => new Date(b.date).getTime() - new Date(a.date).getTime()
     );
+    if (options?.includeIncognito) return sorted;
+    const { incognitoMode, incognitoIds } = await getIncognitoFilterContext(householdId);
+    return filterVisibleTransactions(sorted, incognitoIds, incognitoMode);
   },
 
   async getByAccount(accountId: string): Promise<Transaction[]> {
@@ -660,14 +678,17 @@ export const creditCardService = {
     return result.docs as unknown as CreditCard[];
   },
 
-  async getAllActive(householdId: string): Promise<CreditCard[]> {
+  async getAllActive(householdId: string, options?: { includeIncognito?: boolean }): Promise<CreditCard[]> {
     const result = await creditcardsDB.find({
       selector: { 
         householdId: { $eq: householdId },
         isArchived: { $ne: true }
       }
     });
-    return result.docs as unknown as CreditCard[];
+    const active = result.docs as unknown as CreditCard[];
+    if (options?.includeIncognito) return active;
+    const { incognitoMode } = await getIncognitoFilterContext(householdId);
+    return filterVisibleCreditCards(active, incognitoMode);
   },
 
   async getById(id: string): Promise<CreditCard | undefined> {
@@ -1087,17 +1108,20 @@ export const recurringService = {
     return result.docs as unknown as RecurringTransaction[];
   },
 
-  async getAllActive(householdId: string): Promise<RecurringTransaction[]> {
+  async getAllActive(householdId: string, options?: { includeIncognito?: boolean }): Promise<RecurringTransaction[]> {
       const result = await recurringDB.find({
           selector: { 
               householdId: { $eq: householdId },
               status: { $eq: 'ACTIVE' }
           }
       });
-      return result.docs as unknown as RecurringTransaction[];
+      const active = result.docs as unknown as RecurringTransaction[];
+      if (options?.includeIncognito) return active;
+      const { incognitoMode, incognitoIds } = await getIncognitoFilterContext(householdId);
+      return filterVisibleRecurring(active, incognitoIds, incognitoMode);
   },
 
-  async getUpcoming(householdId: string, daysIdx: number = 30): Promise<RecurringTransaction[]> {
+  async getUpcoming(householdId: string, daysIdx: number = 30, options?: { includeIncognito?: boolean }): Promise<RecurringTransaction[]> {
       const result = await recurringDB.find({
           selector: { 
               householdId: { $eq: householdId },
@@ -1107,7 +1131,11 @@ export const recurringService = {
               // Let's fetch all active and filter in memory for complex date math if index isn't perfect
           }
       });
-      const allActive = result.docs as unknown as RecurringTransaction[];
+      let allActive = result.docs as unknown as RecurringTransaction[];
+      if (!options?.includeIncognito) {
+          const { incognitoMode, incognitoIds } = await getIncognitoFilterContext(householdId);
+          allActive = filterVisibleRecurring(allActive, incognitoIds, incognitoMode);
+      }
       
       const now = new Date();
       const limitDate = new Date();
@@ -1607,7 +1635,7 @@ export const householdSettingsService = {
 
   async upsert(
     householdId: string,
-    patch: Partial<SalaryCycleSettings>,
+    patch: Partial<SalaryCycleSettings> & { incognitoMode?: boolean },
   ): Promise<HouseholdSettings> {
     const docId = this._docId(householdId);
     const now = new Date().toISOString();
@@ -1626,6 +1654,7 @@ export const householdSettingsService = {
       salaryCycle: {
         cycleType: patch.cycleType ?? existing?.salaryCycle?.cycleType ?? 'CALENDAR',
       },
+      incognitoMode: patch.incognitoMode ?? existing?.incognitoMode ?? false,
       incomeSourceRules: existing?.incomeSourceRules ?? [],
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,
@@ -1637,4 +1666,26 @@ export const householdSettingsService = {
     return updated;
   },
 };
+
+/**
+ * Loads the current incognito visibility context for a household.
+ * When Incognito Mode is enabled, returns an empty ID set to skip filtering.
+ */
+export async function getIncognitoFilterContext(
+  householdId: string,
+): Promise<IncognitoFilterContext> {
+  const settings = await householdSettingsService.get(householdId);
+  const incognitoMode = Boolean(settings?.incognitoMode);
+  if (incognitoMode) {
+    return { incognitoMode: true, incognitoIds: new Set<string>() };
+  }
+  const [accounts, creditCards] = await Promise.all([
+    accountService.getAll(householdId),
+    creditCardService.getAll(householdId),
+  ]);
+  return {
+    incognitoMode: false,
+    incognitoIds: getIncognitoIds(accounts, creditCards),
+  };
+}
 

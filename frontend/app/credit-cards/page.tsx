@@ -9,7 +9,7 @@ import { useCreditCards } from '../../hooks/useLocalData';
 import { creditCardService } from '../../lib/localdb-services';
 import { useToast } from '../../context/ToastContext';
 import type { CreditCard as CreditCardType } from '../../lib/db-types';
-import { Plus, CreditCard, Calendar, Wifi, Trash2, Pencil } from 'lucide-react';
+import { Plus, CreditCard, Calendar, Wifi, Trash2, Pencil, EyeOff } from 'lucide-react';
 import Link from 'next/link';
 import { motion } from 'framer-motion';
 import clsx from 'clsx';
@@ -35,7 +35,7 @@ function formatOrdinalDay(day?: number): string {
 }
 
 export default function CreditCardsPage() {
-  const { creditCards: cards, loading, addCreditCard, updateCreditCard, deleteCreditCard } = useCreditCards();
+  const { creditCards: cards, loading, addCreditCard, updateCreditCard, deleteCreditCard } = useCreditCards({ includeIncognito: true });
   const { showToast } = useToast();
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingCard, setEditingCard] = useState<CreditCardType | null>(null);
@@ -72,6 +72,20 @@ export default function CreditCardsPage() {
     } else {
       await addCreditCard(data as Omit<CreditCardType, 'id' | 'createdAt' | 'updatedAt' | 'householdId'>);
       showToast('Credit card added', 'success');
+    }
+  };
+
+  const handleToggleIncognito = async (card: CreditCardType) => {
+    try {
+      const next = !card.isIncognito;
+      await updateCreditCard(card.id, { isIncognito: next });
+      showToast(
+        next ? 'Card marked as Incognito' : 'Card removed from Incognito',
+        'success'
+      );
+    } catch (error) {
+      console.error('Failed to update incognito status', error);
+      showToast('Failed to update incognito status', 'error');
     }
   };
 
@@ -171,8 +185,23 @@ export default function CreditCardsPage() {
                             transition={{ delay: index * 0.05 }}
                             className="relative group h-full"
                         >
-                            {/* Edit / Delete actions (sibling to Link for valid HTML & click isolation) */}
+                            {/* Incognito / Edit / Delete actions (sibling to Link for valid HTML & click isolation) */}
                             <div className="absolute top-5 right-5 z-20 flex items-center gap-1.5 opacity-100 md:opacity-0 md:group-hover:opacity-100 md:focus-within:opacity-100 transition-opacity">
+                                <button
+                                    type="button"
+                                    onClick={() => handleToggleIncognito(card)}
+                                    aria-pressed={!!card.isIncognito}
+                                    className={clsx(
+                                        "p-2 rounded-xl backdrop-blur-md border transition-colors",
+                                        card.isIncognito
+                                            ? "bg-amber-500/30 hover:bg-amber-500/40 border-amber-400/40 text-amber-100"
+                                            : "bg-black/40 hover:bg-black/60 border-white/10 text-white/80 hover:text-white"
+                                    )}
+                                    title={card.isIncognito ? 'Remove Incognito' : 'Mark as Incognito'}
+                                    aria-label={card.isIncognito ? `Remove incognito from ${card.name}` : `Mark ${card.name} as incognito`}
+                                >
+                                    <EyeOff className="w-4 h-4" />
+                                </button>
                                 <button
                                     type="button"
                                     onClick={() => handleOpenEdit(card)}
@@ -212,6 +241,11 @@ export default function CreditCardsPage() {
                                                     <div className="w-8 h-[1px] bg-black/20 rounded-full" />
                                                 </div>
                                                 <Wifi className="w-6 h-6 text-white/25 rotate-90 shrink-0" />
+                                                {card.isIncognito && (
+                                                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/20 text-amber-200 border border-amber-400/30 shrink-0">
+                                                        <EyeOff className="w-3 h-3" /> Incognito
+                                                    </span>
+                                                )}
                                             </div>
                                             <h3 className="text-lg font-bold text-white tracking-wider uppercase opacity-90 truncate">
                                                 {card.bankName || card.name}
