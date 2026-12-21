@@ -26,6 +26,7 @@ import PortfolioSummaryWidget from '../../components/PortfolioSummaryWidget';
 // Widgets
 import StatCard from '../../components/dashboard/StatCard';
 import CashFlowChart from '../../components/dashboard/CashFlowChart';
+import MonthlyCategoryExpenseChart from '../../components/dashboard/MonthlyCategoryExpenseChart';
 import RecentActivity from '../../components/dashboard/RecentActivity';
 import TopCategories from '../../components/dashboard/TopCategories';
 import FinancialHealth from '../../components/dashboard/FinancialHealth';
@@ -301,6 +302,11 @@ export default function DashboardPage() {
             {/* Left Column: Charts */}
             <div className="xl:col-span-2 space-y-4 md:space-y-6">
                 <CashFlowChart data={trendData} loading={isLoading} />
+                <MonthlyCategoryExpenseChart
+                    transactions={transactions}
+                    categories={categories}
+                    loading={isLoading}
+                />
                 <RecentActivity 
                     transactions={sortedTransactions}
                     accountMap={accountMap}

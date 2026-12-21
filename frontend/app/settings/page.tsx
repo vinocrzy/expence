@@ -4,13 +4,15 @@ export const dynamic = 'force-dynamic';
 
 import React, { useState } from 'react';
 import { downloadBackup, readBackupFile, importBackup } from '@/lib/backup';
-import { Loader2, Download, Upload, AlertTriangle, CheckCircle, Database, ChevronRight, User, Folder, Shield, Cloud, RefreshCw } from 'lucide-react';
+import { Loader2, Download, Upload, AlertTriangle, CheckCircle, Database, ChevronRight, User, Folder, Shield, Cloud, RefreshCw, CreditCard, ArchiveRestore } from 'lucide-react';
 import { useUser } from '@clerk/nextjs';
 import Navbar from '@/components/Navbar';
 import Link from 'next/link';
 import NativeHeader from '@/components/dashboard/NativeHeader';
 import SyncStatusIndicator from '@/components/ui/SyncStatus';
 import { useServiceWorker } from '@/hooks/useServiceWorker';
+import { useCreditCards } from '@/hooks/useLocalData';
+import { useToast } from '@/context/ToastContext';
 
 export default function SettingsPage() {
     const [loading, setLoading] = useState(false);
@@ -145,7 +147,10 @@ export default function SettingsPage() {
                         </div>
                     </div>
 
-                    {/* Group 2: Data */}
+                    {/* Group 2: Archived Credit Cards */}
+                    <ArchivedCreditCardsSection />
+
+                    {/* Group 3: Data */}
                     <div>
                         <h2 className="text-xs font-bold text-gray-500 uppercase tracking-wider mb-2 px-4">Data Management</h2>
                         <div className="bg-[#1c1c1e] rounded-2xl overflow-hidden divide-y divide-gray-800">
@@ -193,6 +198,89 @@ export default function SettingsPage() {
                     <p className="text-xs text-gray-600">PocketTogether v1.2</p>
                  </div>
              </main>
+        </div>
+    );
+}
+
+function ArchivedCreditCardsSection() {
+    const { creditCards, loading, updateCreditCard } = useCreditCards();
+    const { showToast } = useToast();
+    const [restoringId, setRestoringId] = useState<string | null>(null);
+
+    const archivedCards = creditCards.filter((card) => card.isArchived);
+
+    const handleUnarchive = async (id: string, label: string) => {
+        try {
+            setRestoringId(id);
+            await updateCreditCard(id, { isArchived: false });
+            showToast(`${label} restored to Credit Cards`, 'success');
+        } catch (err) {
+            console.error('Failed to unarchive credit card', err);
+            showToast('Failed to unarchive credit card', 'error');
+        } finally {
+            setRestoringId(null);
+        }
+    };
+
+    return (
+        <div>
+            <h2 className="text-xs font-bold text-gray-500 uppercase tracking-wider mb-2 px-4">
+                Archived Credit Cards
+            </h2>
+            <div className="bg-[#1c1c1e] rounded-2xl overflow-hidden divide-y divide-gray-800">
+                {loading ? (
+                    <div className="flex items-center gap-3 p-4 text-sm text-gray-400">
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                        <span>Loading credit cards...</span>
+                    </div>
+                ) : archivedCards.length === 0 ? (
+                    <div className="flex items-center gap-3 p-4">
+                        <div className="w-8 h-8 rounded-lg bg-gray-800 flex items-center justify-center text-gray-500 shrink-0">
+                            <CreditCard className="w-4 h-4" />
+                        </div>
+                        <span className="text-sm text-gray-400">No archived credit cards</span>
+                    </div>
+                ) : (
+                    archivedCards.map((card) => {
+                        const title = card.bankName && card.name && card.name !== card.bankName
+                            ? `${card.bankName} · ${card.name}`
+                            : (card.bankName || card.name);
+                        const outstanding = Number(card.currentOutstanding || 0);
+                        const isRestoring = restoringId === card.id;
+
+                        return (
+                            <div key={card.id} className="flex items-center justify-between gap-3 p-4">
+                                <div className="flex items-center gap-3 min-w-0">
+                                    <div className="w-8 h-8 rounded-lg bg-purple-500/20 flex items-center justify-center text-purple-400 shrink-0">
+                                        <CreditCard className="w-4 h-4" />
+                                    </div>
+                                    <div className="min-w-0">
+                                        <div className="font-medium text-white truncate">{title}</div>
+                                        <div className="text-xs text-gray-500 flex items-center gap-2 tabular-nums">
+                                            <span>•••• {card.lastFourDigits || 'CARD'}</span>
+                                            <span>·</span>
+                                            <span>₹{outstanding.toLocaleString('en-IN')}</span>
+                                        </div>
+                                    </div>
+                                </div>
+                                <button
+                                    type="button"
+                                    onClick={() => handleUnarchive(card.id, title)}
+                                    disabled={isRestoring}
+                                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/20 text-white text-xs font-semibold transition-colors disabled:opacity-50 shrink-0 cursor-pointer"
+                                >
+                                    {isRestoring ? (
+                                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                    ) : (
+                                        <ArchiveRestore className="w-3.5 h-3.5" />
+                                    )}
+                                    <span>Unarchive</span>
+                                </button>
+                            </div>
+                        );
+                    })
+                )}
+            </div>
         </div>
     );
 }

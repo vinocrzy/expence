@@ -14,6 +14,26 @@ import Link from 'next/link';
 import { motion } from 'framer-motion';
 import clsx from 'clsx';
 
+function formatOrdinalDay(day?: number): string {
+  if (!day || Number.isNaN(day) || day < 1 || day > 31) return 'Not set';
+  const mod100 = day % 100;
+  let suffix = 'th';
+  if (mod100 < 11 || mod100 > 13) {
+    switch (day % 10) {
+      case 1:
+        suffix = 'st';
+        break;
+      case 2:
+        suffix = 'nd';
+        break;
+      case 3:
+        suffix = 'rd';
+        break;
+    }
+  }
+  return `${day}${suffix} of month`;
+}
+
 export default function CreditCardsPage() {
   const { creditCards: cards, loading, addCreditCard, updateCreditCard, deleteCreditCard } = useCreditCards();
   const { showToast } = useToast();
@@ -133,8 +153,8 @@ export default function CreditCardsPage() {
         </div>
 
         {loading ? (
-             <div className="flex flex-col gap-4">
-                {[1, 2].map(i => <div key={i} className="h-56 bg-gray-900 rounded-3xl animate-pulse" />)}
+             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+                {[1, 2].map(i => <div key={i} className="min-h-[296px] bg-gray-900 rounded-3xl animate-pulse" />)}
              </div>
         ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
@@ -175,52 +195,54 @@ export default function CreditCardsPage() {
 
                             <Link href={`/credit-cards/${card.id}`} className="block h-full">
                                 <div className={clsx(
-                                    "relative h-64 rounded-3xl p-6 flex flex-col justify-between shadow-2xl overflow-hidden transition-transform group-hover:scale-[1.02] border",
+                                    "relative min-h-[296px] h-full rounded-3xl p-6 flex flex-col gap-5 shadow-2xl overflow-hidden transition-transform group-hover:scale-[1.02] border",
                                     "bg-gradient-to-br",
                                     getCardGradient(index)
                                 )}>
                                     {/* Noise Texture / Pattern */}
-                                    <div className="absolute inset-0 opacity-20 bg-[url('https://grainy-gradients.vercel.app/noise.svg')] mix-blend-overlay"></div>
-                                    <div className="absolute -top-24 -right-24 w-48 h-48 bg-white/5 rounded-full blur-3xl" />
+                                    <div className="absolute inset-0 opacity-20 bg-[url('https://grainy-gradients.vercel.app/noise.svg')] mix-blend-overlay pointer-events-none"></div>
+                                    <div className="absolute -top-24 -right-24 w-48 h-48 bg-white/5 rounded-full blur-3xl pointer-events-none" />
 
                                     {/* Top Row: Bank & Chip */}
                                     <div className="relative z-10 flex justify-between items-start pr-20">
-                                        <div>
-                                            <div className="flex items-center gap-3 mb-4">
+                                        <div className="min-w-0">
+                                            <div className="flex items-center gap-3 mb-3">
                                                 {/* Chip */}
-                                                <div className="w-11 h-8 bg-gradient-to-br from-yellow-200 to-yellow-500 rounded-md shadow-inner flex items-center justify-center opacity-90">
+                                                <div className="w-11 h-8 bg-gradient-to-br from-yellow-200 to-yellow-500 rounded-md shadow-inner flex items-center justify-center opacity-90 shrink-0">
                                                     <div className="w-8 h-[1px] bg-black/20 rounded-full" />
                                                 </div>
-                                                <Wifi className="w-6 h-6 text-white/25 rotate-90" />
+                                                <Wifi className="w-6 h-6 text-white/25 rotate-90 shrink-0" />
                                             </div>
                                             <h3 className="text-lg font-bold text-white tracking-wider uppercase opacity-90 truncate">
                                                 {card.bankName || card.name}
                                             </h3>
                                             {card.bankName && card.name && card.name !== card.bankName && (
-                                                <p className="text-xs text-white/50 truncate">{card.name}</p>
+                                                <p className="text-xs text-white/50 truncate mt-0.5">{card.name}</p>
                                             )}
                                         </div>
                                     </div>
 
                                     {/* Middle: Number & Utilization */}
-                                    <div className="relative z-10">
-                                        <div className="text-xl font-mono text-white/80 tracking-widest mb-4 flex gap-3">
+                                    <div className="relative z-10 space-y-3">
+                                        <div className="text-base sm:text-lg font-mono text-white/80 tracking-wider flex items-center gap-2.5 sm:gap-3 flex-wrap">
                                             <span>****</span>
                                             <span>****</span>
                                             <span>****</span>
-                                            <span className="text-white">{card.lastFourDigits || 'CARD'}</span>
+                                            <span className="text-white font-semibold">{card.lastFourDigits || 'CARD'}</span>
                                         </div>
 
                                         {/* Liquid Progress Bar for Utilization */}
-                                        <div className="mt-2">
-                                            <div className="flex justify-between text-xs text-white/60 mb-1 font-medium">
+                                        <div>
+                                            <div className="flex justify-between text-xs text-white/60 mb-1.5 font-medium">
                                                 <span>Limit Used</span>
-                                                <span className={utilization > 70 ? 'text-red-300' : 'text-white'}>{Math.round(utilization)}%</span>
+                                                <span className={utilization > 80 ? 'text-red-300' : utilization > 70 ? 'text-amber-300' : 'text-white'}>
+                                                    {Math.round(utilization)}%
+                                                </span>
                                             </div>
                                             <div className="h-2.5 bg-black/30 rounded-full overflow-hidden backdrop-blur-sm border border-white/5 relative">
                                                 <motion.div 
                                                     initial={{ width: 0 }}
-                                                    animate={{ width: `${Math.min(utilization, 100)}%` }}
+                                                    animate={{ width: `${Math.min(Math.max(utilization, 0), 100)}%` }}
                                                     className={clsx(
                                                         "h-full rounded-full relative",
                                                         utilization > 80 ? "bg-gradient-to-r from-red-600 to-red-500" : "bg-gradient-to-r from-blue-400 to-cyan-400"
@@ -233,17 +255,19 @@ export default function CreditCardsPage() {
                                     </div>
 
                                     {/* Bottom: Outstanding & Due Date */}
-                                    <div className="relative z-10 flex justify-between items-end mt-4 pt-4 border-t border-white/10">
-                                        <div>
-                                            <div className="text-[10px] text-white/50 uppercase font-bold tracking-wider">Outstanding</div>
-                                            <div className="text-2xl font-mono text-white tracking-tight">₹{outstanding.toLocaleString()}</div>
+                                    <div className="relative z-10 flex justify-between items-end gap-3 mt-auto pt-4 border-t border-white/10">
+                                        <div className="min-w-0">
+                                            <div className="text-[10px] text-white/50 uppercase font-bold tracking-wider mb-0.5">Outstanding</div>
+                                            <div className="text-xl sm:text-2xl font-bold font-mono text-white tracking-tight tabular-nums truncate">
+                                                ₹{outstanding.toLocaleString('en-IN')}
+                                            </div>
                                         </div>
-                                        <div className="text-right">
-                                            <div className="flex items-center gap-1 text-[10px] text-white/50 uppercase font-bold justify-end">
+                                        <div className="text-right shrink-0">
+                                            <div className="flex items-center gap-1 text-[10px] text-white/50 uppercase font-bold tracking-wider justify-end mb-0.5">
                                                 <Calendar className="w-3 h-3" /> Due Date
                                             </div>
-                                            <div className="text-sm font-medium text-white/90">
-                                                {card.paymentDueDay}th of month
+                                            <div className="text-sm font-semibold text-white/90 whitespace-nowrap">
+                                                {formatOrdinalDay(card.paymentDueDay)}
                                             </div>
                                         </div>
                                     </div>
