@@ -4,20 +4,100 @@ import { useState } from 'react';
 import Navbar from '../../components/Navbar';
 import NativeHeader from '../../components/dashboard/NativeHeader';
 import CreditCardModal from '../../components/CreditCardModal';
+import ConfirmationModal from '../../components/ConfirmationModal';
 import { useCreditCards } from '../../hooks/useLocalData';
 import { creditCardService } from '../../lib/localdb-services';
-import { Plus, CreditCard, Calendar, AlertTriangle, Wifi, Trash2 } from 'lucide-react';
+import { useToast } from '../../context/ToastContext';
+import type { CreditCard as CreditCardType } from '../../lib/db-types';
+import { Plus, CreditCard, Calendar, Wifi, Trash2, Pencil } from 'lucide-react';
 import Link from 'next/link';
 import { motion } from 'framer-motion';
 import clsx from 'clsx';
 
 export default function CreditCardsPage() {
-  const { creditCards: cards, loading, refresh } = useCreditCards();
+  const { creditCards: cards, loading, addCreditCard, updateCreditCard, deleteCreditCard } = useCreditCards();
+  const { showToast } = useToast();
   const [isModalOpen, setIsModalOpen] = useState(false);
+  const [editingCard, setEditingCard] = useState<CreditCardType | null>(null);
+  const [confirmModal, setConfirmModal] = useState({
+    isOpen: false,
+    title: '',
+    message: '',
+    onConfirm: () => {},
+    isDangerous: false,
+    confirmText: 'Confirm',
+  });
 
-  const handleCreate = async (data: any) => {
-      await creditCardService.create(data);
-      await refresh();
+  const activeCards = cards.filter((card) => !card.isArchived);
+
+  const handleOpenCreate = () => {
+    setEditingCard(null);
+    setIsModalOpen(true);
+  };
+
+  const handleOpenEdit = (card: CreditCardType) => {
+    setEditingCard(card);
+    setIsModalOpen(true);
+  };
+
+  const handleCloseModal = () => {
+    setIsModalOpen(false);
+    setEditingCard(null);
+  };
+
+  const handleSubmit = async (data: Partial<CreditCardType>) => {
+    if (editingCard) {
+      await updateCreditCard(editingCard.id, data);
+      showToast('Credit card updated', 'success');
+    } else {
+      await addCreditCard(data as Omit<CreditCardType, 'id' | 'createdAt' | 'updatedAt' | 'householdId'>);
+      showToast('Credit card added', 'success');
+    }
+  };
+
+  const handleArchive = async (id: string) => {
+    try {
+      await updateCreditCard(id, { isArchived: true });
+      showToast('Credit card archived', 'success');
+    } catch (error) {
+      console.error('Failed to archive credit card', error);
+      showToast('Failed to archive credit card', 'error');
+    }
+  };
+
+  const handleDeleteClick = (card: CreditCardType) => {
+    setConfirmModal({
+      isOpen: true,
+      title: 'Delete Credit Card?',
+      message: `Are you sure you want to delete "${card.bankName || card.name}"? This action cannot be undone.`,
+      isDangerous: true,
+      confirmText: 'Delete',
+      onConfirm: () => handleDelete(card.id),
+    });
+  };
+
+  const handleDelete = async (id: string) => {
+    try {
+      const hasTransactions = await creditCardService.hasTransactions(id);
+      if (hasTransactions) {
+        setTimeout(() => {
+          setConfirmModal({
+            isOpen: true,
+            title: 'Cannot Delete Credit Card',
+            message: 'This credit card has linked transactions and cannot be permanently deleted. Would you like to archive it instead?',
+            isDangerous: false,
+            confirmText: 'Archive Instead',
+            onConfirm: () => handleArchive(id),
+          });
+        }, 200);
+      } else {
+        await deleteCreditCard(id);
+        showToast('Credit card deleted', 'success');
+      }
+    } catch (error) {
+      console.error('Failed to delete credit card', error);
+      showToast('Failed to delete credit card', 'error');
+    }
   };
 
   // Modern Dark Gradients for Credit Cards
@@ -44,7 +124,7 @@ export default function CreditCardsPage() {
               <p className="text-gray-400 text-sm mt-1">Manage limits and payments</p>
           </div>
           <button
-            onClick={() => setIsModalOpen(true)}
+            onClick={handleOpenCreate}
             className="flex items-center gap-2 px-5 py-2.5 rounded-xl text-white bg-gray-800 border border-gray-700 hover:bg-gray-700 transition-all font-bold shadow-lg shadow-purple-500/10 active:scale-95"
           >
             <Plus className="h-5 w-5" />
@@ -58,11 +138,10 @@ export default function CreditCardsPage() {
              </div>
         ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-                {cards.map((card, index) => {
+                {activeCards.map((card, index) => {
                     const limit = Number(card.creditLimit);
                     const outstanding = Number(card.currentOutstanding || 0);
                     const utilization = limit > 0 ? (outstanding / limit) * 100 : 0;
-                    const available = limit - outstanding;
 
                     return (
                         <motion.div
@@ -70,10 +149,33 @@ export default function CreditCardsPage() {
                             initial={{ opacity: 0, y: 20 }}
                             animate={{ opacity: 1, y: 0 }}
                             transition={{ delay: index * 0.05 }}
+                            className="relative group h-full"
                         >
-                            <Link href={`/credit-cards/${card.id}`} className="block relative group h-full">
+                            {/* Edit / Delete actions (sibling to Link for valid HTML & click isolation) */}
+                            <div className="absolute top-5 right-5 z-20 flex items-center gap-1.5 opacity-100 md:opacity-0 md:group-hover:opacity-100 md:focus-within:opacity-100 transition-opacity">
+                                <button
+                                    type="button"
+                                    onClick={() => handleOpenEdit(card)}
+                                    className="p-2 rounded-xl bg-black/40 hover:bg-black/60 backdrop-blur-md border border-white/10 text-white/80 hover:text-white transition-colors"
+                                    title="Edit card"
+                                    aria-label={`Edit ${card.name}`}
+                                >
+                                    <Pencil className="w-4 h-4" />
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={() => handleDeleteClick(card)}
+                                    className="p-2 rounded-xl bg-red-500/20 hover:bg-red-500/40 backdrop-blur-md border border-red-400/20 text-red-200 hover:text-red-100 transition-colors"
+                                    title="Delete card"
+                                    aria-label={`Delete ${card.name}`}
+                                >
+                                    <Trash2 className="w-4 h-4" />
+                                </button>
+                            </div>
+
+                            <Link href={`/credit-cards/${card.id}`} className="block h-full">
                                 <div className={clsx(
-                                    "relative h-64 rounded-3xl p-6 flex flex-col justify-between shadow-2xl overflow-hidden transition-transform hover:scale-[1.02] border",
+                                    "relative h-64 rounded-3xl p-6 flex flex-col justify-between shadow-2xl overflow-hidden transition-transform group-hover:scale-[1.02] border",
                                     "bg-gradient-to-br",
                                     getCardGradient(index)
                                 )}>
@@ -82,15 +184,22 @@ export default function CreditCardsPage() {
                                     <div className="absolute -top-24 -right-24 w-48 h-48 bg-white/5 rounded-full blur-3xl" />
 
                                     {/* Top Row: Bank & Chip */}
-                                    <div className="relative z-10 flex justify-between items-start">
+                                    <div className="relative z-10 flex justify-between items-start pr-20">
                                         <div>
-                                            {/* Chip */}
-                                            <div className="w-11 h-8 bg-gradient-to-br from-yellow-200 to-yellow-500 rounded-md shadow-inner flex items-center justify-center mb-4 opacity-90">
-                                                <div className="w-8 h-[1px] bg-black/20 rounded-full" />
+                                            <div className="flex items-center gap-3 mb-4">
+                                                {/* Chip */}
+                                                <div className="w-11 h-8 bg-gradient-to-br from-yellow-200 to-yellow-500 rounded-md shadow-inner flex items-center justify-center opacity-90">
+                                                    <div className="w-8 h-[1px] bg-black/20 rounded-full" />
+                                                </div>
+                                                <Wifi className="w-6 h-6 text-white/25 rotate-90" />
                                             </div>
-                                            <h3 className="text-lg font-bold text-white tracking-wider uppercase opacity-90">{card.bankName}</h3>
+                                            <h3 className="text-lg font-bold text-white tracking-wider uppercase opacity-90 truncate">
+                                                {card.bankName || card.name}
+                                            </h3>
+                                            {card.bankName && card.name && card.name !== card.bankName && (
+                                                <p className="text-xs text-white/50 truncate">{card.name}</p>
+                                            )}
                                         </div>
-                                        <Wifi className="w-8 h-8 text-white/20 rotate-90" />
                                     </div>
 
                                     {/* Middle: Number & Utilization */}
@@ -145,13 +254,13 @@ export default function CreditCardsPage() {
                     );
                 })}
                 
-                {cards.length === 0 && (
+                {activeCards.length === 0 && (
                      <div className="col-span-full py-16 text-center border-2 border-dashed border-gray-800 rounded-3xl text-gray-500">
                         <div className="w-16 h-16 bg-gray-900 rounded-full flex items-center justify-center mx-auto mb-4">
                             <CreditCard className="h-8 w-8 text-gray-600" />
                         </div>
                         <p>No credit cards linked yet.</p>
-                        <button onClick={() => setIsModalOpen(true)} className="mt-4 text-purple-400 font-bold hover:underline">
+                        <button onClick={handleOpenCreate} className="mt-4 text-purple-400 font-bold hover:underline">
                             Link a Credit Card
                         </button>
                     </div>
@@ -161,8 +270,19 @@ export default function CreditCardsPage() {
 
         <CreditCardModal
           isOpen={isModalOpen}
-          onClose={() => setIsModalOpen(false)}
-          onSubmit={handleCreate}
+          onClose={handleCloseModal}
+          onSubmit={handleSubmit}
+          initialData={editingCard}
+        />
+
+        <ConfirmationModal
+          isOpen={confirmModal.isOpen}
+          onClose={() => setConfirmModal(prev => ({ ...prev, isOpen: false }))}
+          onConfirm={confirmModal.onConfirm}
+          title={confirmModal.title}
+          message={confirmModal.message}
+          isDangerous={confirmModal.isDangerous}
+          confirmText={confirmModal.confirmText}
         />
       </main>
     </div>

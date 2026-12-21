@@ -708,6 +708,16 @@ export const creditCardService = {
     return this.update(id, { isArchived: true });
   },
 
+  async hasTransactions(id: string): Promise<boolean> {
+    const result = await transactionsDB.find({
+      selector: {
+        accountId: { $eq: id }
+      },
+      limit: 1
+    });
+    return result.docs.length > 0;
+  },
+
   async generateStatement(creditCardId: string): Promise<void> {
     const card = await this.getById(creditCardId);
     if (!card) throw new Error('Card not found');

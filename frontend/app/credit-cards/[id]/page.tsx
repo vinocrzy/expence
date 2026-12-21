@@ -1,15 +1,21 @@
 'use client';
 
 import { useState, useEffect, use } from 'react';
+import { useRouter } from 'next/navigation';
 import Navbar from '../../../components/Navbar';
 import NativeHeader from '../../../components/dashboard/NativeHeader';
+import CreditCardModal from '../../../components/CreditCardModal';
 import CreditCardPaymentModal from '../../../components/CreditCardPaymentModal';
+import ConfirmationModal from '../../../components/ConfirmationModal';
 import TransactionModal from '../../../components/TransactionModal';
-import { creditCardService, transactionService, accountService, categoryService } from '../../../lib/localdb-services';
+import { creditCardService, transactionService, categoryService } from '../../../lib/localdb-services';
 import { useAccounts } from '../../../hooks/useLocalData';
+import { useToast } from '../../../context/ToastContext';
+import { events, EVENTS } from '../../../lib/events';
+import type { CreditCard } from '../../../lib/db-types';
 import { 
-    CreditCard as CreditCardIcon, Calendar, Upload, AlertCircle, TrendingUp, DollarSign, List,
-    ArrowUpRight, ArrowDownLeft
+    CreditCard as CreditCardIcon, Calendar, Upload, TrendingUp, DollarSign, List,
+    Pencil, Trash2
 } from 'lucide-react';
 
 // Wrapper
@@ -20,11 +26,22 @@ function TransactionModalWrapper(props: any) {
 export default function CreditCardDetailsPage({ params }: { params: Promise<{ id: string }> }) {
   const resolvedParams = use(params);
   const id = resolvedParams.id;
+  const router = useRouter();
+  const { showToast } = useToast();
   
-  const [card, setCard] = useState<any>(null);
+  const [card, setCard] = useState<CreditCard | null>(null);
   const { accounts } = useAccounts();
   const [loading, setLoading] = useState(true);
   const [isPaymentOpen, setIsPaymentOpen] = useState(false);
+  const [isEditModalOpen, setIsEditModalOpen] = useState(false);
+  const [confirmModal, setConfirmModal] = useState({
+    isOpen: false,
+    title: '',
+    message: '',
+    onConfirm: () => {},
+    isDangerous: false,
+    confirmText: 'Confirm',
+  });
   const [transactions, setTransactions] = useState<any[]>([]);
   const [categories, setCategories] = useState<any[]>([]);
   
@@ -63,6 +80,7 @@ export default function CreditCardDetailsPage({ params }: { params: Promise<{ id
   };
 
   const handlePayment = async (data: { amount: number, sourceAccountId: string, date: string, type: string, recordTransaction?: boolean }) => {
+      if (!card) return;
       const { amount, sourceAccountId, date, recordTransaction } = data;
       
       if (recordTransaction) {
@@ -71,7 +89,7 @@ export default function CreditCardDetailsPage({ params }: { params: Promise<{ id
 
            setTransactionInitialData({
               amount: amount,
-              description: `Bill Payment for ${card.bankName} ${card.name}`,
+              description: `Bill Payment for ${card.bankName || ''} ${card.name}`.trim(),
               categoryId: '', 
               accountId: sourceAccountId, 
               date: date,
@@ -87,10 +105,67 @@ export default function CreditCardDetailsPage({ params }: { params: Promise<{ id
   };
   
   const handleTransactionSuccess = async () => {
-      if (pendingPaymentUpdate) {
+      if (pendingPaymentUpdate && card) {
           await creditCardService.recordPayment(card.id, pendingPaymentUpdate.amount);
           await fetchData();
           setPendingPaymentUpdate(null);
+      }
+  };
+
+  const handleEditSubmit = async (data: Partial<CreditCard>) => {
+      await creditCardService.update(id, data);
+      events.emit(EVENTS.CREDIT_CARDS_CHANGED);
+      await fetchData();
+      showToast('Credit card updated', 'success');
+  };
+
+  const handleArchiveCard = async () => {
+      try {
+          await creditCardService.archive(id);
+          events.emit(EVENTS.CREDIT_CARDS_CHANGED);
+          showToast('Credit card archived', 'success');
+          router.push('/credit-cards');
+      } catch (e) {
+          console.error(e);
+          showToast('Failed to archive credit card', 'error');
+      }
+  };
+
+  const handleDeleteClick = () => {
+      if (!card) return;
+      setConfirmModal({
+          isOpen: true,
+          title: 'Delete Credit Card?',
+          message: `Are you sure you want to delete "${card.bankName || card.name}"? This action cannot be undone.`,
+          isDangerous: true,
+          confirmText: 'Delete',
+          onConfirm: handleDeleteCard,
+      });
+  };
+
+  const handleDeleteCard = async () => {
+      try {
+          const hasTransactions = await creditCardService.hasTransactions(id);
+          if (hasTransactions) {
+              setTimeout(() => {
+                  setConfirmModal({
+                      isOpen: true,
+                      title: 'Cannot Delete Credit Card',
+                      message: 'This credit card has linked transactions and cannot be permanently deleted. Would you like to archive it instead?',
+                      isDangerous: false,
+                      confirmText: 'Archive Instead',
+                      onConfirm: handleArchiveCard,
+                  });
+              }, 200);
+          } else {
+              await creditCardService.delete(id);
+              events.emit(EVENTS.CREDIT_CARDS_CHANGED);
+              showToast('Credit card deleted', 'success');
+              router.push('/credit-cards');
+          }
+      } catch (e) {
+          console.error(e);
+          showToast('Failed to delete credit card', 'error');
       }
   };
   
@@ -161,6 +236,22 @@ export default function CreditCardDetailsPage({ params }: { params: Promise<{ id
             
             <div className="flex items-center gap-3">
                  <button 
+                  onClick={() => setIsEditModalOpen(true)}
+                  disabled={loading || !card}
+                  className="px-4 py-2 bg-gray-800 border border-gray-700 text-white rounded-xl hover:bg-gray-700 transition-colors font-medium flex items-center gap-2 text-sm disabled:opacity-50"
+                >
+                    <Pencil className="h-4 w-4" />
+                    Edit
+                </button>
+                 <button 
+                  onClick={handleDeleteClick}
+                  disabled={loading || !card}
+                  className="px-4 py-2 bg-red-900/20 border border-red-500/40 text-red-400 rounded-xl hover:bg-red-900/40 transition-colors font-medium flex items-center gap-2 text-sm disabled:opacity-50"
+                >
+                    <Trash2 className="h-4 w-4" />
+                    Delete
+                </button>
+                 <button 
                   onClick={handleSimulateCharge}
                   disabled={loading}
                   className="px-4 py-2 bg-gray-800 border border-gray-700 text-white rounded-xl hover:bg-gray-700 transition-colors font-medium text-sm disabled:opacity-50"
@@ -210,9 +301,18 @@ export default function CreditCardDetailsPage({ params }: { params: Promise<{ id
                 <Upload className="h-5 w-5 text-gray-400" /> Charge
             </button>
              <button 
-                  className="py-3 bg-[#1c1c1e] border border-white/10 text-gray-400 rounded-2xl font-medium flex flex-col items-center justify-center gap-1 text-xs disabled:opacity-50"
+                  onClick={() => setIsEditModalOpen(true)}
+                  disabled={loading || !card}
+                  className="py-3 bg-[#1c1c1e] border border-white/10 text-white rounded-2xl font-medium flex flex-col items-center justify-center gap-1 text-xs disabled:opacity-50"
             >
-                <TrendingUp className="h-5 w-5" /> Analytics
+                <Pencil className="h-5 w-5 text-blue-400" /> Edit
+            </button>
+             <button 
+                  onClick={handleDeleteClick}
+                  disabled={loading || !card}
+                  className="col-span-3 py-2.5 bg-red-900/20 border border-red-500/30 text-red-400 rounded-2xl font-medium flex items-center justify-center gap-2 text-xs disabled:opacity-50"
+            >
+                <Trash2 className="h-4 w-4" /> Delete Credit Card
             </button>
         </div>
 
@@ -392,6 +492,23 @@ export default function CreditCardDetailsPage({ params }: { params: Promise<{ id
             accounts={accounts}
             minDue={minDue}
             totalDue={totalDue}
+        />
+
+        <CreditCardModal
+            isOpen={isEditModalOpen}
+            onClose={() => setIsEditModalOpen(false)}
+            onSubmit={handleEditSubmit}
+            initialData={card}
+        />
+
+        <ConfirmationModal
+            isOpen={confirmModal.isOpen}
+            onClose={() => setConfirmModal(prev => ({ ...prev, isOpen: false }))}
+            onConfirm={confirmModal.onConfirm}
+            title={confirmModal.title}
+            message={confirmModal.message}
+            isDangerous={confirmModal.isDangerous}
+            confirmText={confirmModal.confirmText}
         />
         
         {isTransactionModalOpen && (
