@@ -37,39 +37,58 @@ export interface TrendData {
 }
 
 /**
- * Calculate monthly stats for a date range
+ * Collects IDs of categories marked as unaccountable (excluded from analytics/spending calculations).
  */
-export async function calculateMonthlyStats(
-  householdId: string,
-  startDate: Date,
-  endDate: Date
-): Promise<MonthlyStats[]> {
-  const transactions = await transactionService.getByDateRange(
-    householdId,
-    startDate,
-    endDate
-  );
+export function getUnaccountableCategoryIds(
+  categories: Pick<Category, 'id' | 'isUnaccountable'>[]
+): Set<string> {
+  const ids = new Set<string>();
+  for (const cat of categories) {
+    if (cat.isUnaccountable) ids.add(cat.id);
+  }
+  return ids;
+}
 
+/**
+ * Computes monthly stats from in-memory transactions and categories,
+ * excluding transactions (or split portions) belonging to unaccountable categories.
+ */
+export function computeMonthlyStats(
+  transactions: Transaction[],
+  categories: Category[] = []
+): MonthlyStats[] {
+  const unaccountableIds = getUnaccountableCategoryIds(categories);
   const monthlyMap = new Map<string, { income: number; expense: number; investment: number; debt: number }>();
+
+  const addAmount = (monthKey: string, type: Transaction['type'], amount: number) => {
+    if (!amount) return;
+    if (!monthlyMap.has(monthKey)) {
+      monthlyMap.set(monthKey, { income: 0, expense: 0, investment: 0, debt: 0 });
+    }
+    const stats = monthlyMap.get(monthKey)!;
+    if (type === 'INCOME') {
+      stats.income += amount;
+    } else if (type === 'EXPENSE') {
+      stats.expense += amount;
+    } else if (type === 'INVESTMENT') {
+      stats.investment += amount;
+    } else if (type === 'DEBT') {
+      stats.debt += amount;
+    }
+  };
 
   transactions.forEach((t) => {
     const date = new Date(t.date);
     const monthKey = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`;
-    
-    if (!monthlyMap.has(monthKey)) {
-      monthlyMap.set(monthKey, { income: 0, expense: 0, investment: 0, debt: 0 });
-    }
 
-    const stats = monthlyMap.get(monthKey)!;
-    if (t.type === 'INCOME') {
-      stats.income += t.amount;
-    } else if (t.type === 'EXPENSE') {
-      stats.expense += t.amount;
-    } else if (t.type === 'INVESTMENT') {
-      stats.investment += t.amount;
-    } else if (t.type === 'DEBT') {
-        // Debt payments usually count as "outflow" but are distinct from expense
-        stats.debt += t.amount;
+    if (t.isSplit && t.splits && t.splits.length > 0) {
+      t.splits.forEach((split) => {
+        if (split.categoryId && unaccountableIds.has(split.categoryId)) return;
+        addAmount(monthKey, t.type, split.amount);
+      });
+    } else {
+      if (t.categoryId && unaccountableIds.has(t.categoryId)) return;
+      addAmount(monthKey, t.type, t.amount);
     }
   });
 
@@ -80,43 +99,57 @@ export async function calculateMonthlyStats(
     expense: stats.expense,
     investment: stats.investment,
     debt: stats.debt,
-    net: stats.income - stats.expense, // Net Cash Flow usually just Income - Expense? Or should it include Investment outflow?
-    // For now, let's keep Net = Income - Expense. Investment is "Asset reallocation".
+    net: stats.income - stats.expense,
   })).sort((a, b) => a.month.localeCompare(b.month));
 }
 
 /**
- * Calculate category breakdown for expenses
+ * Calculate monthly stats for a date range
  */
-export async function calculateCategoryBreakdown(
+export async function calculateMonthlyStats(
   householdId: string,
   startDate: Date,
-  endDate: Date,
-  type: 'INCOME' | 'EXPENSE' = 'EXPENSE'
-): Promise<CategoryBreakdown[]> {
+  endDate: Date
+): Promise<MonthlyStats[]> {
   const [transactions, categories] = await Promise.all([
     transactionService.getByDateRange(householdId, startDate, endDate),
-    categoryService.getAll(householdId)
+    categoryService.getAll(householdId),
   ]);
 
-  const categoryLookup = new Map(categories.map(c => [c.id, c]));
+  return computeMonthlyStats(transactions, categories);
+}
 
+/**
+ * Computes category breakdown from in-memory transactions and categories,
+ * excluding unaccountable categories (and Investment/Debt categories for expenses).
+ * Percentages are calculated against the included total.
+ */
+export function computeCategoryBreakdown(
+  transactions: Transaction[],
+  categories: Category[],
+  type: 'INCOME' | 'EXPENSE' = 'EXPENSE'
+): CategoryBreakdown[] {
+  const categoryLookup = new Map(categories.map(c => [c.id, c]));
   const filtered = transactions.filter((t) => t.type === type);
-  const total = filtered.reduce((sum, t) => sum + t.amount, 0);
 
   // Group by category
   const categoryMap = new Map<string, { amount: number; count: number }>();
 
+  const shouldExclude = (categoryId: string): boolean => {
+    const category = categoryLookup.get(categoryId);
+    if (!category) return false;
+    if (category.isUnaccountable) return true;
+    if (type === 'EXPENSE' && (category.type === 'INVESTMENT' || category.type === 'DEBT')) {
+      return true;
+    }
+    return false;
+  };
+
   filtered.forEach((t) => {
-    if (t.isSplit && t.splits) {
+    if (t.isSplit && t.splits && t.splits.length > 0) {
         t.splits.forEach(split => {
             const categoryId = split.categoryId || 'uncategorized';
-            
-            // Exclude Investment/Debt from Expense Breakdown
-            if (type === 'EXPENSE') {
-                const category = categoryLookup.get(categoryId);
-                if (category && (category.type === 'INVESTMENT' || category.type === 'DEBT')) return;
-            }
+            if (shouldExclude(categoryId)) return;
 
             if (!categoryMap.has(categoryId)) {
                 categoryMap.set(categoryId, { amount: 0, count: 0 });
@@ -127,12 +160,7 @@ export async function calculateCategoryBreakdown(
         });
     } else {
         const categoryId = t.categoryId || 'uncategorized';
-
-        // Exclude Investment/Debt from Expense Breakdown
-        if (type === 'EXPENSE') {
-            const category = categoryLookup.get(categoryId);
-            if (category && (category.type === 'INVESTMENT' || category.type === 'DEBT')) return;
-        }
+        if (shouldExclude(categoryId)) return;
 
         if (!categoryMap.has(categoryId)) {
             categoryMap.set(categoryId, { amount: 0, count: 0 });
@@ -142,6 +170,8 @@ export async function calculateCategoryBreakdown(
         cat.count += 1;
     }
   });
+
+  const total = Array.from(categoryMap.values()).reduce((sum, data) => sum + data.amount, 0);
 
   // Convert to array
   return Array.from(categoryMap.entries())
@@ -160,6 +190,23 @@ export async function calculateCategoryBreakdown(
 }
 
 /**
+ * Calculate category breakdown for expenses
+ */
+export async function calculateCategoryBreakdown(
+  householdId: string,
+  startDate: Date,
+  endDate: Date,
+  type: 'INCOME' | 'EXPENSE' = 'EXPENSE'
+): Promise<CategoryBreakdown[]> {
+  const [transactions, categories] = await Promise.all([
+    transactionService.getByDateRange(householdId, startDate, endDate),
+    categoryService.getAll(householdId)
+  ]);
+
+  return computeCategoryBreakdown(transactions, categories, type);
+}
+
+/**
  * Calculate sub-category breakdown for a specific category
  */
 export async function calculateSubCategoryBreakdown(
@@ -173,7 +220,7 @@ export async function calculateSubCategoryBreakdown(
     categoryService.getById(categoryId)
   ]);
 
-  if (!category) return [];
+  if (!category || category.isUnaccountable) return [];
 
   // Filter transactions that are either directly in this category OR have a split in this category
   const filtered = transactions.filter((t) => {
@@ -242,20 +289,12 @@ export async function calculateSubCategoryBreakdown(
 }
 
 /**
- * Calculate daily/weekly trends
+ * Computes daily/weekly trends from in-memory transactions.
  */
-export async function calculateTrends(
-  householdId: string,
-  startDate: Date,
-  endDate: Date,
+export function computeTrends(
+  transactions: Transaction[],
   granularity: 'daily' | 'weekly' = 'daily'
-): Promise<TrendData[]> {
-  const transactions = await transactionService.getByDateRange(
-    householdId,
-    startDate,
-    endDate
-  );
-
+): TrendData[] {
   // Group by date
   const trendMap = new Map<string, { income: number; expense: number; investment: number; debt: number }>();
 
@@ -300,6 +339,24 @@ export async function calculateTrends(
       debt: data.debt,
     }))
     .sort((a, b) => a.date.localeCompare(b.date));
+}
+
+/**
+ * Calculate daily/weekly trends
+ */
+export async function calculateTrends(
+  householdId: string,
+  startDate: Date,
+  endDate: Date,
+  granularity: 'daily' | 'weekly' = 'daily'
+): Promise<TrendData[]> {
+  const transactions = await transactionService.getByDateRange(
+    householdId,
+    startDate,
+    endDate
+  );
+
+  return computeTrends(transactions, granularity);
 }
 
 /**
@@ -372,17 +429,23 @@ export interface CashFlowSummary {
   averageDailyExpense: number;
 }
 
-export async function getCashFlowSummary(
-  householdId: string,
+/**
+ * Computes cash flow summary from in-memory transactions already scoped to [startDate, endDate].
+ */
+export function computeCashFlowSummary(
+  transactions: Transaction[],
   startDate: Date,
   endDate: Date
-): Promise<CashFlowSummary> {
-  const income = await transactionService.getTotalIncome(householdId, startDate, endDate);
-  const expense = await transactionService.getTotalExpense(householdId, startDate, endDate);
-  const savingsRate = await calculateSavingsRate(householdId, startDate, endDate);
-  
+): CashFlowSummary {
+  const income = transactions
+    .filter(t => t.type === 'INCOME')
+    .reduce((sum, t) => sum + t.amount, 0);
+  const expense = transactions
+    .filter(t => t.type === 'EXPENSE')
+    .reduce((sum, t) => sum + t.amount, 0);
+  const savingsRate = income === 0 ? 0 : ((income - expense) / income) * 100;
   const days = Math.ceil((endDate.getTime() - startDate.getTime()) / (1000 * 60 * 60 * 24));
-  
+
   return {
     totalIncome: income,
     totalExpense: expense,
@@ -391,6 +454,15 @@ export async function getCashFlowSummary(
     averageDailyIncome: days > 0 ? income / days : 0,
     averageDailyExpense: days > 0 ? expense / days : 0,
   };
+}
+
+export async function getCashFlowSummary(
+  householdId: string,
+  startDate: Date,
+  endDate: Date
+): Promise<CashFlowSummary> {
+  const transactions = await transactionService.getByDateRange(householdId, startDate, endDate);
+  return computeCashFlowSummary(transactions, startDate, endDate);
 }
 
 // ============================================

@@ -330,6 +330,7 @@ export default function TransactionsPage() {
         transaction={quickEditTransaction}
         categories={categories}
         accounts={allAccounts}
+        onSave={updateTransaction}
         onSuccess={() => {
              setIsQuickEditOpen(false);
              setQuickEditTransaction(null);

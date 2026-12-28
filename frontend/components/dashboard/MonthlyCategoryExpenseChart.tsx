@@ -96,8 +96,8 @@ export default function MonthlyCategoryExpenseChart({
       const categoryId = rawCatId || 'uncategorized';
       const category = categoryLookup.get(categoryId);
 
-      // Exclude Investment & Debt categories from expense breakdown (matches analytics logic)
-      if (category && (category.type === 'INVESTMENT' || category.type === 'DEBT')) {
+      // Exclude Investment, Debt, and unaccountable categories from expense breakdown
+      if (category && (category.type === 'INVESTMENT' || category.type === 'DEBT' || category.isUnaccountable)) {
         return;
       }
 

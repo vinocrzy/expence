@@ -5,6 +5,7 @@ import Link from 'next/link';
 import Navbar from '../../components/Navbar';
 import NativeHeader from '../../components/dashboard/NativeHeader';
 import { useTransactions, useCategories } from '../../hooks/useLocalData';
+import { getUnaccountableCategoryIds } from '../../lib/analytics';
 import { usePortfolio } from '../../hooks/usePortfolio';
 import { 
     BarChart2, TrendingUp, TrendingDown, 
@@ -71,23 +72,34 @@ export default function AnalyticsPage() {
         return { start, end };
     }, [range, months, customStart, customEnd]);
 
-    const categoryOptions = useMemo(() => categories.map(c => ({ 
-        id: c.id, 
-        label: c.name, 
-        color: c.color 
-    })), [categories]);
+    const unaccountableCategoryIds = useMemo(
+        () => getUnaccountableCategoryIds(categories),
+        [categories]
+    );
 
-    // Compute available tag options from transactions in range
+    const categoryOptions = useMemo(() => categories
+        .filter(c => !c.isUnaccountable)
+        .map(c => ({ 
+            id: c.id, 
+            label: c.name, 
+            color: c.color 
+        })), [categories]);
+
+    // Compute available tag options from accountable transactions in range
     const tagOptions = useMemo(() => {
         const tagSet = new Set<string>();
         transactions.forEach(t => {
             const d = new Date(t.date);
-            if (d >= dateRange.start && d <= dateRange.end && t.tags) {
+            if (d < dateRange.start || d > dateRange.end || !t.tags) return;
+            const hasAccountablePortion = (t.isSplit && t.splits && t.splits.length > 0)
+                ? t.splits.some(s => !s.categoryId || !unaccountableCategoryIds.has(s.categoryId))
+                : (!t.categoryId || !unaccountableCategoryIds.has(t.categoryId));
+            if (hasAccountablePortion) {
                 t.tags.forEach(tag => tagSet.add(tag));
             }
         });
         return Array.from(tagSet).sort().map(tag => ({ id: tag, label: tag }));
-    }, [transactions, dateRange]);
+    }, [transactions, dateRange, unaccountableCategoryIds]);
 
     // Helper: does a transaction match the selected tags filter?
     const matchesTags = (t: any) => {
@@ -95,15 +107,27 @@ export default function AnalyticsPage() {
         return t.tags && t.tags.some((tag: string) => selectedTagIds.includes(tag));
     };
 
-    // Filter transactions (Global - Date Range + Tag filter)
+    // Helper: accountable amount of a transaction (excludes unaccountable categories / splits)
+    const getAccountableAmount = (t: any) => {
+        if (t.isSplit && t.splits && t.splits.length > 0) {
+            return t.splits.reduce((sum: number, s: any) => {
+                if (s.categoryId && unaccountableCategoryIds.has(s.categoryId)) return sum;
+                return sum + s.amount;
+            }, 0);
+        }
+        if (t.categoryId && unaccountableCategoryIds.has(t.categoryId)) return 0;
+        return t.amount;
+    };
+
+    // Filter transactions (Global - Date Range + Tag filter + accountable only)
     const filteredTransactions = useMemo(() => {
          return transactions.filter(t => {
             const d = new Date(t.date);
             const inDate = d >= dateRange.start && d <= dateRange.end;
             const isExpense = t.type === 'EXPENSE';
-            return inDate && isExpense && matchesTags(t);
+            return inDate && isExpense && matchesTags(t) && getAccountableAmount(t) > 0;
         }).sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
-    }, [transactions, dateRange, selectedTagIds]);
+    }, [transactions, dateRange, selectedTagIds, unaccountableCategoryIds]);
     
     // 1. Calculate Monthly Trend Data
     const chartMonthlyData = useMemo(() => {
@@ -123,10 +147,12 @@ export default function AnalyticsPage() {
             if (d >= dateRange.start && d <= dateRange.end && matchesTags(t)) {
                 const key = format(d, 'MMM');
                 if (data[key]) {
-                    if (t.type === 'INCOME') data[key].income += t.amount;
-                    if (t.type === 'EXPENSE') data[key].expense += t.amount;
-                    if (t.type === 'INVESTMENT') data[key].investment += t.amount;
-                    if (t.type === 'DEBT') data[key].debt += t.amount;
+                    const accountableAmount = getAccountableAmount(t);
+                    if (accountableAmount === 0) return;
+                    if (t.type === 'INCOME') data[key].income += accountableAmount;
+                    if (t.type === 'EXPENSE') data[key].expense += accountableAmount;
+                    if (t.type === 'INVESTMENT') data[key].investment += accountableAmount;
+                    if (t.type === 'DEBT') data[key].debt += accountableAmount;
                 }
             }
         });
@@ -140,7 +166,7 @@ export default function AnalyticsPage() {
                 debt: stats.debt || 0
             }))
         };
-    }, [transactions, dateRange, selectedTagIds]);
+    }, [transactions, dateRange, selectedTagIds, unaccountableCategoryIds]);
 
     // 2. Calculate Category Breakdown (with Drill-down)
     const chartCategoryData = useMemo(() => {
@@ -160,9 +186,8 @@ export default function AnalyticsPage() {
                     // Get Category object
                     const cat = categories.find(c => c.id === catId);
                     
-                    // Exclude DEBT/INVESTMENT types from Expense Breakdown
-                    // (Even if transaction type is EXPENSE, if category is improper, exclude it to match user request)
-                    if (cat && (cat.type === 'DEBT' || cat.type === 'INVESTMENT')) return;
+                    // Exclude DEBT/INVESTMENT/unaccountable categories from Expense Breakdown
+                    if (cat && (cat.type === 'DEBT' || cat.type === 'INVESTMENT' || cat.isUnaccountable)) return;
 
                     const catName = cat?.name || 'Uncategorized';
 
@@ -247,6 +272,7 @@ export default function AnalyticsPage() {
              if (tKey !== thisMonthKey && tKey !== lastMonthKey) return;
 
              const processAmount = (catId: string, amount: number) => {
+                 if (catId && unaccountableCategoryIds.has(catId)) return;
                  if (selectedCategoryIds.length > 0) {
                      if (!catId || !selectedCategoryIds.includes(catId)) return;
                  }
@@ -266,7 +292,7 @@ export default function AnalyticsPage() {
             { name: 'Last', amount: lastMonthTotal, fill: '#6b7280' },
             { name: 'This', amount: thisMonthTotal, fill: thisMonthTotal > lastMonthTotal ? '#ef4444' : '#10b981' }
         ];
-    }, [selectedCategoryIds, transactions, selectedTagIds]);
+    }, [selectedCategoryIds, transactions, selectedTagIds, unaccountableCategoryIds]);
 
     // 5. Tag Breakdown Data
     const tagBreakdownData = useMemo(() => {
@@ -274,15 +300,17 @@ export default function AnalyticsPage() {
         transactions.forEach(t => {
             const d = new Date(t.date);
             if (d >= dateRange.start && d <= dateRange.end && t.type === 'EXPENSE' && t.tags) {
+                const accountableAmount = getAccountableAmount(t);
+                if (accountableAmount === 0) return;
                 t.tags.forEach(tag => {
-                    tagMap.set(tag, (tagMap.get(tag) || 0) + t.amount);
+                    tagMap.set(tag, (tagMap.get(tag) || 0) + accountableAmount);
                 });
             }
         });
         return Array.from(tagMap.entries())
             .map(([name, value]) => ({ name, value }))
             .sort((a, b) => b.value - a.value);
-    }, [transactions, dateRange]);
+    }, [transactions, dateRange, unaccountableCategoryIds]);
 
 
     // Portfolio allocation chart data

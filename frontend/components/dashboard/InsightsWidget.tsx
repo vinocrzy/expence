@@ -68,11 +68,21 @@ export function InsightsWidget() {
 
   useEffect(() => {
     fetchInsights();
+    let scheduled = false;
+    const scheduleFetch = () => {
+      if (scheduled) return;
+      scheduled = true;
+      queueMicrotask(() => {
+        scheduled = false;
+        fetchInsights();
+      });
+    };
     const unsubs = [
-      events.on(EVENTS.TRANSACTIONS_CHANGED, fetchInsights),
-      events.on(EVENTS.ACCOUNTS_CHANGED, fetchInsights),
-      events.on(EVENTS.CREDIT_CARDS_CHANGED, fetchInsights),
-      events.on(EVENTS.SETTINGS_CHANGED, fetchInsights),
+      events.on(EVENTS.TRANSACTIONS_CHANGED, scheduleFetch),
+      events.on(EVENTS.ACCOUNTS_CHANGED, scheduleFetch),
+      events.on(EVENTS.CREDIT_CARDS_CHANGED, scheduleFetch),
+      events.on(EVENTS.CATEGORIES_CHANGED, scheduleFetch),
+      events.on(EVENTS.SETTINGS_CHANGED, scheduleFetch),
     ];
     return () => unsubs.forEach(fn => fn());
   }, []);

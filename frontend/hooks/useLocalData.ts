@@ -5,7 +5,7 @@
 
 'use client';
 
-import { useState, useEffect, useCallback, useMemo } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
   transactionService,
   accountService,
@@ -36,6 +36,23 @@ import type {
 import { events, EVENTS } from '@/lib/events';
 import { computePiggyStats } from '@/lib/piggy-bank';
 
+// Coalesce synchronous bursts of events (e.g. tx + account + card) into a single
+// microtask reload so mutations don't trigger 3x redundant PouchDB reads.
+function createCoalescedRunner(fn: () => void) {
+  let scheduled = false;
+  return () => {
+    if (scheduled) return;
+    scheduled = true;
+    queueMicrotask(() => {
+      scheduled = false;
+      fn();
+    });
+  };
+}
+
+const sortTransactionsDesc = (list: Transaction[]) =>
+  [...list].sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+
 // Helper to get role
 const getUserRole = () => {
     if (typeof window !== 'undefined') {
@@ -56,32 +73,41 @@ export function useTransactions(options?: { includeIncognito?: boolean }) {
   const includeIncognito = options?.includeIncognito ?? false;
   const [transactions, setTransactions] = useState<Transaction[]>([]);
   const [loading, setLoading] = useState(true);
+  const loadSeqRef = useRef(0);
 
   const loadTransactions = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     try {
       const householdId = await getHouseholdId();
       const data = await transactionService.getAll(householdId, { includeIncognito });
-      setTransactions(data);
+      if (seq === loadSeqRef.current) {
+        setTransactions(data);
+      }
     } catch (error) {
       console.error('Failed to load transactions:', error);
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [includeIncognito]);
 
   useEffect(() => {
     loadTransactions();
+    const scheduledReload = createCoalescedRunner(loadTransactions);
     const unsubs = [
-      events.on(EVENTS.TRANSACTIONS_CHANGED, loadTransactions),
-      events.on(EVENTS.ACCOUNTS_CHANGED, loadTransactions),
-      events.on(EVENTS.CREDIT_CARDS_CHANGED, loadTransactions),
-      events.on(EVENTS.SETTINGS_CHANGED, loadTransactions),
+      events.on(EVENTS.TRANSACTIONS_CHANGED, scheduledReload),
+      events.on(EVENTS.ACCOUNTS_CHANGED, scheduledReload),
+      events.on(EVENTS.CREDIT_CARDS_CHANGED, scheduledReload),
+      events.on(EVENTS.SETTINGS_CHANGED, scheduledReload),
     ];
     return () => unsubs.forEach(fn => fn());
   }, [loadTransactions]);
 
   const addTransaction = useCallback(async (data: Omit<Transaction, 'id' | 'createdAt' | 'updatedAt' | 'householdId'>) => {
     const transaction = await transactionService.create(data);
+    loadSeqRef.current++;
+    setTransactions(prev => sortTransactionsDesc([transaction, ...prev.filter(t => t.id !== transaction.id)]));
     events.emit(EVENTS.TRANSACTIONS_CHANGED);
     events.emit(EVENTS.ACCOUNTS_CHANGED); // Adding transaction might change account balance
     events.emit(EVENTS.CREDIT_CARDS_CHANGED); // ...or a credit card's outstanding
@@ -89,14 +115,19 @@ export function useTransactions(options?: { includeIncognito?: boolean }) {
   }, []);
 
   const updateTransaction = useCallback(async (id: string, data: Partial<Transaction>) => {
-    await transactionService.update(id, data);
+    const updated = await transactionService.update(id, data);
+    loadSeqRef.current++;
+    setTransactions(prev => sortTransactionsDesc(prev.map(t => (t.id === id ? updated : t))));
     events.emit(EVENTS.TRANSACTIONS_CHANGED);
     events.emit(EVENTS.ACCOUNTS_CHANGED);
     events.emit(EVENTS.CREDIT_CARDS_CHANGED);
+    return updated;
   }, []);
 
   const deleteTransaction = useCallback(async (id: string) => {
     await transactionService.delete(id);
+    loadSeqRef.current++;
+    setTransactions(prev => prev.filter(t => t.id !== id));
     events.emit(EVENTS.TRANSACTIONS_CHANGED);
     events.emit(EVENTS.ACCOUNTS_CHANGED);
     events.emit(EVENTS.CREDIT_CARDS_CHANGED);
@@ -141,9 +172,10 @@ export function useAccounts(options?: { includeIncognito?: boolean }) {
 
   useEffect(() => {
     loadAccounts();
+    const scheduledReload = createCoalescedRunner(loadAccounts);
     const unsubs = [
-      events.on(EVENTS.ACCOUNTS_CHANGED, loadAccounts),
-      events.on(EVENTS.SETTINGS_CHANGED, loadAccounts),
+      events.on(EVENTS.ACCOUNTS_CHANGED, scheduledReload),
+      events.on(EVENTS.SETTINGS_CHANGED, scheduledReload),
     ];
     return () => unsubs.forEach(fn => fn());
   }, [loadAccounts]);
@@ -202,17 +234,21 @@ export function useCategories() {
   const addCategory = useCallback(async (data: Omit<Category, 'id' | 'createdAt' | 'updatedAt' | 'householdId'>) => {
     // householdId is handled by the service internally
     const category = await categoryService.create(data);
+    setCategories(prev => [...prev.filter(c => c.id !== category.id), category]);
     events.emit(EVENTS.CATEGORIES_CHANGED);
     return category;
   }, []);
 
   const updateCategory = useCallback(async (id: string, data: Partial<Category>) => {
-    await categoryService.update(id, data);
+    const updated = await categoryService.update(id, data);
+    setCategories(prev => prev.map(c => (c.id === id ? updated : c)));
     events.emit(EVENTS.CATEGORIES_CHANGED);
+    return updated;
   }, []);
 
   const deleteCategory = useCallback(async (id: string) => {
     await categoryService.delete(id);
+    setCategories(prev => prev.filter(c => c.id !== id));
     events.emit(EVENTS.CATEGORIES_CHANGED);
   }, []);
 
@@ -255,9 +291,10 @@ export function useCreditCards(options?: { includeIncognito?: boolean }) {
 
   useEffect(() => {
     loadCreditCards();
+    const scheduledReload = createCoalescedRunner(loadCreditCards);
     const unsubs = [
-      events.on(EVENTS.CREDIT_CARDS_CHANGED, loadCreditCards),
-      events.on(EVENTS.SETTINGS_CHANGED, loadCreditCards),
+      events.on(EVENTS.CREDIT_CARDS_CHANGED, scheduledReload),
+      events.on(EVENTS.SETTINGS_CHANGED, scheduledReload),
     ];
     return () => unsubs.forEach(fn => fn());
   }, [loadCreditCards]);
@@ -425,11 +462,13 @@ export function useAnalytics(months: number = 12) {
 
   useEffect(() => {
     loadAnalytics();
+    const scheduledReload = createCoalescedRunner(loadAnalytics);
     const unsubs = [
-      events.on(EVENTS.TRANSACTIONS_CHANGED, loadAnalytics),
-      events.on(EVENTS.ACCOUNTS_CHANGED, loadAnalytics),
-      events.on(EVENTS.CREDIT_CARDS_CHANGED, loadAnalytics),
-      events.on(EVENTS.SETTINGS_CHANGED, loadAnalytics),
+      events.on(EVENTS.TRANSACTIONS_CHANGED, scheduledReload),
+      events.on(EVENTS.ACCOUNTS_CHANGED, scheduledReload),
+      events.on(EVENTS.CREDIT_CARDS_CHANGED, scheduledReload),
+      events.on(EVENTS.CATEGORIES_CHANGED, scheduledReload),
+      events.on(EVENTS.SETTINGS_CHANGED, scheduledReload),
     ];
     return () => unsubs.forEach(fn => fn());
   }, [loadAnalytics]);

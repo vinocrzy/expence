@@ -1,0 +1,145 @@
+import { describe, expect, it, vi } from 'vitest';
+
+vi.mock('./localdb-services', () => ({
+  transactionService: {},
+  accountService: {},
+  categoryService: {},
+}));
+
+import {
+  computeCategoryBreakdown,
+  computeMonthlyStats,
+  getUnaccountableCategoryIds,
+} from './analytics';
+import type { Category, Transaction } from './db-types';
+
+const categories: Category[] = [
+  { id: 'cat-food', name: 'Food', type: 'EXPENSE', color: '#ef4444', householdId: 'h1' },
+  { id: 'cat-travel', name: 'Travel', type: 'EXPENSE', color: '#3b82f6', householdId: 'h1' },
+  {
+    id: 'cat-reimburse',
+    name: 'Reimbursable',
+    type: 'EXPENSE',
+    color: '#f59e0b',
+    isUnaccountable: true,
+    householdId: 'h1',
+  },
+  { id: 'cat-invest', name: 'Mutual Funds', type: 'INVESTMENT', color: '#10b981', householdId: 'h1' },
+  { id: 'cat-salary', name: 'Salary', type: 'INCOME', color: '#22c55e', householdId: 'h1' },
+  {
+    id: 'cat-cashback',
+    name: 'Cashback',
+    type: 'INCOME',
+    color: '#8b5cf6',
+    isUnaccountable: true,
+    householdId: 'h1',
+  },
+];
+
+const transactions: Transaction[] = [
+  {
+    id: 'tx-1',
+    amount: 600,
+    type: 'EXPENSE',
+    date: '2026-12-10T10:00:00.000Z',
+    categoryId: 'cat-food',
+    accountId: 'acc-1',
+    householdId: 'h1',
+  },
+  {
+    id: 'tx-2',
+    amount: 400,
+    type: 'EXPENSE',
+    date: '2026-12-11T10:00:00.000Z',
+    categoryId: 'cat-travel',
+    accountId: 'acc-1',
+    householdId: 'h1',
+  },
+  {
+    id: 'tx-3',
+    amount: 1000,
+    type: 'EXPENSE',
+    date: '2026-12-12T10:00:00.000Z',
+    categoryId: 'cat-reimburse',
+    accountId: 'acc-1',
+    householdId: 'h1',
+  },
+  {
+    id: 'tx-4',
+    amount: 500,
+    type: 'EXPENSE',
+    date: '2026-12-13T10:00:00.000Z',
+    accountId: 'acc-1',
+    householdId: 'h1',
+    isSplit: true,
+    splits: [
+      { id: 's-1', amount: 200, categoryId: 'cat-food' },
+      { id: 's-2', amount: 300, categoryId: 'cat-reimburse' },
+    ],
+  },
+  {
+    id: 'tx-5',
+    amount: 250,
+    type: 'EXPENSE',
+    date: '2026-12-14T10:00:00.000Z',
+    categoryId: 'cat-invest',
+    accountId: 'acc-1',
+    householdId: 'h1',
+  },
+  {
+    id: 'tx-6',
+    amount: 5000,
+    type: 'INCOME',
+    date: '2026-12-01T10:00:00.000Z',
+    categoryId: 'cat-salary',
+    accountId: 'acc-1',
+    householdId: 'h1',
+  },
+  {
+    id: 'tx-7',
+    amount: 500,
+    type: 'INCOME',
+    date: '2026-12-02T10:00:00.000Z',
+    categoryId: 'cat-cashback',
+    accountId: 'acc-1',
+    householdId: 'h1',
+  },
+];
+
+describe('unaccountable category filtering in analytics', () => {
+  it('collects only IDs of categories marked unaccountable', () => {
+    const ids = getUnaccountableCategoryIds(categories);
+    expect(Array.from(ids).sort()).toEqual(['cat-cashback', 'cat-reimburse']);
+  });
+
+  it('excludes unaccountable and investment/debt categories from expense breakdown and renormalizes percentages', () => {
+    const breakdown = computeCategoryBreakdown(transactions, categories, 'EXPENSE');
+
+    expect(breakdown.map((b) => b.categoryId)).toEqual(['cat-food', 'cat-travel']);
+    expect(breakdown[0].amount).toBe(800); // 600 + 200 split
+    expect(breakdown[0].transactionCount).toBe(2);
+    expect(breakdown[1].amount).toBe(400);
+    expect(breakdown[0].percentage).toBeCloseTo((800 / 1200) * 100, 5);
+    expect(breakdown[1].percentage).toBeCloseTo((400 / 1200) * 100, 5);
+  });
+
+  it('excludes unaccountable categories and split portions from monthly stats', () => {
+    const stats = computeMonthlyStats(transactions, categories);
+    expect(stats).toHaveLength(1);
+    expect(stats[0]).toEqual({
+      month: '2026-12',
+      income: 5000, // excludes 500 cashback
+      expense: 1450, // 600 food + 400 travel + 200 food split + 250 invest (excludes 1000 + 300 reimbursable)
+      investment: 0,
+      debt: 0,
+      net: 3550,
+    });
+  });
+
+  it('excludes unaccountable categories from income breakdown too', () => {
+    const breakdown = computeCategoryBreakdown(transactions, categories, 'INCOME');
+    expect(breakdown.map((b) => b.categoryId)).toEqual(['cat-salary']);
+    expect(breakdown[0].amount).toBe(5000);
+    expect(breakdown[0].percentage).toBe(100);
+  });
+});

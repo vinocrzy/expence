@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react';
 import { X, Save, Tag } from 'lucide-react';
 import { Transaction, Category } from '../lib/db-types';
 import { transactionService } from '../lib/localdb-services';
+import { events, EVENTS } from '../lib/events';
 
 interface QuickEditModalProps {
   isOpen: boolean;
@@ -10,6 +11,7 @@ interface QuickEditModalProps {
   accounts: any[]; // For currency display if needed
   categories: Category[];
   onSuccess: () => void;
+  onSave?: (id: string, data: Partial<Transaction>) => Promise<any>;
   onEditFully?: (transaction: Transaction) => void;
 }
 
@@ -19,6 +21,7 @@ export default function QuickEditModal({
   transaction,
   categories,
   onSuccess,
+  onSave,
   onEditFully
 }: QuickEditModalProps) {
   const [categoryId, setCategoryId] = useState('');
@@ -40,11 +43,19 @@ export default function QuickEditModal({
       e.preventDefault();
       setLoading(true);
       try {
-          await transactionService.update(transaction.id, {
+          const patch = {
               categoryId,
               subCategoryId: subCategoryId || undefined, // undefined to remove if empty
               description
-          });
+          };
+          if (onSave) {
+              await onSave(transaction.id, patch);
+          } else {
+              await transactionService.update(transaction.id, patch);
+              events.emit(EVENTS.TRANSACTIONS_CHANGED);
+              events.emit(EVENTS.ACCOUNTS_CHANGED);
+              events.emit(EVENTS.CREDIT_CARDS_CHANGED);
+          }
           onSuccess();
           onClose();
       } catch (err) {

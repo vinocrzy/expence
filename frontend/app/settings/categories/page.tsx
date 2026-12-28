@@ -7,7 +7,7 @@ import CategoryModal from '../../../components/CategoryModal';
 import { useCategories } from '../../../hooks/useLocalData';
 import { useAuth } from '../../../context/AuthContext';
 import { Category } from '../../../lib/db-types';
-import { Plus, Tag, Edit2, ArrowDownCircle, ArrowUpCircle, RefreshCw, EyeOff, CheckCircle, ChevronRight } from 'lucide-react';
+import { Plus, Tag, Edit2, ArrowDownCircle, ArrowUpCircle, RefreshCw, EyeOff, CheckCircle, ChevronRight, Ban } from 'lucide-react';
 import clsx from 'clsx';
 import { motion } from 'framer-motion';
 
@@ -46,6 +46,16 @@ export default function CategoriesSettingsPage() {
           await updateCategory(category.id, { isActive: !category.isActive });
       } catch (error) {
           console.error('Failed to toggle status', error);
+          refresh();
+      }
+  };
+
+  const toggleUnaccountable = async (e: React.MouseEvent, category: Category) => {
+      e.stopPropagation();
+      try {
+          await updateCategory(category.id, { isUnaccountable: !category.isUnaccountable });
+      } catch (error) {
+          console.error('Failed to toggle unaccountable status', error);
           refresh();
       }
   };
@@ -115,6 +125,7 @@ export default function CategoriesSettingsPage() {
                                 isLast={i === expenseCategories.length - 1}
                                 onEdit={() => handleEdit(cat)} 
                                 onToggle={(e) => toggleStatus(e, cat)}
+                                onToggleUnaccountable={(e) => toggleUnaccountable(e, cat)}
                               />
                           ))}
                       </div>
@@ -135,6 +146,7 @@ export default function CategoriesSettingsPage() {
                                 isLast={i === incomeCategories.length - 1}
                                 onEdit={() => handleEdit(cat)} 
                                 onToggle={(e) => toggleStatus(e, cat)}
+                                onToggleUnaccountable={(e) => toggleUnaccountable(e, cat)}
                               />
                           ))}
                       </div>
@@ -155,6 +167,7 @@ export default function CategoriesSettingsPage() {
                                 isLast={i === investmentCategories.length - 1}
                                 onEdit={() => handleEdit(cat)} 
                                 onToggle={(e) => toggleStatus(e, cat)}
+                                onToggleUnaccountable={(e) => toggleUnaccountable(e, cat)}
                               />
                           ))}
                       </div>
@@ -175,6 +188,7 @@ export default function CategoriesSettingsPage() {
                                 isLast={i === debtCategories.length - 1}
                                 onEdit={() => handleEdit(cat)} 
                                 onToggle={(e) => toggleStatus(e, cat)}
+                                onToggleUnaccountable={(e) => toggleUnaccountable(e, cat)}
                               />
                           ))}
                       </div>
@@ -202,15 +216,15 @@ export default function CategoriesSettingsPage() {
   );
 }
 
-function CategoryRow({ category, isLast, onEdit, onToggle }: { category: Category, isLast: boolean, onEdit: () => void, onToggle: (e: React.MouseEvent) => void }) {
+function CategoryRow({ category, isLast, onEdit, onToggle, onToggleUnaccountable }: { category: Category, isLast: boolean, onEdit: () => void, onToggle: (e: React.MouseEvent) => void, onToggleUnaccountable: (e: React.MouseEvent) => void }) {
     return (
         <div 
             onClick={onEdit}
             className={`flex items-center justify-between p-4 cursor-pointer hover:bg-white/5 transition-colors group ${!isLast ? 'border-b border-white/5' : ''}`}
         >
-            <div className="flex items-center gap-4">
+            <div className="flex items-center gap-4 min-w-0">
                 <div 
-                    className="w-10 h-10 rounded-full flex items-center justify-center text-white shadow-inner relative"
+                    className="w-10 h-10 rounded-full flex items-center justify-center text-white shadow-inner relative shrink-0"
                     style={{ backgroundColor: category.isActive ? category.color : '#27272a' }}
                 >
                     <Tag className="h-4 w-4 fill-white/20" />
@@ -220,16 +234,37 @@ function CategoryRow({ category, isLast, onEdit, onToggle }: { category: Categor
                         </div>
                     )}
                 </div>
-                <div>
+                <div className="min-w-0 flex items-center gap-2 flex-wrap">
                     <div className={clsx("font-bold text-[15px] transition-colors", category.isActive ? "text-white" : "text-gray-500 line-through")}>
                         {category.name}
                     </div>
+                    {category.isUnaccountable && (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wide bg-amber-500/15 text-amber-300 border border-amber-500/25">
+                            <Ban className="w-2.5 h-2.5" />
+                            Unaccountable
+                        </span>
+                    )}
                 </div>
             </div>
             
-            <div className="flex items-center gap-3">
+            <div className="flex items-center gap-2 shrink-0">
                  <button 
+                    type="button"
+                    onClick={onToggleUnaccountable}
+                    title={category.isUnaccountable ? 'Mark as accountable (include in calculations)' : 'Mark as unaccountable (exclude from calculations)'}
+                    className={clsx(
+                        "w-8 h-8 rounded-full flex items-center justify-center transition-all",
+                        category.isUnaccountable
+                            ? "bg-amber-500/20 text-amber-300 hover:bg-amber-500/30"
+                            : "bg-white/5 text-gray-400 hover:bg-amber-500/20 hover:text-amber-300"
+                    )}
+                 >
+                     <Ban className="w-4 h-4" />
+                 </button>
+                 <button 
+                    type="button"
                     onClick={onToggle}
+                    title={category.isActive ? 'Hide category' : 'Show category'}
                     className={clsx(
                         "w-8 h-8 rounded-full flex items-center justify-center transition-all",
                         category.isActive ? "bg-white/5 text-gray-400 hover:bg-red-500/20 hover:text-red-400" : "bg-green-500/20 text-green-400"

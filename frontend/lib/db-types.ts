@@ -50,6 +50,8 @@ export interface Category {
   color?: string;
   subCategories?: { id: string; name: string }[]; // New: Sub-categories
   isActive?: boolean; // Default true
+  /** When true, excluded from expense calculations in Category Expenses, Top Spending, and Analytics. */
+  isUnaccountable?: boolean;
   householdId: string;
   createdAt?: string;
   updatedAt?: string;
