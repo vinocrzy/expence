@@ -1,14 +1,16 @@
 /**
  * Portfolio Module - Public API
- * 
+ *
  * Barrel exports for easier imports
  */
 
-// Types
 export type {
   StockTransaction,
+  ChargeBreakdown,
   MarketQuote,
   MarketSnapshot,
+  TaxLot,
+  ClosedPosition,
   Holding,
   PortfolioSummary,
   PortfolioAnalytics,
@@ -18,8 +20,11 @@ export type {
   ConcentrationRisk,
   PortfolioError,
   Exchange,
+  InstrumentType,
   TransactionType,
   MarketSession,
+  PriceSource,
+  GainTerm,
   SymbolRequest,
   MarketSyncResponse,
   MarketSyncRequest,
@@ -30,10 +35,14 @@ export type {
   AnalyticsCalculationInput,
 } from './types';
 
-// Repository
+export {
+  calculateIndianDeliveryCharges,
+  INDIAN_CHARGE_RATES,
+} from './charges';
+export type { ChargeOptions } from './charges';
+
 export {
   portfolioDB,
-  // initPortfolioDB removed - using central initDB from pouchdb.ts
   addStockTransaction,
   updateStockTransaction,
   deleteStockTransaction,
@@ -49,15 +58,16 @@ export {
   clearPortfolioData,
 } from './repository';
 
-// Holdings Calculator
 export {
   calculateHoldings,
   calculateHoldingForSymbol,
   validateTransaction,
   calculateRealizedPnL,
+  getSymbolKey,
+  getPortfolioTodayIST,
+  sortTransactionsByDate,
 } from './holdings-calculator';
 
-// Analytics
 export {
   calculatePortfolioAnalytics,
   calculatePortfolioAnalyticsSimple,
@@ -69,7 +79,6 @@ export {
 
 export type { PortfolioInsight } from './portfolio-analytics';
 
-// Market Sync
 export {
   syncMarketPrices,
   syncIfNeeded,
