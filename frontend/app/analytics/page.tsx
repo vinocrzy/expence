@@ -1,852 +1,680 @@
 'use client';
 
-import { useState, useMemo } from 'react';
+import { useMemo, useState } from 'react';
 import Link from 'next/link';
-import Navbar from '../../components/Navbar';
-import NativeHeader from '../../components/dashboard/NativeHeader';
-import { useTransactions, useCategories } from '../../hooks/useLocalData';
-import { getUnaccountableCategoryIds } from '../../lib/analytics';
-import { usePortfolio } from '../../hooks/usePortfolio';
-import { 
-    BarChart2, TrendingUp, TrendingDown, 
-    RefreshCw, Layers, PieChart as PieIcon, Activity,
-    AlertCircle, Check, ChevronDown, Filter, ArrowUpRight,
-    PiggyBank, HandCoins, Tag, Briefcase, ExternalLink, Calendar
+import Navbar from '@/components/Navbar';
+import NativeHeader from '@/components/dashboard/NativeHeader';
+import MultiSelect from '@/components/ui/MultiSelect';
+import {
+  useAccounts,
+  useBudgets,
+  useCategories,
+  useCreditCards,
+  useHouseholdSettings,
+  useTransactions,
+} from '@/hooks/useLocalData';
+import { usePortfolio } from '@/hooks/usePortfolio';
+import { getUnaccountableCategoryIds } from '@/lib/analytics';
+import {
+  buildDateWindow,
+  computeDeepAnalytics,
+  type AnalyticsRange,
+  type CategoryStat,
+} from '@/lib/analytics-insights';
+import ExpensesOverviewTab from '@/components/analytics/ExpensesOverviewTab';
+import ExpensesTrendsTab from '@/components/analytics/ExpensesTrendsTab';
+import ExpensesCategoriesTab from '@/components/analytics/ExpensesCategoriesTab';
+import ExpensesInsightsTab from '@/components/analytics/ExpensesInsightsTab';
+import PortfolioAnalyticsTab from '@/components/analytics/PortfolioAnalyticsTab';
+import { formatINR } from '@/components/analytics/shared';
+import {
+  Activity,
+  BarChart2,
+  Briefcase,
+  Calendar,
+  ExternalLink,
+  FileDown,
+  Filter,
+  PieChart as PieIcon,
+  RefreshCw,
+  RotateCcw,
+  Sparkles,
+  TrendingUp,
+  X,
 } from 'lucide-react';
-import { 
-    PieChart, Pie, Cell, BarChart, Bar, 
-    XAxis, YAxis, Tooltip, ResponsiveContainer, Legend
-} from 'recharts';
-import clsx from 'clsx';
+import { AnimatePresence, motion } from 'framer-motion';
 import { format } from 'date-fns';
-import NativeSegmentedControl from '../../components/ui/NativeSegmentedControl';
-import MultiSelect from '../../components/ui/MultiSelect';
+import clsx from 'clsx';
 
-// Colors for charts
-const COLORS = ['#8b5cf6', '#ec4899', '#3b82f6', '#10b981', '#f59e0b', '#ef4444', '#6366f1', '#14b8a6'];
+type ExpensesSubTab = 'OVERVIEW' | 'TRENDS' | 'CATEGORIES' | 'INSIGHTS';
+
+const RANGE_OPTIONS: { value: AnalyticsRange; label: string }[] = [
+  { value: 'THIS_MONTH', label: 'This Mo' },
+  { value: '30D', label: '30D' },
+  { value: '3M', label: '3M' },
+  { value: '6M', label: '6M' },
+  { value: '1Y', label: '1Y' },
+  { value: 'ALL', label: 'All' },
+  { value: 'CUSTOM', label: 'Custom' },
+];
 
 export default function AnalyticsPage() {
-    const [view, setView] = useState<'EXPENSES' | 'PORTFOLIO'>('EXPENSES');
-    const [range, setRange] = useState<'MONTH' | 'QUARTER' | 'YEAR' | 'CUSTOM'>('MONTH');
-    const months = range === 'YEAR' ? 12 : range === 'QUARTER' ? 3 : 1;
+  const [view, setView] = useState<'EXPENSES' | 'PORTFOLIO'>('EXPENSES');
+  const [subTab, setSubTab] = useState<ExpensesSubTab>('OVERVIEW');
+  const [range, setRange] = useState<AnalyticsRange>('THIS_MONTH');
+  const [showFilters, setShowFilters] = useState(false);
 
-    // Custom date range state
-    const today = new Date().toISOString().substring(0, 10);
-    const firstOfMonth = new Date(new Date().getFullYear(), new Date().getMonth(), 1).toISOString().substring(0, 10);
-    const [customStart, setCustomStart] = useState(firstOfMonth);
-    const [customEnd, setCustomEnd] = useState(today);
-    
-    // Load raw data
-    const { transactions, loading: txLoading } = useTransactions();
-    const { categories, loading: catLoading } = useCategories();
-    const loading = txLoading || catLoading;
+  const todayStr = new Date().toISOString().substring(0, 10);
+  const firstOfMonthStr = new Date(
+    new Date().getFullYear(),
+    new Date().getMonth(),
+    1
+  )
+    .toISOString()
+    .substring(0, 10);
+  const [customStart, setCustomStart] = useState(firstOfMonthStr);
+  const [customEnd, setCustomEnd] = useState(todayStr);
 
-    // Portfolio data
-    const {
-        holdings,
-        summary: portfolioSummary,
-        analytics: portfolioAnalytics,
-        loading: portfolioLoading,
-    } = usePortfolio();
+  // Filters
+  const [selectedCategoryIds, setSelectedCategoryIds] = useState<string[]>([]);
+  const [selectedTagIds, setSelectedTagIds] = useState<string[]>([]);
+  const [selectedAccountIds, setSelectedAccountIds] = useState<string[]>([]);
 
-    // -- State for Independent Filters --
-    const [selectedCategoryIds, setSelectedCategoryIds] = useState<string[]>([]); // Empty = ALL
-    const [selectedTagIds, setSelectedTagIds] = useState<string[]>([]); // Empty = ALL
-    
-    // Drill-down State
-    const [selectedDrilldownCategory, setSelectedDrilldownCategory] = useState<string | null>(null);
-    
-    // Calculate date range for filtering transactions
-    const dateRange = useMemo(() => {
-        if (range === 'CUSTOM' && customStart && customEnd) {
-            const start = new Date(customStart);
-            const end = new Date(customEnd);
-            start.setHours(0, 0, 0, 0);
-            end.setHours(23, 59, 59, 999);
-            return { start, end };
-        }
-        const end = new Date();
-        const start = new Date();
-        start.setMonth(start.getMonth() - months);
-        start.setHours(0,0,0,0);
-        return { start, end };
-    }, [range, months, customStart, customEnd]);
+  // Category drilldown + inline transaction inspector modal
+  const [drilldownCategoryId, setDrilldownCategoryId] = useState<string | null>(null);
+  const [inspectCategory, setInspectCategory] = useState<{
+    id: string;
+    name: string;
+  } | null>(null);
 
-    const unaccountableCategoryIds = useMemo(
-        () => getUnaccountableCategoryIds(categories),
-        [categories]
+  // Local-first data hooks
+  const { transactions, loading: txLoading } = useTransactions();
+  const { categories, loading: catLoading } = useCategories();
+  const { accounts } = useAccounts();
+  const { creditCards } = useCreditCards();
+  const { budgets } = useBudgets();
+  const { settings } = useHouseholdSettings();
+  const loading = txLoading || catLoading;
+
+  // Portfolio data
+  const {
+    holdings,
+    summary: portfolioSummary,
+    analytics: portfolioAnalytics,
+    insights: portfolioInsights,
+    transactions: stockTransactions,
+    loading: portfolioLoading,
+  } = usePortfolio();
+
+  const dateWindow = useMemo(
+    () => buildDateWindow(range, customStart, customEnd, transactions),
+    [range, customStart, customEnd, transactions]
+  );
+
+  const unaccountableCategoryIds = useMemo(
+    () => getUnaccountableCategoryIds(categories),
+    [categories]
+  );
+
+  const categoryOptions = useMemo(
+    () =>
+      categories
+        .filter((c) => !c.isUnaccountable && c.type !== 'INCOME')
+        .map((c) => ({ id: c.id, label: c.name, color: c.color })),
+    [categories]
+  );
+
+  const tagOptions = useMemo(() => {
+    const tagSet = new Set<string>();
+    for (const t of transactions) {
+      if (!t.tags) continue;
+      const d = new Date(t.date);
+      if (d < dateWindow.start || d > dateWindow.end) continue;
+      const hasAccountable =
+        t.isSplit && t.splits && t.splits.length > 0
+          ? t.splits.some(
+              (s) => !s.categoryId || !unaccountableCategoryIds.has(s.categoryId)
+            )
+          : !t.categoryId || !unaccountableCategoryIds.has(t.categoryId);
+      if (hasAccountable) t.tags.forEach((tag) => tagSet.add(tag));
+    }
+    return Array.from(tagSet)
+      .sort()
+      .map((tag) => ({ id: tag, label: tag }));
+  }, [transactions, dateWindow, unaccountableCategoryIds]);
+
+  const accountOptions = useMemo(() => {
+    const accOpts = accounts
+      .filter((a) => !a.isArchived)
+      .map((a) => ({ id: a.id, label: a.name, color: '#3b82f6' }));
+    const cardOpts = creditCards
+      .filter((c) => !c.isArchived)
+      .map((c) => ({
+        id: c.id,
+        label: `${c.name || c.bankName || 'Card'} (Card)`,
+        color: '#f59e0b',
+      }));
+    return [...accOpts, ...cardOpts];
+  }, [accounts, creditCards]);
+
+  const activeFilterCount =
+    (selectedCategoryIds.length > 0 ? 1 : 0) +
+    (selectedTagIds.length > 0 ? 1 : 0) +
+    (selectedAccountIds.length > 0 ? 1 : 0);
+
+  const resetFilters = () => {
+    setSelectedCategoryIds([]);
+    setSelectedTagIds([]);
+    setSelectedAccountIds([]);
+    setDrilldownCategoryId(null);
+  };
+
+  const toggleTagFilter = (tag: string) => {
+    setSelectedTagIds((prev) =>
+      prev.includes(tag) ? prev.filter((t) => t !== tag) : [...prev, tag]
     );
+  };
 
-    const categoryOptions = useMemo(() => categories
-        .filter(c => !c.isUnaccountable)
-        .map(c => ({ 
-            id: c.id, 
-            label: c.name, 
-            color: c.color 
-        })), [categories]);
+  // Run deep analytics engine
+  const analyticsData = useMemo(
+    () =>
+      computeDeepAnalytics({
+        transactions,
+        categories,
+        accounts,
+        creditCards,
+        budgets,
+        settings,
+        window: dateWindow,
+        filters: {
+          categoryIds: selectedCategoryIds,
+          tagIds: selectedTagIds,
+          accountIds: selectedAccountIds,
+        },
+      }),
+    [
+      transactions,
+      categories,
+      accounts,
+      creditCards,
+      budgets,
+      settings,
+      dateWindow,
+      selectedCategoryIds,
+      selectedTagIds,
+      selectedAccountIds,
+    ]
+  );
 
-    // Compute available tag options from accountable transactions in range
-    const tagOptions = useMemo(() => {
-        const tagSet = new Set<string>();
-        transactions.forEach(t => {
-            const d = new Date(t.date);
-            if (d < dateRange.start || d > dateRange.end || !t.tags) return;
-            const hasAccountablePortion = (t.isSplit && t.splits && t.splits.length > 0)
-                ? t.splits.some(s => !s.categoryId || !unaccountableCategoryIds.has(s.categoryId))
-                : (!t.categoryId || !unaccountableCategoryIds.has(t.categoryId));
-            if (hasAccountablePortion) {
-                t.tags.forEach(tag => tagSet.add(tag));
-            }
-        });
-        return Array.from(tagSet).sort().map(tag => ({ id: tag, label: tag }));
-    }, [transactions, dateRange, unaccountableCategoryIds]);
+  // Transactions matching the inspected category (including splits!)
+  const inspectedTransactions = useMemo(() => {
+    if (!inspectCategory) return [];
+    const targetId = inspectCategory.id;
+    const catMap = new Map(categories.map((c) => [c.id, c]));
+    const accMap = new Map([
+      ...accounts.map((a) => [a.id, a.name] as const),
+      ...creditCards.map(
+        (c) => [c.id, c.name || c.bankName || 'Card'] as const
+      ),
+    ]);
 
-    // Helper: does a transaction match the selected tags filter?
-    const matchesTags = (t: any) => {
-        if (selectedTagIds.length === 0) return true;
-        return t.tags && t.tags.some((tag: string) => selectedTagIds.includes(tag));
-    };
-
-    // Helper: accountable amount of a transaction (excludes unaccountable categories / splits)
-    const getAccountableAmount = (t: any) => {
+    return analyticsData.accountableExpenseTransactions
+      .map((t) => {
         if (t.isSplit && t.splits && t.splits.length > 0) {
-            return t.splits.reduce((sum: number, s: any) => {
-                if (s.categoryId && unaccountableCategoryIds.has(s.categoryId)) return sum;
-                return sum + s.amount;
-            }, 0);
+          const matchingAmt = t.splits
+            .filter((s) => (s.categoryId || 'uncategorized') === targetId)
+            .reduce((s, x) => s + x.amount, 0);
+          if (matchingAmt <= 0) return null;
+          return {
+            id: t.id,
+            date: t.date,
+            description: t.description || `${inspectCategory.name} (split)`,
+            amount: matchingAmt,
+            subLabel: 'Split portion',
+            accountName: accMap.get(t.accountId) || 'Account',
+            tags: t.tags || [],
+          };
         }
-        if (t.categoryId && unaccountableCategoryIds.has(t.categoryId)) return 0;
-        return t.amount;
-    };
-
-    // Filter transactions (Global - Date Range + Tag filter + accountable only)
-    const filteredTransactions = useMemo(() => {
-         return transactions.filter(t => {
-            const d = new Date(t.date);
-            const inDate = d >= dateRange.start && d <= dateRange.end;
-            const isExpense = t.type === 'EXPENSE';
-            return inDate && isExpense && matchesTags(t) && getAccountableAmount(t) > 0;
-        }).sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
-    }, [transactions, dateRange, selectedTagIds, unaccountableCategoryIds]);
-    
-    // 1. Calculate Monthly Trend Data
-    const chartMonthlyData = useMemo(() => {
-        const data: Record<string, { income: number; expense: number; investment: number; debt: number }> = {};
-        
-        // Initialize months map
-        let current = new Date(dateRange.start);
-        const end = new Date(dateRange.end);
-        while (current <= end) {
-            const key = format(current, 'MMM');
-            data[key] = { income: 0, expense: 0, investment: 0, debt: 0 };
-            current.setMonth(current.getMonth() + 1);
-        }
-
-        transactions.forEach(t => {
-            const d = new Date(t.date);
-            if (d >= dateRange.start && d <= dateRange.end && matchesTags(t)) {
-                const key = format(d, 'MMM');
-                if (data[key]) {
-                    const accountableAmount = getAccountableAmount(t);
-                    if (accountableAmount === 0) return;
-                    if (t.type === 'INCOME') data[key].income += accountableAmount;
-                    if (t.type === 'EXPENSE') data[key].expense += accountableAmount;
-                    if (t.type === 'INVESTMENT') data[key].investment += accountableAmount;
-                    if (t.type === 'DEBT') data[key].debt += accountableAmount;
-                }
-            }
-        });
-
+        if ((t.categoryId || 'uncategorized') !== targetId) return null;
+        const cat = t.categoryId ? catMap.get(t.categoryId) : undefined;
+        const subName = cat?.subCategories?.find(
+          (sc) => sc.id === t.subCategoryId
+        )?.name;
         return {
-            data: Object.entries(data).map(([month, stats]) => ({
-                month,
-                income: stats.income,
-                expense: stats.expense,
-                investment: stats.investment || 0,
-                debt: stats.debt || 0
-            }))
+          id: t.id,
+          date: t.date,
+          description: t.description || cat?.name || 'Expense',
+          amount: t.amount,
+          subLabel: subName,
+          accountName: accMap.get(t.accountId) || 'Account',
+          tags: t.tags || [],
         };
-    }, [transactions, dateRange, selectedTagIds, unaccountableCategoryIds]);
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null);
+  }, [inspectCategory, analyticsData, categories, accounts, creditCards]);
 
-    // 2. Calculate Category Breakdown (with Drill-down)
-    const chartCategoryData = useMemo(() => {
-        const catMap = new Map<string, number>();
-        
-        // If drill-down is active, find the category object
-        const activeCategory = selectedDrilldownCategory ? categories.find(c => c.name === selectedDrilldownCategory) : null;
+  const handleSelectCategoryFromOverview = (cat: CategoryStat) => {
+    if (cat.hasSubCategories) {
+      setDrilldownCategoryId(cat.categoryId);
+      setSubTab('CATEGORIES');
+    } else {
+      setInspectCategory({ id: cat.categoryId, name: cat.name });
+    }
+  };
 
-        transactions.forEach(t => {
-            const d = new Date(t.date);
-            if (d >= dateRange.start && d <= dateRange.end && t.type === 'EXPENSE' && matchesTags(t)) {
-                
-                // Helper to process a single entry (either full tx or split)
-                const processEntry = (catId: string, amount: number, subCatId?: string) => {
-                    if (selectedCategoryIds.length > 0 && catId && !selectedCategoryIds.includes(catId)) return;
+  return (
+    <div className="min-h-screen bg-black text-white font-sans pb-32 relative overflow-x-clip">
+      {/* Subtle Ambient Cockpit Glow */}
+      <div className="pointer-events-none fixed inset-x-0 top-0 h-80 bg-gradient-to-b from-blue-600/[0.07] via-purple-600/[0.04] to-transparent" />
 
-                    // Get Category object
-                    const cat = categories.find(c => c.id === catId);
-                    
-                    // Exclude DEBT/INVESTMENT/unaccountable categories from Expense Breakdown
-                    if (cat && (cat.type === 'DEBT' || cat.type === 'INVESTMENT' || cat.isUnaccountable)) return;
+      <Navbar />
 
-                    const catName = cat?.name || 'Uncategorized';
+      <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 space-y-5 pt-0 md:pt-6 relative z-10">
+        <NativeHeader title="Analytics" />
 
-                    if (selectedDrilldownCategory) {
-                        // DRILL-DOWN MODE
-                        if (catName === selectedDrilldownCategory) {
-                            let subCatName = catName; // Default to Parent Name if no sub-category
-                            if (subCatId && cat?.subCategories) {
-                                 const sub = cat.subCategories.find(s => s.id === subCatId);
-                                 if (sub) subCatName = sub.name;
-                            }
-                            catMap.set(subCatName, (catMap.get(subCatName) || 0) + amount);
-                        }
-                    } else {
-                        // TOP-LEVEL MODE
-                        catMap.set(catName, (catMap.get(catName) || 0) + amount);
-                    }
-                };
+        {/* ── Header & Primary Controls ─────────────────────────────────── */}
+        <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
+          <div className="hidden md:block">
+            <h1 className="text-3xl font-bold text-white tracking-tight flex items-center gap-3">
+              Analytics Cockpit
+              <span className="text-[11px] font-mono font-semibold px-2.5 py-1 rounded-full bg-white/5 border border-white/10 text-gray-300">
+                {view === 'EXPENSES'
+                  ? `${dateWindow.label} · ${dateWindow.prevLabel}`
+                  : `${portfolioSummary.totalHoldings} holdings`}
+              </span>
+            </h1>
+            <p className="text-sm text-gray-400 mt-1">
+              Deep financial charts, spending pace, behavior patterns & actionable insights.
+            </p>
+          </div>
 
-                if (t.isSplit && t.splits && t.splits.length > 0) {
-                    // Process Splits
-                    t.splits.forEach(split => {
-                        processEntry(split.categoryId, split.amount, undefined); // Splits don't have subCategoryId in current interface
-                    });
-                } else {
-                    // Process Whole Transaction
-                    processEntry(t.categoryId || '', t.amount, t.subCategoryId);
-                }
-            }
-        });
-
-        // Determine colors based on mode
-        return {
-            chartData: Array.from(catMap.entries())
-                .map(([name, value], i) => {
-                    let color;
-                    if (selectedDrilldownCategory) {
-                        // Sub-category colors (shades of parent or palette)
-                        // Use base colors for now, maybe lighter opacity or standard palette
-                        color = COLORS[i % COLORS.length]; 
-                    } else {
-                        // Parent category color
-                        color = categories.find(c => c.name === name)?.color || COLORS[i % COLORS.length];
-                    }
-                    const cat = !selectedDrilldownCategory ? categories.find(c => c.name === name) : null;
-                    const hasSubCategories = !selectedDrilldownCategory && (cat?.subCategories?.length ?? 0) > 0;
-                    return { name, value, color, hasSubCategories };
-                })
-                .sort((a, b) => b.value - a.value)
-        };
-    }, [transactions, dateRange, categories, selectedCategoryIds, selectedDrilldownCategory, selectedTagIds]);
-
-    // 3. Current Period Stats
-    const currentStats = useMemo(() => {
-        return chartMonthlyData.data.reduce((acc, curr) => ({
-            income: acc.income + curr.income,
-            expense: acc.expense + curr.expense,
-            investment: acc.investment + curr.investment,
-            debt: acc.debt + curr.debt,
-            net: acc.net + (curr.income - curr.expense)
-        }), { income: 0, expense: 0, investment: 0, debt: 0, net: 0 });
-    }, [chartMonthlyData]);
-
-    const savingsRate = currentStats.income > 0 ? (currentStats.net / currentStats.income) * 100 : 0;
-
-    // 4. Comparison Chart Data
-    const comparisonData = useMemo(() => {
-        const now = new Date();
-        const thisMonthKey = format(now, 'yyyy-MM');
-        const lastMonthDate = new Date(now.getFullYear(), now.getMonth() - 1, 1);
-        const lastMonthKey = format(lastMonthDate, 'yyyy-MM');
-
-        let thisMonthTotal = 0;
-        let lastMonthTotal = 0;
-
-        transactions.forEach(t => {
-             if (t.type !== 'EXPENSE') return;
-             if (!matchesTags(t)) return;
-             
-             const tDate = new Date(t.date);
-             const tKey = format(tDate, 'yyyy-MM');
-             if (tKey !== thisMonthKey && tKey !== lastMonthKey) return;
-
-             const processAmount = (catId: string, amount: number) => {
-                 if (catId && unaccountableCategoryIds.has(catId)) return;
-                 if (selectedCategoryIds.length > 0) {
-                     if (!catId || !selectedCategoryIds.includes(catId)) return;
-                 }
-                 
-                 if (tKey === thisMonthKey) thisMonthTotal += amount;
-                 if (tKey === lastMonthKey) lastMonthTotal += amount;
-             };
-
-             if (t.isSplit && t.splits && t.splits.length > 0) {
-                 t.splits.forEach(split => processAmount(split.categoryId, split.amount));
-             } else {
-                 processAmount(t.categoryId || '', t.amount);
-             }
-        });
-
-        return [
-            { name: 'Last', amount: lastMonthTotal, fill: '#6b7280' },
-            { name: 'This', amount: thisMonthTotal, fill: thisMonthTotal > lastMonthTotal ? '#ef4444' : '#10b981' }
-        ];
-    }, [selectedCategoryIds, transactions, selectedTagIds, unaccountableCategoryIds]);
-
-    // 5. Tag Breakdown Data
-    const tagBreakdownData = useMemo(() => {
-        const tagMap = new Map<string, number>();
-        transactions.forEach(t => {
-            const d = new Date(t.date);
-            if (d >= dateRange.start && d <= dateRange.end && t.type === 'EXPENSE' && t.tags) {
-                const accountableAmount = getAccountableAmount(t);
-                if (accountableAmount === 0) return;
-                t.tags.forEach(tag => {
-                    tagMap.set(tag, (tagMap.get(tag) || 0) + accountableAmount);
-                });
-            }
-        });
-        return Array.from(tagMap.entries())
-            .map(([name, value]) => ({ name, value }))
-            .sort((a, b) => b.value - a.value);
-    }, [transactions, dateRange, unaccountableCategoryIds]);
-
-
-    // Portfolio allocation chart data
-    const portfolioAllocationData = useMemo(() =>
-        holdings.map(h => ({
-            name: h.symbol,
-            value: h.currentValue,
-            invested: h.investedValue,
-            pnl: h.unrealisedPnL,
-            pnlPct: h.unrealisedPnLPercent,
-        })).sort((a, b) => b.value - a.value),
-    [holdings]);
-
-    // Top gainers/losers
-    const portfolioGainersLosers = useMemo(() => {
-        return [...holdings]
-            .filter(h => h.unrealisedPnL !== 0)
-            .sort((a, b) => Math.abs(b.unrealisedPnLPercent) - Math.abs(a.unrealisedPnLPercent))
-            .slice(0, 8)
-            .map(h => ({
-                symbol: h.symbol,
-                pnlPct: h.unrealisedPnLPercent,
-                pnl: h.unrealisedPnL,
-                fill: h.unrealisedPnL >= 0 ? '#10b981' : '#ef4444',
-            }));
-    }, [holdings]);
-
-    return (
-        <div className="min-h-screen bg-black text-white font-sans pb-32">
-            <Navbar />
-
-            <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 space-y-6 pt-0 md:pt-4">
-                <NativeHeader title="Analytics" />
-                {/* Header & Controls */}
-                <div className="flex flex-col gap-4">
-                    <h1 className="text-2xl font-bold bg-clip-text text-transparent bg-gradient-to-r from-blue-400 to-purple-600 w-fit hidden md:block">
-                        Analytics
-                    </h1>
-
-                    {/* View Toggle: Expenses vs Portfolio */}
-                    <div className="flex gap-2">
-                        <button
-                            onClick={() => setView('EXPENSES')}
-                            className={`flex-1 flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-sm font-bold transition-all ${
-                                view === 'EXPENSES' ? 'bg-purple-600 text-white shadow-lg shadow-purple-900/30' : 'bg-[#1c1c1e] text-gray-400 hover:text-white border border-white/5'
-                            }`}
-                        >
-                            <BarChart2 className="w-4 h-4" /> Expenses
-                        </button>
-                        <button
-                            onClick={() => setView('PORTFOLIO')}
-                            className={`flex-1 flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-sm font-bold transition-all ${
-                                view === 'PORTFOLIO' ? 'bg-purple-600 text-white shadow-lg shadow-purple-900/30' : 'bg-[#1c1c1e] text-gray-400 hover:text-white border border-white/5'
-                            }`}
-                        >
-                            <Briefcase className="w-4 h-4" /> Portfolio
-                        </button>
-                    </div>
-
-                    {view === 'EXPENSES' && (
-                        <>
-                            {/* Date range selector */}
-                            <NativeSegmentedControl 
-                                value={range}
-                                onChange={(v) => setRange(v as any)}
-                                options={[
-                                    { label: '1M', value: 'MONTH' },
-                                    { label: '3M', value: 'QUARTER' },
-                                    { label: '1Y', value: 'YEAR' },
-                                    { label: 'Custom', value: 'CUSTOM' },
-                                ]}
-                            />
-
-                            {/* Custom date pickers – shown only when CUSTOM is selected */}
-                            {range === 'CUSTOM' && (
-                                <div className="flex items-center gap-2 bg-[#1c1c1e] border border-white/10 rounded-2xl px-4 py-3">
-                                    <Calendar className="w-4 h-4 text-blue-400 shrink-0" />
-                                    <input
-                                        type="date"
-                                        value={customStart}
-                                        max={customEnd}
-                                        onChange={e => setCustomStart(e.target.value)}
-                                        className="flex-1 bg-transparent text-white text-sm focus:outline-none"
-                                    />
-                                    <span className="text-gray-600 text-xs">→</span>
-                                    <input
-                                        type="date"
-                                        value={customEnd}
-                                        min={customStart}
-                                        max={today}
-                                        onChange={e => setCustomEnd(e.target.value)}
-                                        className="flex-1 bg-transparent text-white text-sm focus:outline-none"
-                                    />
-                                </div>
-                            )}
-                        </>
-                    )}
-                </div>
-
-                {/* ── EXPENSES VIEW ─────────────────────────────────────────── */}
-                {view === 'EXPENSES' && (
-                  loading ? (
-                     <div className="flex justify-center py-20"><RefreshCw className="animate-spin h-8 w-8 text-gray-500" /></div>
-                  ) : (
-                    <>
-                        {/* Summary Grid (Responsive) */}
-                        <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
-                            <SummaryCard 
-                                title="Income" 
-                                value={currentStats.income} 
-                                icon={TrendingUp} 
-                                color="text-green-400" 
-                                bg="bg-[#18181b]" 
-                            />
-                            <SummaryCard 
-                                title="Expense" 
-                                value={currentStats.expense} 
-                                icon={TrendingDown} 
-                                color="text-red-400" 
-                                bg="bg-[#18181b]" 
-                            />
-                             <SummaryCard 
-                                title="Investments" 
-                                value={currentStats.investment} 
-                                icon={PiggyBank} 
-                                color="text-amber-400" 
-                                bg="bg-[#18181b]" 
-                            />
-                            <SummaryCard 
-                                title="Debt Paid" 
-                                value={currentStats.debt} 
-                                icon={HandCoins} 
-                                color="text-purple-400" 
-                                bg="bg-[#18181b]" 
-                            />
-                            <SummaryCard 
-                                title="Net Savings" 
-                                value={currentStats.net} 
-                                icon={Layers} 
-                                color={currentStats.net >= 0 ? "text-blue-400" : "text-orange-400"} 
-                                bg="bg-[#18181b]" 
-                            />
-                            <div className="bg-[#18181b] rounded-2xl p-4 flex flex-col justify-between border border-white/5">
-                                <span className="text-gray-500 text-xs font-medium uppercase tracking-wider">Savings Rate</span>
-                                <div className="mt-2 text-right">
-                                     <span className="text-xl font-bold text-purple-400">{savingsRate.toFixed(0)}%</span>
-                                </div>
-                            </div>
-                        </div>
-
-                        {/* Charts Area */}
-                        <div className="space-y-4">
-                            
-                            {/* Monthly Trends */}
-                            <div className="bg-[#18181b] rounded-3xl p-5 border border-white/5">
-                                <h3 className="text-sm font-bold text-gray-300 mb-6 flex items-center gap-2">
-                                    <Activity className="h-4 w-4 text-blue-500" /> Income vs Expense
-                                </h3>
-                                {chartMonthlyData?.data?.length > 0 ? (
-                                    <ResponsiveContainer width="100%" height={200}>
-                                        <BarChart data={chartMonthlyData.data}>
-                                            <XAxis 
-                                                dataKey="month" 
-                                                stroke="#4b5563" 
-                                                fontSize={12} 
-                                                tickLine={false} 
-                                                axisLine={false} 
-                                            />
-                                            <YAxis 
-                                                stroke="#4b5563" 
-                                                fontSize={10} 
-                                                tickLine={false} 
-                                                axisLine={false} 
-                                                tickFormatter={(value) => `₹${(value / 1000).toFixed(0)}k`}
-                                            />
-                                            <Tooltip 
-                                                cursor={{ fill: 'rgba(255,255,255,0.05)', radius: 4 }}
-                                                contentStyle={{ backgroundColor: '#09090b', borderColor: '#27272a', color: '#fff', borderRadius: '12px', fontSize: '12px' }}
-                                                itemStyle={{ color: '#fff' }}
-                                                formatter={(value: any, name: any) => [`₹${(Number(value)/1000).toFixed(1)}k`, name]}
-                                            />
-                                            <Legend wrapperStyle={{ paddingTop: '10px', fontSize: '12px' }} iconType="circle" />
-                                            <Bar dataKey="income" name="Income" fill="#10b981" radius={[4, 4, 4, 4]} maxBarSize={12} />
-                                            <Bar dataKey="expense" name="Expense" fill="#ef4444" radius={[4, 4, 4, 4]} maxBarSize={12} />
-                                        </BarChart>
-                                    </ResponsiveContainer>
-                                ) : (
-                                    <EmptyState text="No data" />
-                                )}
-                            </div>
-
-                            {/* Monthly Comparison */}
-                            <div className="bg-[#18181b] rounded-3xl p-5 border border-white/5">
-                                <div className="flex items-center justify-between mb-4">
-                                     <h3 className="text-sm font-bold text-gray-300 flex items-center gap-2">
-                                        <Activity className="h-4 w-4 text-purple-500" /> vs Last Month
-                                    </h3>
-                                </div>
-
-                                <ResponsiveContainer width="100%" height={150}>
-                                    <BarChart data={comparisonData} layout="vertical" barGap={2}>
-                                        <XAxis type="number" hide />
-                                        <YAxis dataKey="name" type="category" stroke="#9ca3af" fontSize={12} width={50} tickLine={false} axisLine={false} />
-                                        <Tooltip 
-                                            cursor={{ fill: 'transparent' }}
-                                            contentStyle={{ backgroundColor: '#09090b', borderColor: '#27272a', color: '#fff', borderRadius: '8px' }}
-                                            formatter={(value: any, name: any) => [`₹${Math.round(Number(value || 0)).toLocaleString()}`, name]}
-                                        />
-                                        <Bar dataKey="amount" radius={[0, 4, 4, 0]} barSize={24} label={{ position: 'right', fill: '#fff', fontSize: 12, formatter: (val: any) => `₹${(val/1000).toFixed(1)}k` }}>
-                                            {comparisonData.map((entry, index) => (
-                                                <Cell key={`cell-${index}`} fill={entry.fill} />
-                                            ))}
-                                        </Bar>
-                                    </BarChart>
-                                </ResponsiveContainer>
-                            </div>
-
-                            {/* Expense Breakdown */}
-                            <div className="bg-[#18181b] rounded-3xl p-5 border border-white/5 min-h-[300px]">
-                                {/* Header row */}
-                                <div className="flex items-center justify-between mb-3">
-                                    <h3 className="text-sm font-bold text-gray-300 flex items-center gap-2">
-                                        <PieIcon className="h-4 w-4 text-pink-500" /> 
-                                        {selectedDrilldownCategory ? `${selectedDrilldownCategory} Breakdown` : 'Expense Breakdown'}
-                                    </h3>
-                                    {selectedDrilldownCategory && (
-                                        <button 
-                                            onClick={() => setSelectedDrilldownCategory(null)}
-                                            className="text-xs text-blue-400 hover:text-blue-300 flex items-center gap-1 bg-blue-500/10 px-2 py-1 rounded-lg transition-colors"
-                                        >
-                                            <ArrowUpRight className="w-3 h-3 rotate-180" /> Back
-                                        </button>
-                                    )}
-                                </div>
-
-                                {/* Category + Tag filters local to this section */}
-                                {!selectedDrilldownCategory && (
-                                    <div className="flex flex-col sm:flex-row gap-2 mb-4">
-                                        <div className="flex-1">
-                                            <MultiSelect
-                                                options={categoryOptions}
-                                                selectedIds={selectedCategoryIds}
-                                                onChange={setSelectedCategoryIds}
-                                                placeholder="Filter Categories"
-                                            />
-                                        </div>
-                                        {tagOptions.length > 0 && (
-                                            <div className="flex-1">
-                                                <MultiSelect
-                                                    options={tagOptions}
-                                                    selectedIds={selectedTagIds}
-                                                    onChange={setSelectedTagIds}
-                                                    placeholder="Filter Tags"
-                                                />
-                                            </div>
-                                        )}
-                                    </div>
-                                )}
-                                
-                                {chartCategoryData?.chartData?.length > 0 ? (
-                                    <>
-                                        <ResponsiveContainer width="100%" height={250}>
-                                            <PieChart>
-                                                <Pie
-                                                    data={chartCategoryData.chartData}
-                                                    cx="50%"
-                                                    cy="50%"
-                                                    innerRadius={60}
-                                                    outerRadius={80}
-                                                    paddingAngle={4}
-                                                    dataKey="value"
-                                                    stroke="none"
-                                                    onClick={(e) => {
-                                                        if (!selectedDrilldownCategory && e.hasSubCategories) {
-                                                            setSelectedDrilldownCategory(e.name);
-                                                        }
-                                                    }}
-                                                >
-                                                    {chartCategoryData.chartData.map((entry: any, index: number) => (
-                                                        <Cell 
-                                                            key={`cell-${index}`} 
-                                                            fill={entry.color || COLORS[index % COLORS.length]} 
-                                                            style={{ outline: 'none', cursor: (!selectedDrilldownCategory && entry.hasSubCategories) ? 'pointer' : 'default' }}
-                                                        />
-                                                    ))}
-                                                </Pie>
-                                                <Tooltip 
-                                                    contentStyle={{ backgroundColor: '#09090b', borderColor: '#27272a', color: '#fff', borderRadius: '12px' }}
-                                                    itemStyle={{ color: '#fff' }}
-                                                    formatter={(value: any, name: any) => [`₹ ${Math.round(Number(value || 0)).toLocaleString()}`, name]}
-                                                />
-                                            </PieChart>
-                                        </ResponsiveContainer>
-                                        
-                                        {/* Mobile Details List */}
-                                        <div className="mt-8 space-y-4 md:hidden">
-                                            <div className="text-xs font-semibold text-gray-500 uppercase tracking-wider mb-2">Details</div>
-                                            {chartCategoryData.chartData.map((item: any) => {
-                                                const total = chartCategoryData.chartData.reduce((acc, curr) => acc + curr.value, 0);
-                                                const percentage = total > 0 ? ((item.value / total) * 100).toFixed(0) : 0;
-                                                
-                                                return (
-                                                    <div
-                                                        key={item.name}
-                                                        className={`flex items-center justify-between text-sm group ${(!selectedDrilldownCategory && item.hasSubCategories) ? 'cursor-pointer active:opacity-70' : ''}`}
-                                                        onClick={() => {
-                                                            if (!selectedDrilldownCategory && item.hasSubCategories) {
-                                                                setSelectedDrilldownCategory(item.name);
-                                                            }
-                                                        }}
-                                                    >
-                                                        <div className="flex items-center gap-3">
-                                                            <div className="w-3 h-3 rounded-full shadow-sm" style={{ backgroundColor: item.color }} />
-                                                            <span className="text-gray-200 font-medium">{item.name}</span>
-                                                            {(!selectedDrilldownCategory && item.hasSubCategories) && (
-                                                                <ChevronDown className="w-3 h-3 text-gray-500 -rotate-90" />
-                                                            )}
-                                                        </div>
-                                                        <div className="flex items-center gap-4">
-                                                             <span className="text-white font-semibold">₹{Math.round(item.value).toLocaleString()}</span>
-                                                             <div className="w-12 text-right">
-                                                                 <span className="text-gray-500 text-xs bg-white/5 px-1.5 py-0.5 rounded ml-auto">
-                                                                    {percentage}%
-                                                                 </span>
-                                                             </div>
-                                                        </div>
-                                                    </div>
-                                                );
-                                            })}
-                                        </div>
-                                    </>
-                                ) : (
-                                    <EmptyState text="No data" />
-                                )}
-                            </div>
-
-                            {/* Tag Breakdown */}
-                            {tagBreakdownData.length > 0 && (
-                                <div className="bg-[#18181b] rounded-3xl p-5 border border-white/5">
-                                    <h3 className="text-sm font-bold text-gray-300 mb-4 flex items-center gap-2">
-                                        <Tag className="h-4 w-4 text-teal-500" /> Spend by Tag
-                                    </h3>
-                                    <div className="space-y-3">
-                                        {tagBreakdownData.map((item, i) => {
-                                            const maxVal = tagBreakdownData[0]?.value || 1;
-                                            const pct = Math.round((item.value / maxVal) * 100);
-                                            return (
-                                                <div key={item.name} className="space-y-1">
-                                                    <div className="flex justify-between text-sm">
-                                                        <span className="text-gray-300 font-medium flex items-center gap-1.5">
-                                                            <Tag className="w-3 h-3 text-teal-400" />
-                                                            {item.name}
-                                                        </span>
-                                                        <span className="text-white font-semibold font-mono">
-                                                            ₹{Math.round(item.value).toLocaleString()}
-                                                        </span>
-                                                    </div>
-                                                    <div className="w-full bg-white/5 rounded-full h-2">
-                                                        <div 
-                                                            className="h-2 rounded-full bg-gradient-to-r from-teal-500 to-cyan-400 transition-all duration-500"
-                                                            style={{ width: `${pct}%` }}
-                                                        />
-                                                    </div>
-                                                </div>
-                                            );
-                                        })}
-                                    </div>
-                                </div>
-                            )}
-
-                        </div>
-                    </>
-                  )
+          <div className="flex items-center gap-2 w-full md:w-auto">
+            {/* Primary View Toggle */}
+            <div className="flex bg-[#1c1c1e]/80 backdrop-blur-xl p-1 rounded-2xl border border-white/5 flex-1 md:flex-none">
+              <button
+                onClick={() => setView('EXPENSES')}
+                className={clsx(
+                  'flex-1 md:flex-none flex items-center justify-center gap-2 px-4 py-2 rounded-xl text-sm font-bold transition-all',
+                  view === 'EXPENSES'
+                    ? 'bg-gradient-to-r from-blue-500 to-purple-600 text-white shadow-lg shadow-blue-900/30'
+                    : 'text-gray-400 hover:text-white'
                 )}
-
-                {/* ── PORTFOLIO VIEW ────────────────────────────────────────── */}
-                {view === 'PORTFOLIO' && (
-                  portfolioLoading ? (
-                    <div className="flex justify-center py-20"><RefreshCw className="animate-spin h-8 w-8 text-gray-500" /></div>
-                  ) : portfolioSummary.totalHoldings === 0 ? (
-                    <div className="flex flex-col items-center justify-center py-20 gap-4 opacity-50">
-                      <Briefcase className="h-12 w-12 text-gray-500" />
-                      <p className="text-gray-400 font-medium">No portfolio holdings yet.</p>
-                      <Link href="/portfolio" className="text-purple-400 text-sm hover:underline flex items-center gap-1">
-                        Add stocks <ExternalLink className="w-3 h-3" />
-                      </Link>
-                    </div>
-                  ) : (
-                    <div className="space-y-4">
-                      {/* Portfolio Summary Cards */}
-                      <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-                        <div className="bg-[#18181b] rounded-2xl p-4 border border-white/5 space-y-1">
-                          <span className="text-gray-500 text-xs uppercase tracking-wider font-medium">Invested</span>
-                          <p className="text-xl font-bold text-white">₹{portfolioSummary.totalInvestment.toLocaleString()}</p>
-                        </div>
-                        <div className="bg-[#18181b] rounded-2xl p-4 border border-white/5 space-y-1">
-                          <span className="text-gray-500 text-xs uppercase tracking-wider font-medium">Current Value</span>
-                          <p className="text-xl font-bold text-white">₹{portfolioSummary.totalCurrentValue.toLocaleString()}</p>
-                        </div>
-                        <div className={`bg-[#18181b] rounded-2xl p-4 border space-y-1 ${portfolioSummary.totalUnrealisedPnL >= 0 ? 'border-emerald-500/20' : 'border-red-500/20'}`}>
-                          <span className="text-gray-500 text-xs uppercase tracking-wider font-medium">Unrealised P&L</span>
-                          <p className={`text-xl font-bold ${portfolioSummary.totalUnrealisedPnL >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
-                            {portfolioSummary.totalUnrealisedPnL >= 0 ? '+' : ''}₹{portfolioSummary.totalUnrealisedPnL.toLocaleString()}
-                          </p>
-                          <p className={`text-xs font-medium ${portfolioSummary.totalUnrealisedPnL >= 0 ? 'text-emerald-500' : 'text-red-500'}`}>
-                            {portfolioSummary.totalUnrealisedPnLPercent >= 0 ? '+' : ''}{portfolioSummary.totalUnrealisedPnLPercent.toFixed(2)}%
-                          </p>
-                        </div>
-                        <div className={`bg-[#18181b] rounded-2xl p-4 border space-y-1 ${(portfolioAnalytics?.todayPnL ?? 0) >= 0 ? 'border-emerald-500/20' : 'border-red-500/20'}`}>
-                          <span className="text-gray-500 text-xs uppercase tracking-wider font-medium">Today P&L</span>
-                          <p className={`text-xl font-bold ${(portfolioAnalytics?.todayPnL ?? 0) >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
-                            {(portfolioAnalytics?.todayPnL ?? 0) >= 0 ? '+' : ''}₹{(portfolioAnalytics?.todayPnL ?? 0).toLocaleString()}
-                          </p>
-                          <p className={`text-xs font-medium ${(portfolioAnalytics?.todayPnLPercent ?? 0) >= 0 ? 'text-emerald-500' : 'text-red-500'}`}>
-                            {(portfolioAnalytics?.todayPnLPercent ?? 0) >= 0 ? '+' : ''}{(portfolioAnalytics?.todayPnLPercent ?? 0).toFixed(2)}%
-                          </p>
-                        </div>
-                      </div>
-
-                      {/* Asset Allocation Pie */}
-                      {portfolioAllocationData.length > 0 && (
-                        <div className="bg-[#18181b] rounded-3xl p-5 border border-white/5">
-                          <h3 className="text-sm font-bold text-gray-300 mb-4 flex items-center gap-2">
-                            <PieIcon className="h-4 w-4 text-purple-500" /> Asset Allocation
-                          </h3>
-                          <div className="flex flex-col md:flex-row gap-6 items-center">
-                            <ResponsiveContainer width="100%" height={220}>
-                              <PieChart>
-                                <Pie
-                                  data={portfolioAllocationData}
-                                  cx="50%"
-                                  cy="50%"
-                                  innerRadius={55}
-                                  outerRadius={80}
-                                  paddingAngle={3}
-                                  dataKey="value"
-                                  nameKey="name"
-                                  stroke="none"
-                                >
-                                  {portfolioAllocationData.map((_entry, index) => (
-                                    <Cell key={`cell-${index}`} fill={COLORS[index % COLORS.length]} style={{ outline: 'none' }} />
-                                  ))}
-                                </Pie>
-                                <Tooltip
-                                  contentStyle={{ backgroundColor: '#09090b', borderColor: '#27272a', color: '#fff', borderRadius: '12px' }}
-                                  formatter={(value: any, name: any) => [`₹${Number(value).toLocaleString()}`, name]}
-                                />
-                              </PieChart>
-                            </ResponsiveContainer>
-                          </div>
-                          <div className="mt-2 space-y-2">
-                            {portfolioAllocationData.map((item, i) => {
-                              const total = portfolioAllocationData.reduce((s, h) => s + h.value, 0);
-                              const pct = total > 0 ? ((item.value / total) * 100).toFixed(1) : '0';
-                              return (
-                                <div key={item.name} className="flex items-center justify-between text-sm">
-                                  <div className="flex items-center gap-2">
-                                    <div className="w-3 h-3 rounded-full" style={{ backgroundColor: COLORS[i % COLORS.length] }} />
-                                    <span className="text-gray-200 font-medium">{item.name}</span>
-                                  </div>
-                                  <div className="flex items-center gap-3">
-                                    <span className={`text-xs font-semibold ${item.pnl >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
-                                      {item.pnl >= 0 ? '+' : ''}{item.pnlPct.toFixed(1)}%
-                                    </span>
-                                    <span className="text-white font-bold tabular-nums">₹{item.value.toLocaleString()}</span>
-                                    <span className="text-gray-500 text-xs w-10 text-right">{pct}%</span>
-                                  </div>
-                                </div>
-                              );
-                            })}
-                          </div>
-                        </div>
-                      )}
-
-                      {/* Gainers / Losers */}
-                      {portfolioGainersLosers.length > 0 && (
-                        <div className="bg-[#18181b] rounded-3xl p-5 border border-white/5">
-                          <h3 className="text-sm font-bold text-gray-300 mb-4 flex items-center gap-2">
-                            <Activity className="h-4 w-4 text-blue-500" /> Gainers & Losers
-                          </h3>
-                          <ResponsiveContainer width="100%" height={portfolioGainersLosers.length * 40 + 20}>
-                            <BarChart data={portfolioGainersLosers} layout="vertical" barGap={2}>
-                              <XAxis type="number" hide tickFormatter={(v) => `${v}%`} />
-                              <YAxis dataKey="symbol" type="category" stroke="#9ca3af" fontSize={11} width={70} tickLine={false} axisLine={false} />
-                              <Tooltip
-                                cursor={{ fill: 'transparent' }}
-                                contentStyle={{ backgroundColor: '#09090b', borderColor: '#27272a', color: '#fff', borderRadius: '8px', fontSize: '12px' }}
-                                formatter={(value: any, name: any) => [`${Number(value).toFixed(2)}%`, 'P&L %']}
-                              />
-                              <Bar dataKey="pnlPct" radius={[0, 4, 4, 0]} barSize={18}
-                                label={{ position: 'right', fill: '#d1d5db', fontSize: 11, formatter: (val: any) => `${(Number(val) >= 0 ? '+' : '')}${Number(val).toFixed(1)}%` }}>
-                                {portfolioGainersLosers.map((entry, index) => (
-                                  <Cell key={`cell-${index}`} fill={entry.fill} />
-                                ))}
-                              </Bar>
-                            </BarChart>
-                          </ResponsiveContainer>
-                        </div>
-                      )}
-
-                      {/* Link to full portfolio */}
-                      <div className="flex justify-center pb-2">
-                        <Link href="/portfolio" className="flex items-center gap-2 px-5 py-2.5 bg-purple-600/20 border border-purple-500/30 text-purple-300 rounded-xl text-sm font-semibold hover:bg-purple-600/30 transition-colors">
-                          <Briefcase className="w-4 h-4" /> Open Full Portfolio
-                          <ExternalLink className="w-3 h-3" />
-                        </Link>
-                      </div>
-                    </div>
-                  )
+              >
+                <BarChart2 className="w-4 h-4" /> Spending
+              </button>
+              <button
+                onClick={() => setView('PORTFOLIO')}
+                className={clsx(
+                  'flex-1 md:flex-none flex items-center justify-center gap-2 px-4 py-2 rounded-xl text-sm font-bold transition-all',
+                  view === 'PORTFOLIO'
+                    ? 'bg-gradient-to-r from-blue-500 to-purple-600 text-white shadow-lg shadow-blue-900/30'
+                    : 'text-gray-400 hover:text-white'
                 )}
-
-            </main>
-        </div>
-    );
-}
-
-function SummaryCard({ title, value, icon: Icon, color, bg }: any) {
-    return (
-        <div className={`${bg} rounded-2xl p-4 flex flex-col justify-between border border-white/5`}>
-            <span className="text-gray-500 text-xs font-medium uppercase tracking-wider flex items-center gap-1.5">
-                <Icon className={`h-3 w-3 ${color}`} /> {title}
-            </span>
-            <div className="mt-2 text-right">
-                 <span className={`text-xl font-bold text-white`}>
-                    ₹{(value/1000).toFixed(1)}k
-                 </span>
+              >
+                <Briefcase className="w-4 h-4" /> Portfolio
+              </button>
             </div>
+
+            <Link
+              href="/reports"
+              title="Export PDF / Excel Reports"
+              className="p-2.5 rounded-2xl bg-[#1c1c1e]/80 backdrop-blur-xl border border-white/5 text-gray-300 hover:text-white hover:bg-white/10 transition-colors shrink-0"
+            >
+              <FileDown className="w-5 h-5" />
+            </Link>
+          </div>
         </div>
-    );
+
+        {/* ── Spending Controls: Date Range + Filters + Sub-tabs ────────── */}
+        {view === 'EXPENSES' && (
+          <div className="space-y-3">
+            {/* Date Range Row + Filter Toggle */}
+            <div className="flex flex-col sm:flex-row gap-2.5 sm:items-center justify-between">
+              <div className="flex items-center gap-1 overflow-x-auto pb-0.5 sm:pb-0 bg-[#1c1c1e]/80 backdrop-blur-xl p-1 rounded-2xl border border-white/5">
+                {RANGE_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.value}
+                    onClick={() => setRange(opt.value)}
+                    className={clsx(
+                      'px-3 py-1.5 rounded-xl text-xs font-semibold whitespace-nowrap transition-all shrink-0',
+                      range === opt.value
+                        ? 'bg-white/15 text-white shadow-sm'
+                        : 'text-gray-400 hover:text-white'
+                    )}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex items-center gap-2">
+                <span className="text-[11px] font-mono text-gray-500 md:hidden truncate flex-1">
+                  {dateWindow.label}
+                </span>
+                {activeFilterCount > 0 && (
+                  <button
+                    onClick={resetFilters}
+                    className="flex items-center gap-1 px-3 py-2 rounded-2xl bg-red-500/10 border border-red-500/20 text-red-300 text-xs font-semibold hover:bg-red-500/20 transition-colors shrink-0"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" /> Reset
+                  </button>
+                )}
+                <button
+                  onClick={() => setShowFilters((s) => !s)}
+                  className={clsx(
+                    'flex items-center gap-1.5 px-3.5 py-2 rounded-2xl text-xs font-semibold border transition-colors shrink-0',
+                    showFilters || activeFilterCount > 0
+                      ? 'bg-blue-500/15 border-blue-500/30 text-blue-300'
+                      : 'bg-[#1c1c1e]/80 border-white/5 text-gray-300 hover:bg-white/10'
+                  )}
+                >
+                  <Filter className="w-3.5 h-3.5" />
+                  Filters
+                  {activeFilterCount > 0 && (
+                    <span className="w-4 h-4 rounded-full bg-blue-500 text-white text-[10px] font-bold flex items-center justify-center">
+                      {activeFilterCount}
+                    </span>
+                  )}
+                </button>
+              </div>
+            </div>
+
+            {/* Custom Date Pickers */}
+            <AnimatePresence>
+              {range === 'CUSTOM' && (
+                <motion.div
+                  initial={{ opacity: 0, height: 0 }}
+                  animate={{ opacity: 1, height: 'auto' }}
+                  exit={{ opacity: 0, height: 0 }}
+                  className="overflow-hidden"
+                >
+                  <div className="flex items-center gap-3 bg-[#1c1c1e]/80 backdrop-blur-xl border border-white/10 rounded-2xl px-4 py-3">
+                    <Calendar className="w-4 h-4 text-blue-400 shrink-0" />
+                    <input
+                      type="date"
+                      value={customStart}
+                      max={customEnd}
+                      onChange={(e) => setCustomStart(e.target.value)}
+                      className="flex-1 bg-white/5 border border-white/10 rounded-xl px-3 py-1.5 text-white text-xs font-mono focus:outline-none focus:border-blue-500"
+                    />
+                    <span className="text-gray-600 text-xs">→</span>
+                    <input
+                      type="date"
+                      value={customEnd}
+                      min={customStart}
+                      max={todayStr}
+                      onChange={(e) => setCustomEnd(e.target.value)}
+                      className="flex-1 bg-white/5 border border-white/10 rounded-xl px-3 py-1.5 text-white text-xs font-mono focus:outline-none focus:border-blue-500"
+                    />
+                  </div>
+                </motion.div>
+              )}
+            </AnimatePresence>
+
+            {/* Collapsible Filter Panel */}
+            <AnimatePresence>
+              {showFilters && (
+                <motion.div
+                  initial={{ opacity: 0, y: -6 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0, y: -6 }}
+                  className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 p-3 rounded-3xl bg-[#1c1c1e]/80 backdrop-blur-xl border border-white/5 relative z-30"
+                >
+                  <MultiSelect
+                    label="Categories"
+                    options={categoryOptions}
+                    selectedIds={selectedCategoryIds}
+                    onChange={setSelectedCategoryIds}
+                    placeholder="All Categories"
+                  />
+                  <MultiSelect
+                    label="Accounts & Cards"
+                    options={accountOptions}
+                    selectedIds={selectedAccountIds}
+                    onChange={setSelectedAccountIds}
+                    placeholder="All Accounts"
+                  />
+                  <MultiSelect
+                    label="Tags / Occasions"
+                    options={tagOptions}
+                    selectedIds={selectedTagIds}
+                    onChange={setSelectedTagIds}
+                    placeholder={
+                      tagOptions.length > 0 ? 'All Tags' : 'No tags in range'
+                    }
+                  />
+                </motion.div>
+              )}
+            </AnimatePresence>
+
+            {/* Active Tag Pill Indicator */}
+            {selectedTagIds.length > 0 && !showFilters && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[11px] text-gray-500">Filtered tags:</span>
+                {selectedTagIds.map((tag) => (
+                  <button
+                    key={tag}
+                    onClick={() => toggleTagFilter(tag)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xl bg-teal-500/15 border border-teal-500/30 text-teal-300 text-xs font-medium"
+                  >
+                    #{tag} <X className="w-3 h-3" />
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {/* Section Sub-tabs */}
+            <div className="flex gap-1.5 overflow-x-auto pb-0.5">
+              {(
+                [
+                  { id: 'OVERVIEW', label: 'Overview', icon: Activity },
+                  { id: 'TRENDS', label: 'Trends', icon: TrendingUp },
+                  { id: 'CATEGORIES', label: 'Categories', icon: PieIcon },
+                  {
+                    id: 'INSIGHTS',
+                    label: 'Insights & Habits',
+                    icon: Sparkles,
+                    badge: analyticsData.insights.length,
+                  },
+                ] as const
+              ).map((tab) => {
+                const Icon = tab.icon;
+                const active = subTab === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    onClick={() => setSubTab(tab.id)}
+                    className={clsx(
+                      'flex items-center gap-2 px-4 py-2 rounded-2xl text-xs font-bold whitespace-nowrap transition-all border shrink-0',
+                      active
+                        ? 'bg-gradient-to-r from-blue-500/20 to-purple-600/20 border-blue-500/40 text-white shadow-lg shadow-blue-950/30'
+                        : 'bg-[#1c1c1e]/60 border-white/5 text-gray-400 hover:text-white hover:bg-[#1c1c1e]'
+                    )}
+                  >
+                    <Icon
+                      className={clsx(
+                        'w-3.5 h-3.5',
+                        active ? 'text-blue-400' : 'text-gray-500'
+                      )}
+                    />
+                    {tab.label}
+                    {'badge' in tab && tab.badge > 0 && (
+                      <span
+                        className={clsx(
+                          'px-1.5 py-0.2 rounded-full text-[10px] font-mono font-bold',
+                          active
+                            ? 'bg-purple-500/30 text-purple-200'
+                            : 'bg-white/10 text-gray-300'
+                        )}
+                      >
+                        {tab.badge}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* ── Main Content ──────────────────────────────────────────────── */}
+        {view === 'EXPENSES' ? (
+          loading ? (
+            <AnalyticsSkeleton />
+          ) : (
+            <AnimatePresence mode="wait">
+              <motion.div
+                key={subTab}
+                initial={{ opacity: 0, y: 8 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -6 }}
+                transition={{ duration: 0.18 }}
+              >
+                {subTab === 'OVERVIEW' && (
+                  <ExpensesOverviewTab
+                    data={analyticsData}
+                    onSelectCategory={handleSelectCategoryFromOverview}
+                    onJumpToTab={(t) => setSubTab(t)}
+                  />
+                )}
+                {subTab === 'TRENDS' && (
+                  <ExpensesTrendsTab data={analyticsData} />
+                )}
+                {subTab === 'CATEGORIES' && (
+                  <ExpensesCategoriesTab
+                    data={analyticsData}
+                    drilldownCategoryId={drilldownCategoryId}
+                    onSetDrilldown={setDrilldownCategoryId}
+                    onInspectCategoryTx={(id, name) =>
+                      setInspectCategory({ id, name })
+                    }
+                    onToggleTagFilter={toggleTagFilter}
+                    activeTags={selectedTagIds}
+                  />
+                )}
+                {subTab === 'INSIGHTS' && (
+                  <ExpensesInsightsTab data={analyticsData} />
+                )}
+              </motion.div>
+            </AnimatePresence>
+          )
+        ) : portfolioLoading ? (
+          <div className="flex justify-center py-24">
+            <RefreshCw className="animate-spin h-8 w-8 text-blue-400" />
+          </div>
+        ) : (
+          <PortfolioAnalyticsTab
+            holdings={holdings}
+            summary={portfolioSummary}
+            analytics={portfolioAnalytics}
+            insights={portfolioInsights}
+            transactions={stockTransactions}
+          />
+        )}
+      </main>
+
+      {/* ── Inline Category Transaction Inspector Modal ─────────────────── */}
+      <AnimatePresence>
+        {inspectCategory && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
+            onClick={() => setInspectCategory(null)}
+          >
+            <motion.div
+              initial={{ y: 40, opacity: 0 }}
+              animate={{ y: 0, opacity: 1 }}
+              exit={{ y: 40, opacity: 0 }}
+              onClick={(e) => e.stopPropagation()}
+              className="w-full sm:max-w-lg max-h-[82vh] bg-[#1c1c1e] border border-white/10 rounded-t-3xl sm:rounded-3xl shadow-2xl flex flex-col overflow-hidden"
+            >
+              <div className="flex items-center justify-between p-5 border-b border-white/5">
+                <div>
+                  <h3 className="text-lg font-bold text-white">
+                    {inspectCategory.name}
+                  </h3>
+                  <p className="text-xs text-gray-400 font-mono mt-0.5">
+                    {inspectedTransactions.length} transactions ·{' '}
+                    {formatINR(
+                      inspectedTransactions.reduce((s, t) => s + t.amount, 0)
+                    )}
+                  </p>
+                </div>
+                <button
+                  onClick={() => setInspectCategory(null)}
+                  className="p-2 rounded-xl bg-white/5 hover:bg-white/10 text-gray-400 hover:text-white transition-colors"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+              <div className="flex-1 overflow-y-auto divide-y divide-white/5 px-5">
+                {inspectedTransactions.length > 0 ? (
+                  inspectedTransactions.map((tx) => (
+                    <div
+                      key={`${tx.id}-${tx.amount}`}
+                      className="py-3.5 flex items-center justify-between gap-3"
+                    >
+                      <div className="min-w-0">
+                        <p className="text-sm font-semibold text-white truncate">
+                          {tx.description}
+                        </p>
+                        <p className="text-xs text-gray-500 mt-0.5 flex items-center gap-1.5 flex-wrap">
+                          <span>{format(new Date(tx.date), 'd MMM yyyy')}</span>
+                          <span>·</span>
+                          <span>{tx.accountName}</span>
+                          {tx.subLabel && (
+                            <>
+                              <span>·</span>
+                              <span className="text-blue-400">{tx.subLabel}</span>
+                            </>
+                          )}
+                        </p>
+                      </div>
+                      <span className="text-sm font-mono font-bold text-white tabular-nums shrink-0">
+                        {formatINR(tx.amount)}
+                      </span>
+                    </div>
+                  ))
+                ) : (
+                  <p className="py-10 text-center text-sm text-gray-500">
+                    No matching expense transactions in this window.
+                  </p>
+                )}
+              </div>
+              <div className="p-4 border-t border-white/5 flex justify-end">
+                <Link
+                  href="/transactions"
+                  className="text-xs font-semibold text-blue-400 hover:text-blue-300 flex items-center gap-1"
+                >
+                  Open full activity log <ExternalLink className="w-3.5 h-3.5" />
+                </Link>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+    </div>
+  );
 }
 
-function EmptyState({ text }: { text: string }) {
-    return (
-        <div className="flex flex-col items-center justify-center h-full text-gray-500 gap-2 opacity-50">
-            <AlertCircle className="h-6 w-6" />
-            <p className="text-xs">{text}</p>
-        </div>
-    );
+function AnalyticsSkeleton() {
+  return (
+    <div className="space-y-4 animate-pulse">
+      <div className="grid grid-cols-2 lg:grid-cols-6 gap-3">
+        {[...Array(6)].map((_, i) => (
+          <div
+            key={i}
+            className="h-28 rounded-3xl bg-[#1c1c1e]/80 border border-white/5"
+          />
+        ))}
+      </div>
+      <div className="h-40 rounded-3xl bg-[#1c1c1e]/80 border border-white/5" />
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+        <div className="lg:col-span-7 h-72 rounded-3xl bg-[#1c1c1e]/80 border border-white/5" />
+        <div className="lg:col-span-5 h-72 rounded-3xl bg-[#1c1c1e]/80 border border-white/5" />
+      </div>
+    </div>
+  );
 }
