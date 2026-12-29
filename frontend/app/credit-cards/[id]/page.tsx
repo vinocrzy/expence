@@ -268,12 +268,12 @@ export default function CreditCardDetailsPage({ params }: { params: Promise<{ id
                 </div>
                 <div>
                    {loading || !card ? (
-                        <div className="h-8 w-48 bg-gray-800 rounded animate-pulse mb-1" />
+                        <div className="h-8 w-48 bg-white/10 rounded animate-pulse mb-1" />
                    ) : (
                         <h1 className="text-3xl font-bold text-white">{card.bankName}</h1>
                    )}
                    {loading || !card ? (
-                        <div className="h-4 w-32 bg-gray-800 rounded animate-pulse" />
+                        <div className="h-4 w-32 bg-white/10 rounded animate-pulse" />
                    ) : (
                         <div className="text-gray-400">{card.name}</div>
                    )}
@@ -284,7 +284,7 @@ export default function CreditCardDetailsPage({ params }: { params: Promise<{ id
                  <button 
                   onClick={() => setIsEditModalOpen(true)}
                   disabled={loading || !card}
-                  className="px-4 py-2 bg-gray-800 border border-gray-700 text-white rounded-xl hover:bg-gray-700 transition-colors font-medium flex items-center gap-2 text-sm disabled:opacity-50"
+                  className="px-4 py-2 bg-white/5 border border-white/10 text-white rounded-xl hover:bg-white/10 transition-colors font-medium flex items-center gap-2 text-sm disabled:opacity-50"
                 >
                     <Pencil className="h-4 w-4" />
                     Edit
@@ -300,14 +300,14 @@ export default function CreditCardDetailsPage({ params }: { params: Promise<{ id
                  <button 
                   onClick={handleSimulateCharge}
                   disabled={loading}
-                  className="px-4 py-2 bg-gray-800 border border-gray-700 text-white rounded-xl hover:bg-gray-700 transition-colors font-medium text-sm disabled:opacity-50"
+                  className="px-4 py-2 bg-white/5 border border-white/10 text-white rounded-xl hover:bg-white/10 transition-colors font-medium text-sm disabled:opacity-50"
                 >
                     + Charge
                 </button>
                 <button 
                   onClick={handleGenerateStatement}
                   disabled={loading}
-                  className="px-4 py-2 bg-gray-800 border border-gray-700 text-white rounded-xl hover:bg-gray-700 transition-colors font-medium flex items-center gap-2 text-sm disabled:opacity-50"
+                  className="px-4 py-2 bg-white/5 border border-white/10 text-white rounded-xl hover:bg-white/10 transition-colors font-medium flex items-center gap-2 text-sm disabled:opacity-50"
                 >
                     <List className="h-4 w-4" />
                     Gen Statement
@@ -368,7 +368,7 @@ export default function CreditCardDetailsPage({ params }: { params: Promise<{ id
                 <div className="relative z-10">
                     <div className="text-gray-400 text-sm font-medium mb-1">Outstanding Balance</div>
                     {loading ? (
-                        <div className="h-8 w-32 bg-gray-800 rounded animate-pulse" />
+                        <div className="h-8 w-32 bg-white/10 rounded animate-pulse" />
                     ) : (
                         <div className="text-2xl font-bold text-white">₹ {outstanding.toLocaleString()}</div>
                     )}
@@ -385,7 +385,7 @@ export default function CreditCardDetailsPage({ params }: { params: Promise<{ id
              <div className="bg-[#1c1c1e] border border-white/5 p-6 rounded-3xl shadow-lg">
                 <div className="text-gray-400 text-sm font-medium mb-1">Available Credit</div>
                 {loading ? (
-                    <div className="h-8 w-32 bg-gray-800 rounded animate-pulse" />
+                    <div className="h-8 w-32 bg-white/10 rounded animate-pulse" />
                 ) : (
                     <div className="text-2xl font-bold text-green-400">₹ {available.toLocaleString()}</div>
                 )}
@@ -397,7 +397,7 @@ export default function CreditCardDetailsPage({ params }: { params: Promise<{ id
             <div className="bg-[#1c1c1e] border border-white/5 p-6 rounded-3xl shadow-lg">
                 <div className="text-gray-400 text-sm font-medium mb-1">Next Payment Due</div>
                 {loading ? (
-                    <div className="h-8 w-32 bg-gray-800 rounded animate-pulse" />
+                    <div className="h-8 w-32 bg-white/10 rounded animate-pulse" />
                 ) : (
                     <div className="text-2xl font-bold text-white">
                         {lastStatement ? `₹ ${Number(lastStatement.minimumDue).toLocaleString()}` : '-'}
@@ -412,7 +412,7 @@ export default function CreditCardDetailsPage({ params }: { params: Promise<{ id
              <div className="bg-[#1c1c1e] border border-white/5 p-6 rounded-3xl shadow-lg">
                 <div className="text-gray-400 text-sm font-medium mb-1">Last Statement</div>
                 {loading ? (
-                    <div className="h-8 w-32 bg-gray-800 rounded animate-pulse" />
+                    <div className="h-8 w-32 bg-white/10 rounded animate-pulse" />
                 ) : (
                     <div className="text-2xl font-bold text-white">
                         {lastStatement ? `₹ ${Number(lastStatement.closingBalance).toLocaleString()}` : '-'}
@@ -474,7 +474,7 @@ export default function CreditCardDetailsPage({ params }: { params: Promise<{ id
                         ))}
                     </div>
                 ) : (
-                    <div className="flex flex-col items-center justify-center py-12 text-gray-500 gap-2 border border-dashed border-gray-800 rounded-2xl">
+                    <div className="flex flex-col items-center justify-center py-12 text-gray-500 gap-2 border border-dashed border-white/10 rounded-2xl">
                         <List className="h-6 w-6 opacity-50" />
                         <span className="text-xs">No statements generated</span>
                     </div>
@@ -492,10 +492,10 @@ export default function CreditCardDetailsPage({ params }: { params: Promise<{ id
                             {[1, 2, 3].map(i => (
                                 <div key={i} className="flex items-center justify-between p-3 rounded-xl animate-pulse">
                                      <div className="flex items-center gap-3">
-                                         <div className="w-10 h-10 rounded-xl bg-gray-800"/>
+                                         <div className="w-10 h-10 rounded-xl bg-white/10"/>
                                          <div>
-                                             <div className="h-3 w-32 bg-gray-800 rounded mb-1"/>
-                                             <div className="h-2 w-20 bg-gray-800 rounded"/>
+                                             <div className="h-3 w-32 bg-white/10 rounded mb-1"/>
+                                             <div className="h-2 w-20 bg-white/10 rounded"/>
                                          </div>
                                      </div>
                                 </div>

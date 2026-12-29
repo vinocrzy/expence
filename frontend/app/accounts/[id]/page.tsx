@@ -176,12 +176,12 @@ export default function AccountDetailsPage() {
         {/* Desktop Header */}
         <div className="hidden md:flex justify-between items-center mb-8">
             <div className="flex items-center gap-4">
-                <button onClick={() => router.back()} className="p-2 hover:bg-gray-800 rounded-full text-gray-400 hover:text-white transition-colors">
+                <button onClick={() => router.back()} className="p-2 hover:bg-white/10 rounded-full text-gray-400 hover:text-white transition-colors">
                     <ArrowLeft className="h-6 w-6" />
                 </button>
                 <h1 className="text-3xl font-bold flex items-center gap-3">
                     {account.name}
-                    <span className="text-sm font-normal text-gray-500 bg-gray-900 px-3 py-1 rounded-full border border-gray-800">
+                    <span className="text-sm font-normal text-gray-500 bg-white/5 px-3 py-1 rounded-full border border-white/10">
                         {account.type.replace('_', ' ')}
                     </span>
                 </h1>

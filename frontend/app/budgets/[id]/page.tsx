@@ -295,18 +295,18 @@ export default function BudgetDetailPage() {
         {/* Header */}
         <div className="flex flex-col md:flex-row justify-between items-start md:items-center mb-8 gap-4 hidden md:flex">
             <div className="flex items-center gap-4">
-                <button onClick={() => router.back()} className="p-2 hover:bg-gray-800 rounded-full text-gray-400 hover:text-white transition-colors">
+                <button onClick={() => router.back()} className="p-2 hover:bg-white/10 rounded-full text-gray-400 hover:text-white transition-colors">
                     <ArrowLeft className="h-6 w-6" />
                 </button>
                 <div>
                      {loading || !budget ? (
-                        <div className="h-8 w-64 bg-gray-800 rounded animate-pulse mb-2" />
+                        <div className="h-8 w-64 bg-white/10 rounded animate-pulse mb-2" />
                      ) : (
                         <h1 className="text-3xl font-bold flex items-center gap-3">
                             {budget.name}
                             <button 
                                 onClick={() => router.push(`/budgets/edit/${budget.id}`)}
-                                className="p-1.5 bg-gray-800 hover:bg-gray-700 rounded-lg text-gray-400 hover:text-white transition-colors"
+                                className="p-1.5 bg-white/10 hover:bg-white/10 rounded-lg text-gray-400 hover:text-white transition-colors"
                             >
                                 <Edit2 className="h-4 w-4" />
                             </button>
@@ -431,18 +431,18 @@ export default function BudgetDetailPage() {
                         <>
                             <div className="flex justify-between items-end mb-4">
                                 <div className="space-y-2">
-                                    <div className="h-4 w-20 bg-gray-800 rounded animate-pulse" />
-                                    <div className="h-8 w-32 bg-gray-800 rounded animate-pulse" />
+                                    <div className="h-4 w-20 bg-white/10 rounded animate-pulse" />
+                                    <div className="h-8 w-32 bg-white/10 rounded animate-pulse" />
                                 </div>
                                 <div className="space-y-2 flex flex-col items-end">
-                                    <div className="h-3 w-16 bg-gray-800 rounded animate-pulse" />
-                                    <div className="h-4 w-24 bg-gray-800 rounded animate-pulse" />
+                                    <div className="h-3 w-16 bg-white/10 rounded animate-pulse" />
+                                    <div className="h-4 w-24 bg-white/10 rounded animate-pulse" />
                                 </div>
                             </div>
-                            <div className="h-4 bg-gray-800 rounded-full w-full animate-pulse mb-2" />
+                            <div className="h-4 bg-white/10 rounded-full w-full animate-pulse mb-2" />
                             <div className="flex justify-between">
-                                <div className="h-3 w-20 bg-gray-800 rounded animate-pulse" />
-                                <div className="h-3 w-24 bg-gray-800 rounded animate-pulse" />
+                                <div className="h-3 w-20 bg-white/10 rounded animate-pulse" />
+                                <div className="h-3 w-24 bg-white/10 rounded animate-pulse" />
                             </div>
                         </>
                     ) : (
@@ -458,7 +458,7 @@ export default function BudgetDetailPage() {
                                 </div>
                             </div>
                             
-                            <div className="h-4 bg-gray-800 rounded-full overflow-hidden mb-2">
+                            <div className="h-4 bg-white/10 rounded-full overflow-hidden mb-2">
                                 <motion.div 
                                     initial={{ width: 0 }}
                                     animate={{ width: `${percentUsed}%` }}
@@ -483,8 +483,8 @@ export default function BudgetDetailPage() {
                         {loading ? (
                             [1, 2].map(i => (
                                 <div key={i} className="p-4 rounded-xl border border-white/5 bg-[#1c1c1e] animate-pulse">
-                                    <div className="h-4 w-32 bg-gray-800 rounded mb-2" />
-                                    <div className="h-3 w-full bg-gray-800 rounded" />
+                                    <div className="h-4 w-32 bg-white/10 rounded mb-2" />
+                                    <div className="h-3 w-full bg-white/10 rounded" />
                                 </div>
                             ))
                         ) : (
@@ -517,8 +517,8 @@ export default function BudgetDetailPage() {
                          {loading ? (
                              [1, 2, 3].map(i => (
                                  <div key={i} className="flex justify-between animate-pulse">
-                                     <div className="h-4 w-24 bg-gray-800 rounded" />
-                                     <div className="h-4 w-16 bg-gray-800 rounded" />
+                                     <div className="h-4 w-24 bg-white/10 rounded" />
+                                     <div className="h-4 w-16 bg-white/10 rounded" />
                                  </div>
                              ))
                          ) : (
@@ -559,15 +559,15 @@ export default function BudgetDetailPage() {
                                 <div key={i} className="p-3 bg-white/5 rounded-xl animate-pulse">
                                     <div className="grid grid-cols-12 items-center mb-2">
                                         <div className="col-span-8 flex items-center gap-3">
-                                            <div className="w-8 h-8 rounded-lg bg-gray-800" />
-                                            <div className="h-4 w-32 bg-gray-800 rounded" />
+                                            <div className="w-8 h-8 rounded-lg bg-white/10" />
+                                            <div className="h-4 w-32 bg-white/10 rounded" />
                                         </div>
                                         <div className="col-span-4 flex flex-col items-end gap-1">
-                                            <div className="h-4 w-20 bg-gray-800 rounded" />
-                                            <div className="h-2 w-12 bg-gray-800 rounded" />
+                                            <div className="h-4 w-20 bg-white/10 rounded" />
+                                            <div className="h-2 w-12 bg-white/10 rounded" />
                                         </div>
                                     </div>
-                                    <div className="h-1.5 bg-gray-800 rounded-full w-full" />
+                                    <div className="h-1.5 bg-white/10 rounded-full w-full" />
                                 </div>
                             ))
                         ) : (
@@ -594,7 +594,7 @@ export default function BudgetDetailPage() {
                                     
                                     {/* Progress Bar */}
                                     {cat.limit > 0 && (
-                                        <div className="h-1.5 bg-gray-800 rounded-full overflow-hidden w-full">
+                                        <div className="h-1.5 bg-white/10 rounded-full overflow-hidden w-full">
                                             <div 
                                                 className={`h-full rounded-full ${cat.isOverBudget ? 'bg-red-500' : 'bg-blue-500'}`}
                                                 style={{ width: `${Math.min(cat.percentage, 100)}%` }}
@@ -615,7 +615,7 @@ export default function BudgetDetailPage() {
                                                             <span className="text-[10px] text-gray-600 ml-1">/ ₹{sl.limit.toLocaleString()}</span>
                                                         </div>
                                                     </div>
-                                                    <div className="h-1 bg-gray-800 rounded-full overflow-hidden">
+                                                    <div className="h-1 bg-white/10 rounded-full overflow-hidden">
                                                         <div
                                                             className={`h-full rounded-full ${sl.isOverBudget ? 'bg-orange-500' : 'bg-teal-500/70'}`}
                                                             style={{ width: `${Math.min(sl.percentage, 100)}%` }}
@@ -636,7 +636,7 @@ export default function BudgetDetailPage() {
                      <h3 className="font-bold text-gray-400 mb-6">Distribution</h3>
                      {loading ? (
                          <div className="h-[200px] flex items-center justify-center">
-                             <div className="w-32 h-32 rounded-full border-4 border-gray-800 animate-pulse" />
+                             <div className="w-32 h-32 rounded-full border-4 border-white/5 animate-pulse" />
                          </div>
                      ) : (
                          <>

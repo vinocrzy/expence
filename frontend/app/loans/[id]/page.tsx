@@ -127,7 +127,7 @@ export default function LoanDetailsPage({ params }: { params: Promise<{ id: stri
 
   if (loading || !loan) {
       return (
-        <div className="min-h-screen bg-gray-900 flex items-center justify-center text-gray-500">
+        <div className="min-h-screen bg-black flex items-center justify-center text-gray-400">
             Loading loan details...
         </div>
       );
@@ -200,7 +200,7 @@ export default function LoanDetailsPage({ params }: { params: Promise<{ id: stri
                 {canAct && !ledgerMode && (
                 <button 
                   onClick={() => setIsPrepaymentOpen(true)}
-                  className="px-4 py-2 bg-gray-800 border border-gray-700 text-white rounded-xl hover:bg-gray-700 transition-colors font-medium flex items-center gap-2"
+                  className="px-4 py-2 bg-white/5 border border-white/10 text-white rounded-xl hover:bg-white/10 transition-colors font-medium flex items-center gap-2"
                 >
                     <TrendingDown className="h-4 w-4 text-purple-400" />
                     Prepay
@@ -209,7 +209,7 @@ export default function LoanDetailsPage({ params }: { params: Promise<{ id: stri
                 {canAct && (
                 <button 
                   onClick={() => handlePayEmi()}
-                  className="px-4 py-2 bg-purple-600 hover:bg-purple-500 text-white rounded-xl shadow-lg shadow-purple-500/25 transition-all font-bold flex items-center gap-2"
+                  className="px-4 py-2 bg-gradient-to-r from-blue-500 to-purple-600 hover:opacity-95 text-white rounded-xl shadow-lg shadow-purple-900/30 transition-all font-bold flex items-center gap-2"
                 >
                     <CheckCircle className="h-4 w-4" />
                     {paymentLabel}
@@ -316,7 +316,7 @@ export default function LoanDetailsPage({ params }: { params: Promise<{ id: stri
         
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-8 mb-8">
             {/* Chart */}
-            <div className="lg:col-span-1 bg-gray-800 border border-gray-700/50 p-6 rounded-2xl shadow-lg">
+            <div className="lg:col-span-1 bg-[#1c1c1e]/80 backdrop-blur-xl border border-white/5 p-6 rounded-3xl shadow-2xl">
                 <h3 className="text-lg font-bold text-white mb-4">Breakdown</h3>
                 <div className="h-64">
                     <ResponsiveContainer width="100%" height="100%">
@@ -347,7 +347,7 @@ export default function LoanDetailsPage({ params }: { params: Promise<{ id: stri
             </div>
             
             {/* Recent Prepayments */}
-            <div className="lg:col-span-2 bg-gray-800 border border-gray-700/50 p-6 rounded-2xl shadow-lg">
+            <div className="lg:col-span-2 bg-[#1c1c1e]/80 backdrop-blur-xl border border-white/5 p-6 rounded-3xl shadow-2xl">
                 <h3 className="text-lg font-bold text-white mb-4">{ledgerMode ? 'Payment History' : 'Loan Timeline & Schedule'}</h3>
                 {ledgerMode && <LoanPaymentHistory payments={loan.payments || []} />}
                 <div className="space-y-3">
@@ -372,7 +372,7 @@ export default function LoanDetailsPage({ params }: { params: Promise<{ id: stri
                                                 ? 'bg-green-500/10 border-green-500/20 text-green-400' 
                                                 : isNext
                                                     ? 'bg-purple-500/10 border-purple-500/20 text-purple-400'
-                                                    : 'bg-gray-800 border-gray-700 text-gray-400'
+                                                    : 'bg-white/5 border-white/10 text-gray-400'
                                         }`}>
                                             {emi.emiNumber}
                                         </div>
@@ -418,8 +418,8 @@ export default function LoanDetailsPage({ params }: { params: Promise<{ id: stri
                                                     processingEmi === emi.emiNumber 
                                                         ? 'bg-gray-700 text-gray-400 cursor-not-allowed'
                                                         : isNext
-                                                            ? 'bg-purple-600 hover:bg-purple-500 text-white shadow-lg shadow-purple-500/25'
-                                                            : 'bg-gray-800 hover:bg-gray-700 text-gray-300 disabled:opacity-30 disabled:cursor-not-allowed'
+                                                            ? 'bg-gradient-to-r from-blue-500 to-purple-600 hover:opacity-95 text-white shadow-lg shadow-purple-900/30'
+                                                            : 'bg-white/5 hover:bg-white/10 text-gray-300 disabled:opacity-30 disabled:cursor-not-allowed'
                                                 }`}
                                             >
                                                 {processingEmi === emi.emiNumber ? '...' : 'Pay'}
