@@ -144,7 +144,7 @@ export default function Navbar() {
   ];
 
   const desktopNavLinkClass = (active: boolean) =>
-    `px-3 py-1.5 rounded-xl text-sm font-medium transition-all flex items-center gap-1.5 whitespace-nowrap ${
+    `px-2 lg:px-3 py-1.5 rounded-xl text-[13px] lg:text-sm font-medium transition-all flex items-center gap-1 whitespace-nowrap shrink-0 ${
       active
         ? 'text-white bg-white/10 shadow-sm'
         : 'text-gray-400 hover:text-white hover:bg-white/5'
@@ -154,28 +154,28 @@ export default function Navbar() {
     <>
       {/* ── DESKTOP NAVIGATION ───────────────────────────────────────────── */}
       <nav className="hidden md:block bg-black/80 backdrop-blur-xl border-b border-white/5 sticky top-0 z-50">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-          <div className="flex items-center justify-between h-16 gap-4">
-            <div className="flex items-center gap-6 min-w-0">
+        <div className="max-w-7xl mx-auto px-3 lg:px-6">
+          <div className="flex items-center justify-between h-16 gap-3">
+            <div className="flex items-center gap-3 lg:gap-5 shrink-0">
               {/* Brand Logo */}
               <Link href="/dashboard" className="flex items-center gap-2 shrink-0">
                 <div className="w-8 h-8 bg-gradient-to-br from-blue-500 to-purple-600 rounded-lg flex items-center justify-center text-white font-bold text-lg shadow-lg shadow-purple-900/20">
                   P
                 </div>
-                <span className="text-xl font-bold bg-clip-text text-transparent bg-gradient-to-r from-blue-400 to-purple-500">
+                <span className="hidden lg:inline text-lg xl:text-xl font-bold bg-clip-text text-transparent bg-gradient-to-r from-blue-400 to-purple-500 whitespace-nowrap">
                   PocketTogether
                 </span>
               </Link>
 
               {/* Priority Links: Dashboard · My Finance · Daily Tally · Transactions · Loans · More */}
               {!isLoading && (
-                <div className="flex items-center gap-1">
+                <div className="flex items-center gap-0.5 lg:gap-1 shrink-0">
                   <Link href="/dashboard" className={desktopNavLinkClass(isDashboardActive)}>
                     Dashboard
                   </Link>
 
                   {/* My Finance with sub-links dropdown */}
-                  <div className="relative group">
+                  <div className="relative group shrink-0">
                     <Link href="/finances" className={desktopNavLinkClass(isFinanceActive)}>
                       My Finance
                       <ChevronDown className="h-3.5 w-3.5 opacity-70 transition-transform group-hover:rotate-180" />
@@ -232,7 +232,7 @@ export default function Navbar() {
                   </Link>
 
                   {/* Divider before secondary modules */}
-                  <div className="h-5 w-px bg-white/10 mx-1.5" />
+                  <div className="hidden lg:block h-5 w-px bg-white/10 mx-1" />
 
                   {/* Secondary Modules Dropdown ("More") */}
                   <div className="relative group">
@@ -328,26 +328,27 @@ export default function Navbar() {
             </div>
 
             {/* Right Actions */}
-            <div className="flex items-center gap-3 shrink-0">
+            <div className="flex items-center gap-1.5 lg:gap-2.5 shrink-0">
               {!isLoading ? (
                 <>
                   <SyncStatusIndicator />
 
                   <button
                     onClick={handleOpenQuickAction}
-                    className="bg-gradient-to-r from-blue-500 to-purple-600 hover:opacity-95 text-white px-4 py-2 rounded-xl text-sm font-bold flex items-center gap-1.5 transition-all shadow-lg shadow-purple-900/30 active:scale-95"
+                    className="bg-gradient-to-r from-blue-500 to-purple-600 hover:opacity-95 text-white px-2.5 lg:px-3.5 py-2 rounded-xl text-sm font-bold flex items-center gap-1.5 transition-all shadow-lg shadow-purple-900/30 active:scale-95 whitespace-nowrap shrink-0"
+                    title="Add New"
                   >
-                    <Plus className="h-4 w-4" />
-                    <span className="hidden lg:inline">Add New</span>
-                    <span className="lg:hidden">Add</span>
+                    <Plus className="h-4 w-4 shrink-0" />
+                    <span className="hidden xl:inline">Add New</span>
+                    <span className="hidden lg:inline xl:hidden">Add</span>
                   </button>
 
-                  <div className="h-6 w-px bg-white/10" />
+                  <div className="hidden lg:block h-6 w-px bg-white/10" />
 
-                  <div className="flex items-center gap-2.5">
+                  <div className="flex items-center gap-0.5 lg:gap-1.5">
                     <Link
                       href="/settings"
-                      className={`p-2 rounded-xl transition-colors ${
+                      className={`p-2 rounded-xl transition-colors shrink-0 ${
                         pathname === '/settings'
                           ? 'text-white bg-white/10'
                           : 'text-gray-400 hover:text-white hover:bg-white/5'
@@ -358,17 +359,17 @@ export default function Navbar() {
                     </Link>
                     <Link
                       href="/profile"
-                      className="flex items-center gap-2 text-sm font-medium text-gray-300 hover:text-white p-1.5 rounded-xl hover:bg-white/5 transition-colors"
+                      className="flex items-center gap-2 text-sm font-medium text-gray-300 hover:text-white p-1.5 lg:p-2 rounded-xl hover:bg-white/5 transition-colors shrink-0"
                       title="Profile"
                     >
                       <User className="h-5 w-5" />
-                      <span className="hidden xl:inline max-w-[110px] truncate">
+                      <span className="hidden 2xl:inline max-w-[110px] truncate">
                         {user?.name}
                       </span>
                     </Link>
                     <button
                       onClick={logout}
-                      className="p-2 rounded-xl text-gray-500 hover:text-red-400 hover:bg-red-500/10 transition-colors"
+                      className="p-2 rounded-xl text-gray-500 hover:text-red-400 hover:bg-red-500/10 transition-colors shrink-0"
                       title="Log Out"
                     >
                       <LogOut className="h-4.5 w-4.5" />
