@@ -4,6 +4,7 @@ import { format } from 'date-fns';
 import clsx from 'clsx';
 import { Transaction, Category, Account } from '../lib/db-types';
 import { TransactionCard } from './TransactionCard';
+import { getSplitCategoryLabel, getSplitPreviewLabel } from '../lib/split-utils';
 
 interface TransactionListProps {
   transactions: Transaction[];
@@ -107,10 +108,10 @@ export default function TransactionList({
                                         {t.isSplit ? (
                                             <button 
                                                 onClick={(e) => toggleSplitView(t.id, e)}
-                                                className="flex items-center gap-1 text-purple-300 hover:text-purple-200 hover:underline transition-all bg-purple-500/10 px-2 py-0.5 rounded-md"
+                                                className="flex items-center gap-1 text-purple-300 hover:text-purple-200 hover:underline transition-all bg-purple-500/10 border border-purple-500/20 px-2 py-0.5 rounded-full"
                                             >
                                                 <Split className="w-3 h-3" />
-                                                Split Transaction
+                                                {getSplitPreviewLabel(t.splits, categories, 2)}
                                                 <ChevronDown className={clsx("w-3 h-3 transition-transform", expandedSplits.has(t.id) && "rotate-180")} />
                                             </button>
                                         ) : (
@@ -169,25 +170,32 @@ export default function TransactionList({
                         <div className="bg-gray-800/40 border-t border-gray-800 px-4 py-3 mx-4 mb-2 rounded-b-lg animate-in slide-in-from-top-2 fade-in duration-200">
                             <p className="text-xs font-bold text-gray-500 uppercase mb-2 pl-16">Split Breakdown</p>
                             <div className="space-y-1 pl-16">
-                                {t.splits?.map((split, idx) => (
-                                    <div key={split.id || idx} className="flex justify-between items-center text-sm py-1 border-b border-gray-700/30 last:border-0">
-                                        <div className="flex items-center gap-2">
-                                            <div 
-                                                className="w-2 h-2 rounded-full" 
-                                                style={{ backgroundColor: categories.find(c => c.id === split.categoryId)?.color || '#6b7280' }}
-                                            />
-                                            <span className="text-gray-300">
-                                                {categories.find(c => c.id === split.categoryId)?.name || 'Uncategorized'}
-                                            </span>
-                                            {split.note && (
-                                                <span className="text-gray-500 text-xs italic">- {split.note}</span>
-                                            )}
+                                {t.splits?.map((split, idx) => {
+                                    const splitCat = categories.find(c => c.id === split.categoryId);
+                                    const pct = t.amount > 0 ? Math.round((split.amount / t.amount) * 100) : 0;
+                                    return (
+                                        <div key={split.id || idx} className="flex justify-between items-center text-sm py-1 border-b border-gray-700/30 last:border-0 gap-4">
+                                            <div className="flex items-center gap-2 min-w-0">
+                                                <div 
+                                                    className="w-2 h-2 rounded-full shrink-0" 
+                                                    style={{ backgroundColor: splitCat?.color || '#6b7280' }}
+                                                />
+                                                <span className="text-gray-200 truncate">
+                                                    {getSplitCategoryLabel(split, categories)}
+                                                </span>
+                                                {split.note && (
+                                                    <span className="text-gray-500 text-xs italic truncate">· {split.note}</span>
+                                                )}
+                                            </div>
+                                            <div className="flex items-center gap-3 shrink-0 font-mono">
+                                                {pct > 0 && <span className="text-xs text-gray-500">{pct}%</span>}
+                                                <span className="text-gray-300">
+                                                    {accountMap[t.accountId]?.currency} {Number(split.amount).toLocaleString()}
+                                                </span>
+                                            </div>
                                         </div>
-                                        <span className="font-mono text-gray-300">
-                                            {accountMap[t.accountId]?.currency} {Number(split.amount).toLocaleString()}
-                                        </span>
-                                    </div>
-                                ))}
+                                    );
+                                })}
                             </div>
                         </div>
                     )}

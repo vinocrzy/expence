@@ -2,11 +2,20 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { Plus, Trash2, Wand2, CheckCircle2, ArrowDownLeft, ArrowUpRight, ArrowRightLeft, Tag, X, CreditCard } from 'lucide-react';
+import { Plus, Trash2, Wand2, CheckCircle2, ArrowDownLeft, ArrowUpRight, ArrowRightLeft, Tag, X, CreditCard, Split, ChevronDown } from 'lucide-react';
 import clsx from 'clsx';
-import type { Category } from '@/lib/db-types';
+import type { Category, Transaction, TransactionSplit } from '@/lib/db-types';
 import ProgressRing from './ProgressRing';
+import SplitTransactionForm from '../SplitTransactionForm';
 import { usePiggyWithdrawalGuard } from '@/components/piggy/PiggyWithdrawalGuard';
+import {
+  buildDefaultSplitDescription,
+  computeSplitSummary,
+  createEmptySplit,
+  getSplitCategoryLabel,
+  getSplitPreviewLabel,
+  normalizeSplits,
+} from '@/lib/split-utils';
 import {
   type AccountTally,
   type TallyAccount,
@@ -24,9 +33,11 @@ interface TallyPanelProps {
   summary: { totalRemaining: number; totalToExplain: number; progress: number; allTallied: boolean };
   drafts: DraftTransaction[];
   categories: Category[];
+  transactions?: Transaction[];
   activeAccountId: string;
   onActiveAccountChange: (id: string) => void;
   onAddDraft: (draft: Omit<DraftTransaction, 'id'>) => void;
+  onUpdateDraft?: (id: string, draft: Omit<DraftTransaction, 'id'>) => void;
   onRemoveDraft: (id: string) => void;
   tagSuggestions: string[];
 }
@@ -43,9 +54,11 @@ export default function TallyPanel({
   summary,
   drafts,
   categories,
+  transactions = [],
   activeAccountId,
   onActiveAccountChange,
   onAddDraft,
+  onUpdateDraft,
   onRemoveDraft,
   tagSuggestions,
 }: TallyPanelProps) {
@@ -57,6 +70,14 @@ export default function TallyPanel({
   const [tags, setTags] = useState<string[]>([]);
   const [tagInput, setTagInput] = useState('');
   const [error, setError] = useState('');
+  // Smart split state
+  const [isSplitMode, setIsSplitMode] = useState(false);
+  const [splits, setSplits] = useState<TransactionSplit[]>([]);
+  const [isSplitValid, setIsSplitValid] = useState(false);
+  const [splitTotal, setSplitTotal] = useState(0);
+  const [splitFormKey, setSplitFormKey] = useState(0);
+  const [editingDraftId, setEditingDraftId] = useState<string | null>(null);
+  const [expandedDraftIds, setExpandedDraftIds] = useState<Set<string>>(new Set());
   const amountRef = useRef<HTMLInputElement>(null);
   const { confirmWithdrawal: confirmPiggyWithdrawal, guardElement: piggyGuardElement } = usePiggyWithdrawalGuard('tally');
 
@@ -66,9 +87,15 @@ export default function TallyPanel({
   const isCardActive = accountMap[activeAccountId]?.kind === 'CARD';
   // Set by "Log bill payment"; applied once the source account becomes active.
   const pendingPayment = useRef<{ cardId: string; amount: number } | null>(null);
+  // Set when editing a draft belonging to another account so its type isn't clobbered.
+  const preserveDraftOnSwitch = useRef(false);
 
   // Default the entry type to whichever direction closes the gap when switching accounts.
   useEffect(() => {
+    if (preserveDraftOnSwitch.current) {
+      preserveDraftOnSwitch.current = false;
+      return;
+    }
     const payment = pendingPayment.current;
     pendingPayment.current = null;
     if (payment) {
@@ -112,7 +139,83 @@ export default function TallyPanel({
   // A category picked for one type (e.g. Expense) shouldn't leak into another.
   useEffect(() => {
     setCategoryId('');
+    if (type === 'TRANSFER') {
+      setIsSplitMode(false);
+      setEditingDraftId(null);
+      setSplits([]);
+    }
   }, [type]);
+
+  const resetForm = () => {
+    setAmount('');
+    setDescription('');
+    setCategoryId('');
+    setTags([]);
+    setTagInput('');
+    setIsSplitMode(false);
+    setSplits([]);
+    setIsSplitValid(false);
+    setSplitTotal(0);
+    setEditingDraftId(null);
+    setSplitFormKey((k) => k + 1);
+    setError('');
+  };
+
+  const toggleSplitMode = () => {
+    const next = !isSplitMode;
+    setIsSplitMode(next);
+    setError('');
+    if (next) {
+      const parsed = parseAmount(amount) ?? 0;
+      if (categoryId && parsed > 0) {
+        setSplits([createEmptySplit(parsed, categoryId, description.trim()), createEmptySplit()]);
+      } else {
+        setSplits([createEmptySplit(), createEmptySplit()]);
+      }
+      setSplitTotal(parsed);
+      setSplitFormKey((k) => k + 1);
+    } else {
+      setEditingDraftId(null);
+    }
+  };
+
+  const startSplitFromDraft = (draft: DraftTransaction) => {
+    if (draft.type === 'TRANSFER') return;
+    if (draft.accountId !== activeAccountId) {
+      preserveDraftOnSwitch.current = true;
+      onActiveAccountChange(draft.accountId);
+    }
+    setType(draft.type);
+    setAmount(String(draft.amount));
+    setDescription(draft.description || '');
+    setTags(draft.tags || []);
+    setTagInput('');
+    setCategoryId('');
+    setEditingDraftId(draft.id);
+    setIsSplitMode(true);
+    if (draft.isSplit && draft.splits && draft.splits.length > 0) {
+      setSplits(draft.splits);
+    } else if (draft.categoryId) {
+      setSplits([
+        createEmptySplit(draft.amount, draft.categoryId, draft.description || '', draft.subCategoryId),
+        createEmptySplit(),
+      ]);
+    } else {
+      setSplits([createEmptySplit(), createEmptySplit()]);
+    }
+    setSplitTotal(draft.amount);
+    setSplitFormKey((k) => k + 1);
+    setError('');
+  };
+
+  const toggleExpandDraft = (id: string) => {
+    setExpandedDraftIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
 
   const addTag = (raw: string) => {
     const tag = raw.trim().replace(/,$/, '').trim();
@@ -126,35 +229,56 @@ export default function TallyPanel({
   }, [tagSuggestions, tags, tagInput]);
 
   const handleAdd = async () => {
-    const value = parseAmount(amount);
     if (!activeAccountId) return setError('Pick an account first');
-    if (value === undefined || value <= 0) return setError('Enter an amount greater than 0');
+
+    const typedAmount = parseAmount(amount);
+    const effectiveAmount = isSplitMode ? (typedAmount && typedAmount > 0 ? typedAmount : splitTotal) : typedAmount;
+
+    if (effectiveAmount === undefined || effectiveAmount <= 0) {
+      return setError('Enter an amount greater than 0');
+    }
     if (type === 'TRANSFER' && !transferAccountId) return setError('Pick a destination account');
+
+    let cleanedSplits: TransactionSplit[] | undefined;
+    if (isSplitMode && type !== 'TRANSFER') {
+      const splitCheck = computeSplitSummary(effectiveAmount, splits, { minSplits: 2 });
+      if (!splitCheck.isValid) {
+        return setError(splitCheck.errorMessage || 'Complete all split items to match the total');
+      }
+      cleanedSplits = normalizeSplits(splits);
+    }
 
     // Include a tag that was typed but not yet committed with Enter.
     const pending = tagInput.trim();
     const finalTags = pending && !tags.includes(pending) ? [...tags, pending] : tags;
 
     const transferTarget = type === 'TRANSFER' ? accountMap[transferAccountId] : undefined;
-    const defaultDescription = transferTarget?.kind === 'CARD' ? `Bill payment – ${transferTarget.name}` : undefined;
+    const defaultDescription = transferTarget?.kind === 'CARD'
+      ? `Bill payment – ${transferTarget.name}`
+      : cleanedSplits
+      ? buildDefaultSplitDescription(cleanedSplits, categories)
+      : undefined;
 
-    if (!(await confirmPiggyWithdrawal({ accountId: activeAccountId, type, amount: value }))) return;
+    if (!editingDraftId && !(await confirmPiggyWithdrawal({ accountId: activeAccountId, type, amount: effectiveAmount }))) return;
 
-    onAddDraft({
+    const draftPayload: Omit<DraftTransaction, 'id'> = {
       accountId: activeAccountId,
       type,
-      amount: value,
-      categoryId: type === 'TRANSFER' ? undefined : categoryId || undefined,
+      amount: effectiveAmount,
+      categoryId: type === 'TRANSFER' || cleanedSplits ? undefined : categoryId || undefined,
       description: description.trim() || defaultDescription,
       transferAccountId: type === 'TRANSFER' ? transferAccountId : undefined,
       tags: finalTags.length > 0 ? finalTags : undefined,
-    });
-    setAmount('');
-    setDescription('');
-    setCategoryId('');
-    setTags([]);
-    setTagInput('');
-    setError('');
+      isSplit: Boolean(cleanedSplits),
+      splits: cleanedSplits,
+    };
+
+    if (editingDraftId && onUpdateDraft) {
+      onUpdateDraft(editingDraftId, draftPayload);
+    } else {
+      onAddDraft(draftPayload);
+    }
+    resetForm();
     amountRef.current?.focus();
   };
 
@@ -309,22 +433,73 @@ export default function TallyPanel({
             ))}
           </div>
         ) : (
-          <div className="flex flex-wrap gap-2 max-h-28 overflow-y-auto">
-            {visibleCategories.map(c => (
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] uppercase tracking-wider text-gray-500">
+                {isSplitMode
+                  ? editingDraftId
+                    ? 'Editing split draft'
+                    : 'Split across categories'
+                  : 'Category'}
+              </span>
               <button
-                key={c.id}
                 type="button"
-                onClick={() => setCategoryId(categoryId === c.id ? '' : c.id)}
+                onClick={toggleSplitMode}
                 className={clsx(
-                  'px-3 py-1.5 rounded-full text-xs font-medium border transition-colors',
-                  categoryId === c.id
-                    ? 'bg-purple-500/20 border-purple-500/50 text-purple-200'
-                    : 'bg-white/5 border-white/10 text-gray-400 hover:text-white'
+                  'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border transition-colors',
+                  isSplitMode
+                    ? 'bg-purple-500/20 border-purple-500/40 text-purple-200'
+                    : 'bg-white/5 border-white/10 text-gray-400 hover:text-white hover:bg-white/10'
                 )}
               >
-                {c.name}
+                <Split className="w-3.5 h-3.5" />
+                {isSplitMode ? 'Cancel split' : 'Split'}
               </button>
-            ))}
+            </div>
+
+            {isSplitMode ? (
+              <div className="rounded-2xl bg-white/[0.02] border border-purple-500/20 p-3 space-y-2">
+                <SplitTransactionForm
+                  key={splitFormKey}
+                  categories={visibleCategories}
+                  currencySymbol="₹"
+                  initialAmount={amount}
+                  initialSplits={splits}
+                  recentTransactions={transactions}
+                  hideTotalInput
+                  allowAutoTotal
+                  compact
+                  onValidationChange={(valid, total, newSplits) => {
+                    setIsSplitValid(valid);
+                    setSplitTotal(total);
+                    setSplits(newSplits);
+                  }}
+                />
+                {!parseAmount(amount) && splitTotal > 0 && (
+                  <p className="text-[11px] text-purple-300/90 font-mono text-right">
+                    Total auto-calculated: {formatINR(splitTotal)}
+                  </p>
+                )}
+              </div>
+            ) : (
+              <div className="flex flex-wrap gap-2 max-h-28 overflow-y-auto">
+                {visibleCategories.map(c => (
+                  <button
+                    key={c.id}
+                    type="button"
+                    onClick={() => setCategoryId(categoryId === c.id ? '' : c.id)}
+                    className={clsx(
+                      'px-3 py-1.5 rounded-full text-xs font-medium border transition-colors',
+                      categoryId === c.id
+                        ? 'bg-purple-500/20 border-purple-500/50 text-purple-200'
+                        : 'bg-white/5 border-white/10 text-gray-400 hover:text-white'
+                    )}
+                  >
+                    {c.name}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
         )}
 
@@ -378,20 +553,30 @@ export default function TallyPanel({
         <div className="flex gap-2">
           <input
             type="text"
-            placeholder="Note (optional)"
+            placeholder={isSplitMode ? 'Bill name (e.g. Supermarket, DMart)' : 'Note (optional)'}
             aria-label="Note"
             value={description}
             onChange={e => setDescription(e.target.value)}
-            onKeyDown={e => e.key === 'Enter' && handleAdd()}
+            onKeyDown={e => e.key === 'Enter' && !isSplitMode && handleAdd()}
             className="flex-1 bg-white/5 border border-white/10 rounded-2xl px-4 py-3 text-sm text-white placeholder:text-gray-600 focus:outline-none focus:border-blue-500/60"
           />
           <button
             type="button"
             onClick={handleAdd}
-            aria-label="Add to tally"
-            className="w-12 rounded-2xl bg-gradient-to-r from-blue-500 to-purple-600 flex items-center justify-center active:scale-95 transition-transform"
+            aria-label={editingDraftId ? 'Update split draft' : isSplitMode ? 'Add split to tally' : 'Add to tally'}
+            className={clsx(
+              'rounded-2xl bg-gradient-to-r from-blue-500 to-purple-600 flex items-center justify-center gap-1.5 active:scale-95 transition-all',
+              isSplitMode ? 'px-4 text-xs font-semibold whitespace-nowrap' : 'w-12'
+            )}
           >
-            <Plus className="w-5 h-5" />
+            {isSplitMode ? (
+              <>
+                <Split className="w-4 h-4" />
+                {editingDraftId ? 'Update' : 'Add Split'}
+              </>
+            ) : (
+              <Plus className="w-5 h-5" />
+            )}
           </button>
         </div>
         {error && <p className="text-xs text-red-400">{error}</p>}
@@ -411,6 +596,8 @@ export default function TallyPanel({
               {drafts.map(d => {
                 const cat = categories.find(c => c.id === d.categoryId);
                 const sign = d.type === 'INCOME' ? '+' : d.type === 'EXPENSE' ? '-' : '';
+                const isSplitDraft = Boolean(d.isSplit && d.splits && d.splits.length > 0);
+                const isExpanded = expandedDraftIds.has(d.id);
                 return (
                   <motion.li
                     key={d.id}
@@ -418,44 +605,104 @@ export default function TallyPanel({
                     initial={{ opacity: 0, height: 0 }}
                     animate={{ opacity: 1, height: 'auto' }}
                     exit={{ opacity: 0, height: 0 }}
-                    className="flex items-center gap-3 py-2.5"
+                    className="py-2.5"
                   >
-                    <div className="flex-1 min-w-0">
-                      <p className="text-sm truncate">
-                        {d.description || cat?.name || (d.type === 'TRANSFER' ? 'Transfer' : 'Uncategorised')}
-                      </p>
-                      <p className="text-xs text-gray-500 truncate">
-                        {accountMap[d.accountId]?.name}
-                        {d.type === 'TRANSFER' && ` → ${accountMap[d.transferAccountId || '']?.name ?? ''}`}
-                        {d.description && cat ? ` · ${cat.name}` : ''}
-                      </p>
-                      {d.tags && d.tags.length > 0 && (
-                        <div className="flex flex-wrap gap-1 mt-1">
-                          {d.tags.map(t => (
-                            <span key={t} className="px-2 py-0.5 rounded-full bg-teal-500/15 text-teal-300 text-[10px] border border-teal-500/20">
-                              {t}
+                    <div className="flex items-center gap-2.5">
+                      <div
+                        className={clsx('flex-1 min-w-0', isSplitDraft && 'cursor-pointer')}
+                        onClick={() => isSplitDraft && toggleExpandDraft(d.id)}
+                      >
+                        <p className="text-sm truncate">
+                          {d.description || cat?.name || (d.type === 'TRANSFER' ? 'Transfer' : isSplitDraft ? 'Split Transaction' : 'Uncategorised')}
+                        </p>
+                        <div className="flex flex-wrap items-center gap-1.5 text-xs text-gray-500 mt-0.5">
+                          <span className="truncate">{accountMap[d.accountId]?.name}</span>
+                          {d.type === 'TRANSFER' && (
+                            <span className="truncate">→ {accountMap[d.transferAccountId || '']?.name ?? ''}</span>
+                          )}
+                          {!isSplitDraft && d.description && cat && <span>· {cat.name}</span>}
+                          {isSplitDraft && (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-purple-500/15 text-purple-300 text-[10px] font-medium border border-purple-500/25">
+                              <Split className="w-2.5 h-2.5" />
+                              {getSplitPreviewLabel(d.splits, categories, 2)}
+                              <ChevronDown className={clsx('w-3 h-3 transition-transform', isExpanded && 'rotate-180')} />
                             </span>
-                          ))}
+                          )}
                         </div>
+                        {d.tags && d.tags.length > 0 && (
+                          <div className="flex flex-wrap gap-1 mt-1">
+                            {d.tags.map(t => (
+                              <span key={t} className="px-2 py-0.5 rounded-full bg-teal-500/15 text-teal-300 text-[10px] border border-teal-500/20">
+                                {t}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                      <span
+                        className={clsx(
+                          'font-mono text-sm shrink-0',
+                          d.type === 'INCOME' ? 'text-green-400' : d.type === 'EXPENSE' ? 'text-red-400' : 'text-blue-300'
+                        )}
+                      >
+                        {sign}
+                        {formatINR(d.amount)}
+                      </span>
+                      {d.type !== 'TRANSFER' && onUpdateDraft && (
+                        <button
+                          type="button"
+                          onClick={() => startSplitFromDraft(d)}
+                          title={isSplitDraft ? 'Edit split breakdown' : 'Split this entry across categories'}
+                          aria-label={isSplitDraft ? 'Edit split breakdown' : 'Split entry'}
+                          className={clsx(
+                            'p-2 rounded-xl transition-colors',
+                            isSplitDraft
+                              ? 'text-purple-300 bg-purple-500/10 hover:bg-purple-500/20'
+                              : 'text-gray-500 hover:text-purple-300 hover:bg-purple-500/10'
+                          )}
+                        >
+                          <Split className="w-4 h-4" />
+                        </button>
                       )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (editingDraftId === d.id) resetForm();
+                          onRemoveDraft(d.id);
+                        }}
+                        aria-label="Remove entry"
+                        className="p-2 rounded-xl text-gray-500 hover:text-red-400 hover:bg-white/5"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
                     </div>
-                    <span
-                      className={clsx(
-                        'font-mono text-sm',
-                        d.type === 'INCOME' ? 'text-green-400' : d.type === 'EXPENSE' ? 'text-red-400' : 'text-blue-300'
-                      )}
-                    >
-                      {sign}
-                      {formatINR(d.amount)}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => onRemoveDraft(d.id)}
-                      aria-label="Remove entry"
-                      className="p-2 rounded-xl text-gray-500 hover:text-red-400 hover:bg-white/5"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
+
+                    {isSplitDraft && isExpanded && d.splits && (
+                      <div className="mt-2 ml-2 pl-3 border-l-2 border-purple-500/30 space-y-1">
+                        {d.splits.map((s) => {
+                          const sCat = categories.find((c) => c.id === s.categoryId);
+                          return (
+                            <div key={s.id} className="flex items-center justify-between text-xs text-gray-400 gap-2">
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                <span
+                                  className="w-2 h-2 rounded-full shrink-0"
+                                  style={{ backgroundColor: sCat?.color || '#71717a' }}
+                                />
+                                <span className="truncate text-gray-300">
+                                  {getSplitCategoryLabel(s, categories)}
+                                </span>
+                                {s.note && (
+                                  <span className="text-gray-500 italic truncate">· {s.note}</span>
+                                )}
+                              </div>
+                              <span className="font-mono text-gray-300 shrink-0">
+                                {formatINR(s.amount)}
+                              </span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
                   </motion.li>
                 );
               })}

@@ -8,6 +8,7 @@ import { budgetService, transactionService, categoryService, accountService, cre
 import { filterVisibleAccounts, filterVisibleCreditCards } from '@/lib/incognito';
 import { events, EVENTS } from '@/lib/events';
 import { getBudgetPeriodWindow, getSalaryCycleWindow, getLastWorkingDay, filterActiveCategories } from '@/lib/budget-engine';
+import { getSplitPieces } from '@/lib/split-utils';
 import { 
     ArrowLeft, PieChart, TrendingUp, AlertCircle, 
     Calendar, Wallet, CheckCircle2, AlertTriangle, ArrowUpRight,
@@ -149,31 +150,35 @@ export default function BudgetDetailPage() {
         });
     }
 
-    // Process Expenses
+    // Process Expenses (split-aware so each split hits its exact category & sub-category limit)
     expenses.forEach((t) => {
-        const catId = t.categoryId || 'uncategorized';
-        
-        if (!breakdownMap.has(catId)) {
-            const cat = categories.find(c => c.id === catId);
-            breakdownMap.set(catId, {
-                id: catId,
-                name: cat?.name || 'Uncategorized',
-                color: cat?.color || '#94a3b8',
-                icon: cat?.icon,
-                limit: 0,
-                spent: 0,
-                transactions: [],
-                subLimits: new Map(),
-            });
-        }
+        getSplitPieces(t).forEach((piece) => {
+            const catId = piece.categoryId || 'uncategorized';
+            
+            if (!breakdownMap.has(catId)) {
+                const cat = categories.find(c => c.id === catId);
+                breakdownMap.set(catId, {
+                    id: catId,
+                    name: cat?.name || 'Uncategorized',
+                    color: cat?.color || '#94a3b8',
+                    icon: cat?.icon,
+                    limit: 0,
+                    spent: 0,
+                    transactions: [],
+                    subLimits: new Map(),
+                });
+            }
 
-        const entry = breakdownMap.get(catId)!;
-        entry.spent += t.amount;
-        entry.transactions.push(t);
-        // Track sub-category spend if a limit was set for it
-        if (t.subCategoryId && entry.subLimits.has(t.subCategoryId)) {
-            entry.subLimits.get(t.subCategoryId)!.spent += t.amount;
-        }
+            const entry = breakdownMap.get(catId)!;
+            entry.spent += piece.amount;
+            if (!entry.transactions.some(existing => existing.id === t.id)) {
+                entry.transactions.push(t);
+            }
+            // Track sub-category spend if a limit was set for it
+            if (piece.subCategoryId && entry.subLimits.has(piece.subCategoryId)) {
+                entry.subLimits.get(piece.subCategoryId)!.spent += piece.amount;
+            }
+        });
     });
 
     // 4. Formatting

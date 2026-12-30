@@ -20,6 +20,14 @@ export interface Account {
   _id?: string;  // PouchDB ID (same as id usually)
 }
 
+export interface TransactionSplit {
+  id: string;
+  amount: number;
+  categoryId: string;
+  subCategoryId?: string;
+  note?: string;
+}
+
 export interface Transaction {
   id: string;
   amount: number;
@@ -37,7 +45,7 @@ export interface Transaction {
   updatedAt?: string;
   _rev?: string;
   isSplit?: boolean;
-  splits?: { id: string; amount: number; categoryId: string; note?: string }[];
+  splits?: TransactionSplit[];
   transferAccountId?: string; // ID of the destination account for transfers
   tags?: string[]; // Free-form tags for occasion/event tracking (e.g. "Valentine's Day", "Goa Trip")
 }

@@ -14,6 +14,7 @@ import {
   useCreditCards,
   useCategories,
 } from '../../hooks/useLocalData';
+import { getSplitCategoryLabel } from '../../lib/split-utils';
 import {
   Plus,
   List,
@@ -52,6 +53,7 @@ export default function TransactionsPage() {
   // Modals
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingTransaction, setEditingTransaction] = useState<any>(null);
+  const [startModalInSplit, setStartModalInSplit] = useState(false);
   const [selectedDate, setSelectedDate] = useState<Date | null>(null);
   const [isDayDetailsOpen, setIsDayDetailsOpen] = useState(false);
   const [quickEditTransaction, setQuickEditTransaction] = useState<any>(null);
@@ -92,11 +94,13 @@ export default function TransactionsPage() {
   }, [categories]);
 
   const handleCreate = (date?: Date) => {
+    setStartModalInSplit(false);
     setEditingTransaction(date ? { date: date.toISOString() } : null);
     setIsModalOpen(true);
   };
 
-  const handleEdit = (t: any) => {
+  const handleEdit = (t: any, options?: { startInSplit?: boolean }) => {
+    setStartModalInSplit(Boolean(options?.startInSplit));
     setEditingTransaction(t);
     setIsModalOpen(true);
     setIsDayDetailsOpen(false);
@@ -166,11 +170,20 @@ export default function TransactionsPage() {
         const tagMatch = (t.tags || []).some((tag) =>
           tag.toLowerCase().includes(q.replace(/^#/, ''))
         );
+        const splitMatch = Boolean(
+          t.isSplit &&
+            t.splits?.some((s) => {
+              const splitLabel = getSplitCategoryLabel(s, categories).toLowerCase();
+              const splitNote = (s.note || '').toLowerCase();
+              return splitLabel.includes(q) || splitNote.includes(q);
+            })
+        );
         if (
           !desc.includes(q) &&
           !cat.includes(q) &&
           !acc.includes(q) &&
-          !tagMatch
+          !tagMatch &&
+          !splitMatch
         ) {
           return false;
         }
@@ -186,6 +199,7 @@ export default function TransactionsPage() {
     searchQuery,
     categoryMap,
     accountMap,
+    categories,
   ]);
 
   // Live summary of current filtered set
@@ -568,10 +582,13 @@ export default function TransactionsPage() {
         onClose={() => {
           setIsModalOpen(false);
           setEditingTransaction(null);
+          setStartModalInSplit(false);
         }}
         onSubmit={handleModalSubmit}
         accounts={allAccounts}
         initialData={editingTransaction}
+        initialSplitMode={startModalInSplit}
+        recentTransactions={transactions}
       />
 
       <DayDetailsModal
@@ -604,10 +621,10 @@ export default function TransactionsPage() {
           setIsQuickEditOpen(false);
           setQuickEditTransaction(null);
         }}
-        onEditFully={(t) => {
+        onEditFully={(t, options) => {
           setIsQuickEditOpen(false);
           setQuickEditTransaction(null);
-          handleEdit(t);
+          handleEdit(t, options);
         }}
       />
     </div>

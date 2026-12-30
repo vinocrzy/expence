@@ -3,6 +3,8 @@
  * Drafts are not persisted; they only become Transactions after user confirmation.
  */
 
+import type { TransactionSplit } from './db-types';
+
 export type DraftType = 'EXPENSE' | 'INCOME' | 'TRANSFER';
 
 export type TallyAccountKind = 'ACCOUNT' | 'CARD';
@@ -29,9 +31,12 @@ export interface DraftTransaction {
   type: DraftType;
   amount: number;
   categoryId?: string;
+  subCategoryId?: string;
   description?: string;
   transferAccountId?: string;
   tags?: string[];
+  isSplit?: boolean;
+  splits?: TransactionSplit[];
 }
 
 export interface AccountTally {
@@ -103,6 +108,8 @@ export function summarizeTally(tallies: AccountTally[], drafts: DraftTransaction
   const totalSpent = Math.max(0, -netChange);
   const totalReceived = Math.max(0, netChange);
   const expensesLogged = roundMoney(drafts.filter(d => d.type === 'EXPENSE').reduce((s, d) => s + d.amount, 0));
+  const splitTxCount = drafts.filter(d => d.isSplit && d.splits && d.splits.length > 0).length;
+  const splitItemCount = drafts.reduce((s, d) => s + (d.isSplit && d.splits ? d.splits.length : 0), 0);
   const totalRemaining = roundMoney(tallies.reduce((s, t) => s + Math.abs(t.remaining), 0));
   const totalToExplain = roundMoney(tallies.reduce((s, t) => s + Math.abs(t.change), 0));
   const allTallied = tallies.length > 0 && tallies.every(t => t.isTallied);
@@ -110,6 +117,8 @@ export function summarizeTally(tallies: AccountTally[], drafts: DraftTransaction
     totalSpent,
     totalReceived,
     expensesLogged,
+    splitTxCount,
+    splitItemCount,
     totalRemaining,
     totalToExplain,
     progress: totalToExplain === 0 ? (allTallied ? 1 : 0) : Math.max(0, Math.min(1, 1 - totalRemaining / totalToExplain)),

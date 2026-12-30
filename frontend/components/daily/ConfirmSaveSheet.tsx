@@ -8,6 +8,7 @@ interface ConfirmSaveSheetProps {
   open: boolean;
   saving: boolean;
   draftCount: number;
+  splitItemCount?: number;
   accountCount: number;
   totalSpent: number;
   unexplained: number;
@@ -19,6 +20,7 @@ export default function ConfirmSaveSheet({
   open,
   saving,
   draftCount,
+  splitItemCount = 0,
   accountCount,
   totalSpent,
   unexplained,
@@ -61,8 +63,13 @@ export default function ConfirmSaveSheet({
                 {tallied ? 'All tallied!' : 'Tally not complete'}
               </h2>
               <p className="text-gray-400 text-sm mt-1">
-                Save <span className="font-mono text-white">{draftCount}</span> transaction{draftCount === 1 ? '' : 's'} across{' '}
-                <span className="font-mono text-white">{accountCount}</span> account{accountCount === 1 ? '' : 's'}?
+                Save <span className="font-mono text-white">{draftCount}</span> transaction{draftCount === 1 ? '' : 's'}
+                {splitItemCount > 0 && (
+                  <>
+                    {' '}(<span className="font-mono text-purple-300">{splitItemCount}</span> split items)
+                  </>
+                )}{' '}
+                across <span className="font-mono text-white">{accountCount}</span> account{accountCount === 1 ? '' : 's'}?
               </p>
               <p className="text-sm text-gray-400 mt-1">
                 Expenses: <span className="font-mono text-red-400">{formatINR(totalSpent)}</span>

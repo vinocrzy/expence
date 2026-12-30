@@ -13,6 +13,7 @@ import { ReportFilters, ReportType, ReportData } from './types';
 import { format } from 'date-fns';
 import { getStockTransactionsByHousehold, getLatestQuotes } from '../portfolio/repository';
 import { calculateHoldings } from '../portfolio/holdings-calculator';
+import { transactionMatchesCategories } from '../split-utils';
 
 export async function fetchReportData(type: ReportType, filters: ReportFilters): Promise<ReportData> {
   const household = await householdService.getCurrent();
@@ -67,7 +68,7 @@ export async function fetchReportData(type: ReportType, filters: ReportFilters):
           ? filters.accountIds.includes(t.accountId)
           : true;
         const matchesCategory = filters.categoryIds?.length
-          ? filters.categoryIds.includes(t.categoryId || '')
+          ? transactionMatchesCategories(t, filters.categoryIds)
           : true;
         const matchesTags = filters.tags?.length
           ? t.tags && t.tags.some(tag => filters.tags!.includes(tag))
@@ -76,22 +77,26 @@ export async function fetchReportData(type: ReportType, filters: ReportFilters):
         return matchesType && matchesAccount && matchesCategory && matchesTags;
       });
       
-      const totalAmount = filtered.reduce((sum, t) => sum + t.amount, 0);
-      
       // Calculate Category Breakdown & Prepare Rows (Flattening Splits)
       const categoryBreakdown: Record<string, number> = {};
       const flattenedRows: any[] = [];
+      let totalAmount = 0;
 
       filtered.forEach(t => {
           // A. Handle Rows & Breakdown
           if (t.isSplit && t.splits && t.splits.length > 0) {
               t.splits.forEach(split => {
-                  const catName = getCategoryName(split.categoryId, undefined); // Splits don't have subCategoryId yet in interface
+                  if (filters.categoryIds?.length && !filters.categoryIds.includes(split.categoryId || '')) {
+                      return;
+                  }
+                  const catName = getCategoryName(split.categoryId, split.subCategoryId);
                   categoryBreakdown[catName] = (categoryBreakdown[catName] || 0) + split.amount;
+                  totalAmount += split.amount;
                   
+                  const descParts = [t.description || 'Split', split.note].filter(Boolean).join(' · ');
                   flattenedRows.push([
                       format(new Date(t.date), 'PP'),
-                      `${t.description || ''} (Split)`,
+                      `${descParts} (Split)`,
                       catName,
                       accountMap.get(t.accountId) || 'Unknown',
                       split.amount
@@ -100,6 +105,7 @@ export async function fetchReportData(type: ReportType, filters: ReportFilters):
           } else {
               const catName = getCategoryName(t.categoryId, t.subCategoryId);
               categoryBreakdown[catName] = (categoryBreakdown[catName] || 0) + t.amount;
+              totalAmount += t.amount;
 
               flattenedRows.push([
                   format(new Date(t.date), 'PP'),
@@ -463,59 +469,60 @@ export async function fetchReportData(type: ReportType, filters: ReportFilters):
         
         // 1. Expense Breakdown
         if (t.type === 'EXPENSE') {
-             const processExpense = (amount: number, categoryId?: string) => {
+             const processExpense = (amount: number, categoryId?: string, subCategoryId?: string) => {
                  const cat = categoryObjMap.get(categoryId || '');
                  const isExcluded = cat && (cat.type === 'DEBT' || cat.type === 'INVESTMENT');
                  if (!isExcluded) {
-                    const catName = getCategoryName(categoryId);
+                    const catName = getCategoryName(categoryId, subCategoryId);
                     categoryBreakdown[catName] = (categoryBreakdown[catName] || 0) + amount;
                  }
              };
 
              if (t.isSplit && t.splits) {
-                 t.splits.forEach(s => processExpense(s.amount, s.categoryId));
+                 t.splits.forEach(s => processExpense(s.amount, s.categoryId, s.subCategoryId));
              } else {
-                 processExpense(t.amount, t.categoryId);
+                 processExpense(t.amount, t.categoryId, t.subCategoryId);
              }
         }
 
         // 2. Investment Breakdown
         if (t.type === 'INVESTMENT') {
-            const processInvestment = (amount: number, categoryId?: string) => {
-                const catName = getCategoryName(categoryId);
+            const processInvestment = (amount: number, categoryId?: string, subCategoryId?: string) => {
+                const catName = getCategoryName(categoryId, subCategoryId);
                 investmentBreakdown[catName] = (investmentBreakdown[catName] || 0) + amount;
             };
 
             if (t.isSplit && t.splits) {
-                 t.splits.forEach(s => processInvestment(s.amount, s.categoryId));
+                 t.splits.forEach(s => processInvestment(s.amount, s.categoryId, s.subCategoryId));
             } else {
-                 processInvestment(t.amount, t.categoryId);
+                 processInvestment(t.amount, t.categoryId, t.subCategoryId);
             }
         }
 
         // 3. Debt Breakdown
         if (t.type === 'DEBT') {
-             const processDebt = (amount: number, categoryId?: string) => {
-                const catName = getCategoryName(categoryId);
+             const processDebt = (amount: number, categoryId?: string, subCategoryId?: string) => {
+                const catName = getCategoryName(categoryId, subCategoryId);
                 debtBreakdown[catName] = (debtBreakdown[catName] || 0) + amount;
             };
 
             if (t.isSplit && t.splits) {
-                 t.splits.forEach(s => processDebt(s.amount, s.categoryId));
+                 t.splits.forEach(s => processDebt(s.amount, s.categoryId, s.subCategoryId));
             } else {
-                 processDebt(t.amount, t.categoryId);
+                 processDebt(t.amount, t.categoryId, t.subCategoryId);
             }
         }
 
         // 4. Rows Logic
         if (t.isSplit && t.splits && t.splits.length > 0) {
             t.splits.forEach(split => {
-                const catName = getCategoryName(split.categoryId, undefined);
+                const catName = getCategoryName(split.categoryId, split.subCategoryId);
+                const descParts = [t.description || 'Split', split.note].filter(Boolean).join(' · ');
                 flattenedRows.push([
                     format(new Date(t.date), 'dd/MM/yyyy'),
                     accountMap.get(t.accountId) || 'Unknown',
                     catName,
-                    `${t.description || ''} (Split)`,
+                    `${descParts} (Split)`,
                     t.type,
                     split.amount
                 ]);

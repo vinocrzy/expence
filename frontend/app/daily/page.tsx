@@ -21,6 +21,7 @@ import {
   parseAmount,
   summarizeTally,
 } from '@/lib/daily-tally';
+import { normalizeSplits, validateSplitPayload } from '@/lib/split-utils';
 
 const DESKTOP_QUERY = '(min-width: 1024px)';
 
@@ -138,6 +139,10 @@ export default function DailyTallyPage() {
     setDrafts(prev => [...prev, { ...draft, id: newId() }]);
   }, []);
 
+  const handleUpdateDraft = useCallback((id: string, draft: Omit<DraftTransaction, 'id'>) => {
+    setDrafts(prev => prev.map(item => (item.id === id ? { ...draft, id } : item)));
+  }, []);
+
   const handleRemoveDraft = useCallback((id: string) => {
     setDrafts(prev => prev.filter(d => d.id !== id));
   }, []);
@@ -150,15 +155,26 @@ export default function DailyTallyPage() {
       // Sequential: each create read-modify-writes the account balance doc.
       while (remaining.length > 0) {
         const d = remaining[0];
+        const isSplit = Boolean(d.isSplit && d.splits && d.splits.length > 0);
+        const normalizedSplits = isSplit ? normalizeSplits(d.splits!) : undefined;
+        if (isSplit) {
+          const check = validateSplitPayload(d.amount, normalizedSplits, { minSplits: 2 });
+          if (!check.valid) {
+            throw new Error(check.error || 'Invalid split transaction');
+          }
+        }
         await addTransaction({
           amount: d.amount,
           type: d.type,
           date: isoDate,
           accountId: d.accountId,
-          categoryId: d.categoryId,
+          categoryId: isSplit ? undefined : d.categoryId,
+          subCategoryId: isSplit ? undefined : d.subCategoryId,
           description: d.description,
           transferAccountId: d.transferAccountId,
           tags: d.tags,
+          isSplit: isSplit || undefined,
+          splits: normalizedSplits,
         });
         remaining.shift();
       }
@@ -227,9 +243,11 @@ export default function DailyTallyPage() {
       summary={summary}
       drafts={drafts}
       categories={categories}
+      transactions={transactions}
       activeAccountId={activeAccountId}
       onActiveAccountChange={setActiveAccountId}
       onAddDraft={handleAddDraft}
+      onUpdateDraft={handleUpdateDraft}
       onRemoveDraft={handleRemoveDraft}
       tagSuggestions={tagSuggestions}
     />
@@ -367,6 +385,7 @@ export default function DailyTallyPage() {
         open={confirmOpen}
         saving={saving}
         draftCount={drafts.length}
+        splitItemCount={summary.splitItemCount}
         accountCount={new Set(drafts.flatMap(d => [d.accountId, d.transferAccountId].filter(Boolean))).size}
         totalSpent={summary.expensesLogged}
         unexplained={summary.totalRemaining}

@@ -34,6 +34,7 @@ import type {
   SalaryCycleSettings,
 } from './db-types';
 import { buildInitialEnvelopeConfig, applyRollover, calculateEnvelopeState, getBudgetPeriodWindow } from './budget-engine';
+import { getSplitPreviewLabel, normalizeSplits, validateSplitPayload } from './split-utils';
 import {
   getIncognitoIds,
   filterVisibleAccounts,
@@ -349,11 +350,17 @@ export const transactionService = {
   async getByCategory(categoryId: string): Promise<Transaction[]> {
     const result = await transactionsDB.find({
       selector: {
-        categoryId: { $eq: categoryId }
+        date: { $gt: null }
       },
       limit: 10000
     });
-    return (result.docs as unknown as Transaction[]).sort((a,b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+    return (result.docs as unknown as Transaction[])
+      .filter(
+        t =>
+          t.categoryId === categoryId ||
+          (t.isSplit && t.splits?.some(s => s.categoryId === categoryId))
+      )
+      .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
   },
 
   async getById(id: string): Promise<Transaction | undefined> {
@@ -442,11 +449,18 @@ export const transactionService = {
   },
 
   async saveSplitTransaction(data: Omit<Transaction, 'id' | 'createdAt' | 'updatedAt' | 'householdId'>): Promise<Transaction> {
-    if (data.isSplit && data.splits && data.splits.length > 0) {
-        const totalSplits = data.splits.reduce((sum, split) => sum + split.amount, 0);
-        if (Math.abs(totalSplits - data.amount) > 0.01) {
-            throw new Error(`Split amount mismatch. Total: ${data.amount}, Splits: ${totalSplits}`);
+    if (data.isSplit) {
+        const cleanedSplits = normalizeSplits(data.splits || []);
+        const check = validateSplitPayload(data.amount, cleanedSplits, { minSplits: 2 });
+        if (!check.valid) {
+            throw new Error(check.error || 'Split transaction validation failed');
         }
+        return this.create({
+            ...data,
+            categoryId: undefined,
+            subCategoryId: undefined,
+            splits: cleanedSplits,
+        });
     }
     return this.create(data);
   },
@@ -455,6 +469,22 @@ export const transactionService = {
     const oldTxDoc = await transactionsDB.get(id) as any;
     const oldTx = oldTxDoc as Transaction;
     const now = new Date().toISOString();
+
+    let sanitizedData: Partial<Transaction> = data;
+    if (data.isSplit) {
+        const targetAmount = data.amount ?? oldTx.amount;
+        const targetSplits = normalizeSplits(data.splits ?? oldTx.splits ?? []);
+        const check = validateSplitPayload(targetAmount, targetSplits, { minSplits: 2 });
+        if (!check.valid) {
+            throw new Error(check.error || 'Split transaction validation failed');
+        }
+        sanitizedData = {
+            ...data,
+            categoryId: undefined,
+            subCategoryId: undefined,
+            splits: targetSplits,
+        };
+    }
 
     // Revert old transaction effect on account or credit card
     try {
@@ -541,8 +571,8 @@ export const transactionService = {
 
     const updatedDoc = { 
       ...oldTxDoc, 
-      ...data, 
-      date: (data.date as any) instanceof Date ? (data.date as any).toISOString() : (data.date || oldTxDoc.date),
+      ...sanitizedData, 
+      date: (sanitizedData.date as any) instanceof Date ? (sanitizedData.date as any).toISOString() : (sanitizedData.date || oldTxDoc.date),
       updatedAt: now,
       _id: id,
       _rev: oldTxDoc._rev
@@ -1548,12 +1578,15 @@ export const sharedDataService = {
 
         // Add Transactions
         transactions.forEach(t => {
+            const categoryName = t.isSplit && t.splits?.length
+                ? getSplitPreviewLabel(t.splits, categories, 2)
+                : catMap.get(t.categoryId || '') || 'Uncategorized';
             const sharedTx: SharedTransaction = {
                 id: t.id,
                 date: t.date,
                 amount: t.amount,
                 type: t.type,
-                categoryName: catMap.get(t.categoryId || '') || 'Uncategorized',
+                categoryName,
                 description: t.description || '',
                 accountName: accountMap.get(t.accountId) || 'Unknown Account',
                 user: 'Owner' // TODO: mapped user name

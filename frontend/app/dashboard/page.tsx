@@ -492,6 +492,7 @@ export default function DashboardPage() {
           initialData={selectedTransaction}
           accounts={accounts}
           onSubmit={handleUpdateTransaction}
+          recentTransactions={transactions}
         />
       </main>
     </div>

@@ -1246,7 +1246,13 @@ export function computeDeepAnalytics({
     const entry = descMap.get(key)!;
     entry.total += amt;
     entry.count += 1;
-    if (t.categoryId) {
+    if (t.isSplit && t.splits && t.splits.length > 0) {
+      for (const s of t.splits) {
+        if (s.categoryId) {
+          entry.catCounts.set(s.categoryId, (entry.catCounts.get(s.categoryId) || 0) + 1);
+        }
+      }
+    } else if (t.categoryId) {
       entry.catCounts.set(t.categoryId, (entry.catCounts.get(t.categoryId) || 0) + 1);
     }
   }

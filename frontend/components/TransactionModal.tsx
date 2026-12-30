@@ -2,8 +2,9 @@
 
 import { useState, useEffect, useMemo, memo } from 'react';
 import { X, Split, Tag, PiggyBank } from 'lucide-react';
-import { Category } from '../lib/db-types';
+import { Category, Transaction, TransactionSplit } from '../lib/db-types';
 import { categoryService, transactionService, budgetService, getHouseholdId } from '../lib/localdb-services';
+import { buildDefaultSplitDescription, createEmptySplit, normalizeSplits } from '../lib/split-utils';
 import { events, EVENTS } from '../lib/events';
 import { usePiggyWithdrawalGuard } from './piggy/PiggyWithdrawalGuard';
 import SplitTransactionForm from './SplitTransactionForm';
@@ -24,9 +25,13 @@ interface TransactionModalProps {
   onSuccess?: () => void;
   initialData?: any;
   initialType?: string;
+  /** Opens directly in split transaction mode (e.g. from Quick Edit "Split into categories"). */
+  initialSplitMode?: boolean;
   /** Pre-selects the transfer destination for new transactions (e.g. "Add to piggy bank"). */
   defaultTransferAccountId?: string;
   accounts: Account[];
+  /** Optional transaction history used for offline smart split category suggestions. */
+  recentTransactions?: Transaction[];
 }
 
 function TransactionModal({ 
@@ -36,8 +41,10 @@ function TransactionModal({
   onSuccess,
   initialData, 
   initialType = 'EXPENSE',
+  initialSplitMode = false,
   defaultTransferAccountId,
-  accounts 
+  accounts,
+  recentTransactions = [],
 }: TransactionModalProps) {
   const [amount, setAmount] = useState('');
   const [date, setDate] = useState(new Date().toISOString().split('T')[0]);
@@ -59,8 +66,8 @@ function TransactionModal({
   const [selectedEventId, setSelectedEventId] = useState('');
   const [isSuggesting, setIsSuggesting] = useState(false);
 
-  // Edit Mode Flag
-  const isEditMode = !!initialData;
+  // Edit Mode Flag (Calendar passes { date } without an id when creating)
+  const isEditMode = !!initialData?.id;
 
   const { confirmWithdrawal: confirmPiggyWithdrawal, guardElement: piggyGuardElement } = usePiggyWithdrawalGuard();
   const piggyWithdrawalSelected =
@@ -68,7 +75,7 @@ function TransactionModal({
 
   // Split Transaction State
   const [isSplit, setIsSplit] = useState(false);
-  const [splits, setSplits] = useState<any[]>([]);
+  const [splits, setSplits] = useState<TransactionSplit[]>([]);
   const [isSplitValid, setIsSplitValid] = useState(true);
   const [splitTotal, setSplitTotal] = useState(0);
 
@@ -103,14 +110,9 @@ function TransactionModal({
 
     if (data.isSplit && data.splits) {
         setIsSplit(true);
-        const mappedSplits = data.splits.map((s: any) => {
+        const mappedSplits: TransactionSplit[] = data.splits.map((s: any) => {
             const splitCat = categories.find(c => c.name.toLowerCase() === (s.categoryName || '').toLowerCase());
-            return {
-                id: crypto.randomUUID(),
-                amount: s.amount,
-                categoryId: splitCat?.id || '',
-                note: s.note || ''
-            };
+            return createEmptySplit(s.amount, splitCat?.id || '', s.note || '');
         });
         setSplits(mappedSplits);
         setSplitTotal(data.amount);
@@ -179,29 +181,42 @@ function TransactionModal({
   useEffect(() => {
     if (isOpen) {
         if (initialData) {
-            setAmount(initialData.amount);
-            setDate(new Date(initialData.date).toISOString().split('T')[0]);
-            setAccountId(initialData.accountId);
+            setAmount(initialData.amount !== undefined && initialData.amount !== null ? String(initialData.amount) : '');
+            setDate(initialData.date ? new Date(initialData.date).toISOString().split('T')[0] : new Date().toISOString().split('T')[0]);
+            setAccountId(initialData.accountId || '');
             setCategoryId(initialData.categoryId || '');
             setSubCategoryId(initialData.subCategoryId || '');
             setTransferAccountId(initialData.transferAccountId || '');
-            setType(initialData.type);
+            setType(initialData.type || initialType);
             setDescription(initialData.description || '');
             setTags(initialData.tags || []);
             setTagInput('');
             setSelectedEventId(initialData.budgetId || '');
+            setError('');
             
             if (initialData.isSplit && initialData.splits) {
                 setIsSplit(true);
                 setSplits(initialData.splits);
-                setSplitTotal(initialData.amount);
+                setSplitTotal(Number(initialData.amount) || 0);
+            } else if (initialSplitMode && initialData.type !== 'TRANSFER') {
+                setIsSplit(true);
+                const parsedAmt = Number(initialData.amount) || 0;
+                if (initialData.categoryId && parsedAmt > 0) {
+                    setSplits([
+                        createEmptySplit(parsedAmt, initialData.categoryId, initialData.description || '', initialData.subCategoryId),
+                        createEmptySplit(),
+                    ]);
+                } else {
+                    setSplits([createEmptySplit(), createEmptySplit()]);
+                }
+                setSplitTotal(parsedAmt);
             } else {
                 setIsSplit(false);
                 setSplits([]);
+                setSplitTotal(0);
             }
         } else {
             setAmount('');
-            // ... (rest of reset logic)
             setAccountId('');
             setCategoryId('');
             setSubCategoryId('');
@@ -211,14 +226,14 @@ function TransactionModal({
             setTags([]);
             setTagInput('');
             setSelectedEventId('');
-             // Default date to today unless provided in a "partial" initialData
-             setDate(new Date().toISOString().split('T')[0]);
-             
-             setIsSplit(false);
-             setSplits([]);
+            setDate(new Date().toISOString().split('T')[0]);
+            setError('');
+            setIsSplit(initialSplitMode && initialType !== 'TRANSFER');
+            setSplits(initialSplitMode && initialType !== 'TRANSFER' ? [createEmptySplit(), createEmptySplit()] : []);
+            setSplitTotal(0);
         }
     }
-  }, [initialData, isOpen, initialType, defaultTransferAccountId]);
+  }, [initialData, isOpen, initialType, initialSplitMode, defaultTransferAccountId]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -244,6 +259,11 @@ function TransactionModal({
         }
     }
 
+    const cleanedSplits = isSplit ? normalizeSplits(splits) : undefined;
+    const effectiveDescription =
+      description.trim() ||
+      (isSplit && cleanedSplits ? buildDefaultSplitDescription(cleanedSplits, categories) : description);
+
     const transactionData = {
       amount: isSplit ? splitTotal : parseFloat(amount),
       date: new Date(date).toISOString(),
@@ -252,15 +272,15 @@ function TransactionModal({
       categoryId: (isSplit || type === 'TRANSFER') ? undefined : (categoryId || undefined),
       subCategoryId: (isSplit || type === 'TRANSFER') ? undefined : (subCategoryId || undefined),
       type: type as any,
-      description,
+      description: effectiveDescription,
       tags: tags.length > 0 ? tags : undefined,
       budgetId: selectedEventId || undefined,
       isSplit,
-      splits: isSplit ? splits : undefined
+      splits: cleanedSplits
     };
 
     if (isSplit && !isSplitValid) {
-        setError('Please fix split transaction errors (sum must match total)');
+        setError('Please complete all split items so their total matches the transaction amount.');
         setLoading(false);
         return;
     }
@@ -310,7 +330,7 @@ function TransactionModal({
       <div className="glass-panel w-full max-w-md shadow-xl animate-in fade-in zoom-in duration-200 max-h-[90vh] flex flex-col">
         <div className="flex items-center justify-between p-6 border-b border-white/10 shrink-0">
           <h2 className="text-xl font-bold text-white">
-            {initialData ? 'Edit Transaction' : 'Add Transaction'}
+            {isEditMode ? 'Edit Transaction' : 'Add Transaction'}
           </h2>
           <button onClick={onClose} className="text-gray-400 hover:text-white transition-colors">
             <X className="h-5 w-5" />
@@ -357,7 +377,7 @@ function TransactionModal({
                                 key={t}
                                 type="button"
                                 disabled={isEditMode}
-                                onClick={() => { setType(t); setCategoryId(''); setSubCategoryId(''); setTransferAccountId(''); }}
+                                onClick={() => { setType(t); setCategoryId(''); setSubCategoryId(''); setTransferAccountId(''); if (t === 'TRANSFER') setIsSplit(false); }}
                                 className={`py-3 text-sm font-bold rounded-xl transition-all shadow-sm ${
                                     type === t 
                                     ? (t === 'INCOME' ? 'bg-green-500/20 text-green-400 ring-1 ring-green-500/50' : 'bg-red-500/20 text-red-400 ring-1 ring-red-500/50')
@@ -376,7 +396,7 @@ function TransactionModal({
                                 key={t}
                                 type="button"
                                 disabled={isEditMode}
-                                onClick={() => { setType(t); setCategoryId(''); setSubCategoryId(''); setTransferAccountId(''); }}
+                                onClick={() => { setType(t); setCategoryId(''); setSubCategoryId(''); setTransferAccountId(''); if (t === 'TRANSFER') setIsSplit(false); }}
                                 className={`py-2 text-xs font-bold rounded-lg transition-all ${
                                     type === t 
                                     ? (t === 'INVESTMENT' ? 'bg-amber-500/20 text-amber-400' : t === 'DEBT' ? 'bg-purple-500/20 text-purple-400' : 'bg-blue-500/20 text-blue-400')
@@ -389,45 +409,55 @@ function TransactionModal({
                     </div>
                 </div>
 
-                {/* Split Toggle */}
-                <div className="flex justify-end mb-2">
-                    <button
-                        type="button"
-                        onClick={() => {
-                             const newIsSplit = !isSplit;
-                             setIsSplit(newIsSplit);
-                             
-                             // If turning on split and no splits exist, convert current transaction to first split
-                             if (newIsSplit && splits.length === 0 && amount) {
-                                 setSplits([{
-                                     id: crypto.randomUUID(),
-                                     amount: parseFloat(amount),
-                                     categoryId: categoryId,
-                                     note: description
-                                 }]);
-                                 setSplitTotal(parseFloat(amount));
-                             }
-                             
-                             // Clear error when toggling
-                             setError('');
-                        }}
-                        className={`flex items-center gap-2 px-3 py-1.5 rounded-lg text-sm font-medium transition-all ${
-                            isSplit 
-                            ? 'bg-purple-500/20 text-purple-300 border border-purple-500/30' 
-                            : 'text-gray-400 hover:bg-gray-800 border border-transparent'
-                        }`}
-                    >
-                        <Split className="w-4 h-4" />
-                        {isSplit ? 'Split Transaction Active' : 'Split Transaction?'}
-                    </button>
-                </div>
+                {/* Split Toggle (available for non-transfer transactions) */}
+                {type !== 'TRANSFER' && (
+                  <div className="flex justify-end mb-2">
+                      <button
+                          type="button"
+                          onClick={() => {
+                               const newIsSplit = !isSplit;
+                               setIsSplit(newIsSplit);
+                               
+                               if (newIsSplit && splits.length === 0) {
+                                   const parsedAmt = parseFloat(amount) || 0;
+                                   // If converting an already-categorized transaction, keep it as row 1.
+                                   // If uncategorized (common supermarket receipt scenario), give 2 fresh rows.
+                                   if (categoryId && parsedAmt > 0) {
+                                       setSplits([
+                                           createEmptySplit(parsedAmt, categoryId, description, subCategoryId || undefined),
+                                           createEmptySplit(),
+                                       ]);
+                                   } else {
+                                       setSplits([createEmptySplit(), createEmptySplit()]);
+                                   }
+                                   setSplitTotal(parsedAmt);
+                               } else if (!newIsSplit && splits.length === 1) {
+                                   if (splits[0].amount > 0 && !isEditMode) setAmount(String(splits[0].amount));
+                                   if (splits[0].categoryId) setCategoryId(splits[0].categoryId);
+                                   if (splits[0].subCategoryId) setSubCategoryId(splits[0].subCategoryId);
+                               }
+                               
+                               setError('');
+                          }}
+                          className={`flex items-center gap-2 px-3 py-1.5 rounded-xl text-xs font-semibold transition-all ${
+                              isSplit 
+                              ? 'bg-purple-500/20 text-purple-300 border border-purple-500/30' 
+                              : 'text-gray-400 hover:bg-white/5 hover:text-white border border-white/10'
+                          }`}
+                      >
+                          <Split className="w-3.5 h-3.5" />
+                          {isSplit ? 'Split Mode Active' : 'Split across categories'}
+                      </button>
+                  </div>
+                )}
 
                 {isSplit ? (
                     <SplitTransactionForm
                         categories={filteredCategories}
                         currencySymbol={accounts.find(a => a.id === accountId)?.currency === 'USD' ? '$' : accounts.find(a => a.id === accountId)?.currency === 'EUR' ? '€' : accounts.find(a => a.id === accountId)?.currency === 'GBP' ? '£' : '₹'}
-                        initialAmount={initialData?.amount?.toString() || amount}
+                        initialAmount={isEditMode ? String(initialData?.amount ?? '') : (amount || (splitTotal > 0 ? String(splitTotal) : ''))}
                         initialSplits={splits}
+                        recentTransactions={recentTransactions}
                         isReadOnly={isEditMode}
                         onValidationChange={(valid, total, newSplits) => {
                             setIsSplitValid(valid);
@@ -639,7 +669,7 @@ function TransactionModal({
               disabled={loading}
               className="px-4 py-2 rounded-lg text-sm font-bold text-white bg-gradient-to-r from-blue-500 to-purple-600 hover:from-blue-400 hover:to-purple-500 disabled:opacity-50 transition-all"
             >
-              {loading ? 'Saving...' : (initialData ? 'Save Changes' : 'Save Transaction')}
+              {loading ? 'Saving...' : (isEditMode ? 'Save Changes' : 'Save Transaction')}
             </button>
           </div>
         </form>

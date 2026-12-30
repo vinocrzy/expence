@@ -249,8 +249,7 @@ export async function calculateSubCategoryBreakdown(
     if (t.isSplit && t.splits) {
         t.splits.forEach(s => {
             if (s.categoryId === categoryId) {
-                // Split interface currently doesn't support subCategoryId, so we default to 'unspecified'
-                const subId = (s as any).subCategoryId || 'unspecified'; 
+                const subId = s.subCategoryId || 'unspecified'; 
                 
                 if (!subCategoryMap.has(subId)) {
                     subCategoryMap.set(subId, { amount: 0, count: 0 });
