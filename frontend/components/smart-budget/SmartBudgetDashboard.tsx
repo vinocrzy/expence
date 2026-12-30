@@ -1,6 +1,6 @@
 'use client';
 
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { motion } from 'framer-motion';
 import clsx from 'clsx';
 import {
@@ -49,6 +49,10 @@ import {
   type SmartInsight,
   type SmartItemSnapshot,
 } from '@/lib/smart-budget-engine';
+import {
+  loadSmartBudgetWasm,
+  runSmartBudgetStressLab,
+} from '@/lib/wasm/smart-budget-wasm';
 
 const fmtINR = (n: number) => `₹${Math.round(n).toLocaleString('en-IN')}`;
 const fmtShortINR = (n: number) => {
@@ -86,6 +90,30 @@ export default function SmartBudgetDashboard({
   const [varExpenseFactor, setVarExpenseFactor] = useState(1);
   const [simStrategy, setSimStrategy] = useState<SmartRangeStrategy>('CONSERVATIVE');
   const [extraGoal, setExtraGoal] = useState(0);
+  const [wasmReady, setWasmReady] = useState(false);
+  const [mcSeed, setMcSeed] = useState(20261230);
+
+  useEffect(() => {
+    let active = true;
+    loadSmartBudgetWasm().then((mod) => {
+      if (active && mod) setWasmReady(true);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const stressLab = useMemo(
+    () =>
+      runSmartBudgetStressLab(budget, viewDate, {
+        horizonMonths: 12,
+        strategyOverride: simStrategy,
+        trials: 5000,
+        seed: BigInt(mcSeed),
+      }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [budget, viewDate, simStrategy, mcSeed, wasmReady],
+  );
 
   const snap = useMemo(
     () =>
@@ -1063,6 +1091,80 @@ export default function SmartBudgetDashboard({
                   {fmtINR(Math.abs(sim.afterGoalLeftover))}
                 </span>
               </div>
+            </div>
+
+            {/* Blood + WebAssembly Stress Lab */}
+            <div className="mt-5 pt-4 border-t border-white/10 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <Zap className="w-3.5 h-3.5 text-fuchsia-400" />
+                  <span className="text-[11px] font-bold text-white uppercase tracking-wider">
+                    Stress Lab
+                  </span>
+                </div>
+                <span
+                  className={clsx(
+                    'px-2 py-0.5 rounded-full text-[10px] font-mono border',
+                    stressLab.engine === 'wasm'
+                      ? 'bg-fuchsia-500/15 text-fuchsia-300 border-fuchsia-500/25'
+                      : 'bg-white/5 text-gray-400 border-white/10',
+                  )}
+                >
+                  {stressLab.engine === 'wasm'
+                    ? `Blood Wasm · ${stressLab.elapsedMs.toFixed(2)} ms`
+                    : 'TS fallback'}
+                </span>
+              </div>
+
+              <div className="rounded-xl bg-black/30 border border-white/5 p-3 flex items-center justify-between">
+                <div>
+                  <p className="text-[10px] text-gray-400">Optimal Sinking Reserve</p>
+                  <p className="text-[10px] text-gray-500">
+                    Min monthly so pool stays ≥ ₹0
+                  </p>
+                </div>
+                <span className="text-sm font-mono font-bold text-purple-300 tabular-nums">
+                  {fmtINR(stressLab.minSinkingMonthly)}/mo
+                </span>
+              </div>
+
+              {stressLab.trials > 0 && (
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between text-[10px] text-gray-400">
+                    <span>{stressLab.trials.toLocaleString('en-IN')} Monte Carlo runs</span>
+                    <button
+                      type="button"
+                      onClick={() => setMcSeed((s) => s + 1)}
+                      className="text-fuchsia-300 hover:text-fuchsia-200 underline underline-offset-2"
+                    >
+                      Re-roll
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-3 gap-1.5 text-center font-mono">
+                    <div className="rounded-lg bg-red-500/10 border border-red-500/20 py-1.5 px-1">
+                      <p className="text-[9px] font-sans text-red-300/80">P10 (Low)</p>
+                      <p className="text-[11px] font-bold text-red-200 tabular-nums">
+                        {fmtShortINR(stressLab.p10Surplus)}
+                      </p>
+                    </div>
+                    <div className="rounded-lg bg-blue-500/10 border border-blue-500/20 py-1.5 px-1">
+                      <p className="text-[9px] font-sans text-blue-300/80">P50 (Mid)</p>
+                      <p className="text-[11px] font-bold text-blue-200 tabular-nums">
+                        {fmtShortINR(stressLab.p50Surplus)}
+                      </p>
+                    </div>
+                    <div className="rounded-lg bg-emerald-500/10 border border-emerald-500/20 py-1.5 px-1">
+                      <p className="text-[9px] font-sans text-emerald-300/80">P90 (High)</p>
+                      <p className="text-[11px] font-bold text-emerald-200 tabular-nums">
+                        {fmtShortINR(stressLab.p90Surplus)}
+                      </p>
+                    </div>
+                  </div>
+                  <p className="text-[10px] text-gray-400 text-right font-mono">
+                    {stressLab.positiveRatePct.toFixed(1)}% months cashflow-positive
+                  </p>
+                </div>
+              )}
             </div>
           </motion.div>
         </div>
