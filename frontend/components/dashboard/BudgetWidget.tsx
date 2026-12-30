@@ -3,7 +3,7 @@
 import { useState, useEffect } from 'react';
 import { useRouter } from 'next/navigation';
 import { motion } from 'framer-motion';
-import { PieChart, TrendingUp, AlertCircle, ChevronRight, Plus, Target } from 'lucide-react';
+import { PieChart, TrendingUp, AlertCircle, ChevronRight, Plus, Target, Sparkles } from 'lucide-react';
 import { Budget } from '@/lib/db-types';
 import { useBudgets, useTransactions } from '@/hooks/useLocalData';
 import { calculateBudgetSpent, getBudgetPeriodWindow } from '@/lib/budget-engine';
@@ -20,8 +20,10 @@ export default function BudgetWidget() {
   useEffect(() => {
     if (budgetsLoading || txLoading) return;
 
-    // Prioritize Active Recurring Budget
-    const activeBudget = budgets.find(b => b.status === 'ACTIVE' && b.budgetMode === 'RECURRING');
+    // Prioritize Active Smart Budget, then Active Recurring Budget
+    const activeBudget =
+      budgets.find(b => b.status === 'ACTIVE' && b.budgetStrategy === 'SMART') ||
+      budgets.find(b => b.status === 'ACTIVE' && b.budgetMode === 'RECURRING');
     
     if (activeBudget) {
         setBudget(activeBudget);
@@ -80,7 +82,15 @@ export default function BudgetWidget() {
             <div className="flex justify-between items-start mb-6">
                 <div>
                     <h3 className="text-gray-400 font-medium text-xs uppercase tracking-wider mb-1 flex items-center gap-1.5">
-                       <Target className="w-3 h-3" /> Monthly Budget
+                       {budget.budgetStrategy === 'SMART' ? (
+                         <>
+                           <Sparkles className="w-3 h-3 text-purple-400" /> Smart Budget
+                         </>
+                       ) : (
+                         <>
+                           <Target className="w-3 h-3" /> Monthly Budget
+                         </>
+                       )}
                     </h3>
                     <div className="text-lg font-bold text-white truncate max-w-[150px]">
                         {budget.name}

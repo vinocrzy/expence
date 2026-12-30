@@ -1,0 +1,1172 @@
+'use client';
+
+import { Suspense, useEffect, useMemo, useState } from 'react';
+import { useRouter, useSearchParams } from 'next/navigation';
+import { motion, AnimatePresence } from 'framer-motion';
+import clsx from 'clsx';
+import {
+  Sparkles,
+  Plus,
+  Trash2,
+  ShieldCheck,
+  TrendingUp,
+  Zap,
+  CalendarClock,
+  Lock,
+  ShoppingBasket,
+  Loader2,
+  ChevronDown,
+  ChevronUp,
+  AlertTriangle,
+  CheckCircle2,
+  SlidersHorizontal,
+} from 'lucide-react';
+import Navbar from '@/components/Navbar';
+import NativeHeader from '@/components/dashboard/NativeHeader';
+import { useCategories, useBudgets } from '@/hooks/useLocalData';
+import { budgetService } from '@/lib/localdb-services';
+import type {
+  Category,
+  SmartAmountMode,
+  SmartBudgetItem,
+  SmartCadenceMonths,
+  SmartIncomeFrequency,
+  SmartIncomeSource,
+  SmartItemBucket,
+  SmartRangeStrategy,
+} from '@/lib/db-types';
+import {
+  CADENCE_LABELS,
+  buildSmartTemplates,
+  getEffectiveOccurrenceAmount,
+  getIncomeMonthlyEquivalent,
+  getMonthlyReserve,
+  syncSmartBudgetTotals,
+  toYearMonth,
+  addMonthsToYearMonth,
+} from '@/lib/smart-budget-engine';
+
+const fmtINR = (n: number) => `₹${Math.round(n).toLocaleString('en-IN')}`;
+const uid = (prefix: string) =>
+  `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+
+const parseKeywords = (raw: string): string[] | undefined => {
+  const list = raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return list.length > 0 ? list : undefined;
+};
+
+function SmartBudgetBuilderInner() {
+  const router = useRouter();
+  const searchParams = useSearchParams();
+  const editId = searchParams.get('id');
+
+  const { categories, loading: catsLoading } = useCategories();
+  const { addBudget, updateBudget } = useBudgets();
+
+  const [loading, setLoading] = useState(Boolean(editId));
+  const [saving, setSaving] = useState(false);
+
+  const [name, setName] = useState('Smart Monthly Plan');
+  const [savingsTargetPct, setSavingsTargetPct] = useState(25);
+  const [incomeSources, setIncomeSources] = useState<SmartIncomeSource[]>([]);
+  const [items, setItems] = useState<SmartBudgetItem[]>([]);
+  const [showTemplates, setShowTemplates] = useState(!editId);
+  const [expandedItemIds, setExpandedItemIds] = useState<Set<string>>(new Set());
+  const [expandedIncomeIds, setExpandedIncomeIds] = useState<Set<string>>(new Set());
+
+  const expenseCategories = useMemo(
+    () => categories.filter((c) => c.type === 'EXPENSE' && c.isActive !== false),
+    [categories],
+  );
+  const incomeCategories = useMemo(
+    () => categories.filter((c) => c.type === 'INCOME' && c.isActive !== false),
+    [categories],
+  );
+
+  const templates = useMemo(() => buildSmartTemplates(categories), [categories]);
+
+  // Preload existing budget when editing, or default to the smart scenario template on create
+  useEffect(() => {
+    if (catsLoading) return;
+    if (!editId) {
+      if (incomeSources.length === 0 && items.length === 0) {
+        const defaultTpl = templates[0];
+        if (defaultTpl) {
+          setIncomeSources(defaultTpl.incomeSources);
+          setItems(defaultTpl.items);
+          setSavingsTargetPct(defaultTpl.settings.savingsTargetPercent ?? 25);
+        }
+      }
+      return;
+    }
+
+    let cancelled = false;
+    (async () => {
+      try {
+        const existing = await budgetService.getById(editId);
+        if (!existing || cancelled) {
+          router.push('/budgets');
+          return;
+        }
+        setName(existing.name || 'Smart Monthly Plan');
+        setIncomeSources(existing.smartIncomeSources ?? []);
+        setItems(existing.smartItems ?? []);
+        setSavingsTargetPct(existing.smartSettings?.savingsTargetPercent ?? 25);
+        setShowTemplates(false);
+      } catch (e) {
+        console.error(e);
+        router.push('/budgets');
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [editId, catsLoading]);
+
+  const applyTemplate = (tplId: string) => {
+    const tpl = templates.find((t) => t.id === tplId);
+    if (!tpl) return;
+    setIncomeSources(tpl.incomeSources.map((s) => ({ ...s })));
+    setItems(tpl.items.map((i) => ({ ...i })));
+    setSavingsTargetPct(tpl.settings.savingsTargetPercent ?? 20);
+    if (tpl.id === 'salaried-freelance-household') {
+      setName('Smart Household Plan');
+    } else if (tpl.id === 'salaried-starter') {
+      setName('Monthly Smart Plan');
+    }
+    setShowTemplates(false);
+  };
+
+  // ── Live Calculations ─────────────────────────────────────────────────────
+  const live = useMemo(() => {
+    const expectedIncome = incomeSources.reduce(
+      (s, x) => s + getIncomeMonthlyEquivalent(x),
+      0,
+    );
+    const guaranteedIncome = incomeSources
+      .filter((x) => x.isGuaranteed)
+      .reduce((s, x) => s + getIncomeMonthlyEquivalent(x), 0);
+    const variableIncome = expectedIncome - guaranteedIncome;
+
+    const fixedTotal = items
+      .filter((i) => i.bucket === 'FIXED')
+      .reduce((s, i) => s + getMonthlyReserve(i), 0);
+    const variableTotal = items
+      .filter((i) => i.bucket === 'VARIABLE')
+      .reduce((s, i) => s + getMonthlyReserve(i), 0);
+    const sinkingReserveTotal = items
+      .filter((i) => i.bucket === 'SINKING')
+      .reduce((s, i) => s + getMonthlyReserve(i), 0);
+
+    const totalOutflow = fixedTotal + variableTotal + sinkingReserveTotal;
+    const surplusFull = expectedIncome - totalOutflow;
+    const surplusBaseOnly = guaranteedIncome - totalOutflow;
+    const savingsRateFull =
+      expectedIncome > 0 ? Math.round((surplusFull / expectedIncome) * 1000) / 10 : 0;
+    const fixedRatio =
+      guaranteedIncome > 0 ? Math.round((fixedTotal / guaranteedIncome) * 100) : 0;
+
+    return {
+      expectedIncome,
+      guaranteedIncome,
+      variableIncome,
+      fixedTotal,
+      variableTotal,
+      sinkingReserveTotal,
+      totalOutflow,
+      surplusFull,
+      surplusBaseOnly,
+      savingsRateFull,
+      fixedRatio,
+      isBaseSafe: guaranteedIncome >= totalOutflow,
+    };
+  }, [incomeSources, items]);
+
+  // ── Income CRUD ───────────────────────────────────────────────────────────
+  const addIncomeSource = () => {
+    const id = uid('inc');
+    setIncomeSources((prev) => [
+      ...prev,
+      {
+        id,
+        name: '',
+        expectedAmount: 0,
+        isGuaranteed: false,
+        frequency: 'MONTHLY',
+      },
+    ]);
+  };
+
+  const updateIncome = (id: string, patch: Partial<SmartIncomeSource>) =>
+    setIncomeSources((prev) =>
+      prev.map((s) => (s.id === id ? { ...s, ...patch } : s)),
+    );
+
+  const removeIncome = (id: string) =>
+    setIncomeSources((prev) => prev.filter((s) => s.id !== id));
+
+  // ── Item CRUD ─────────────────────────────────────────────────────────────
+  const addItem = (bucket: SmartItemBucket) => {
+    const id = uid(bucket.toLowerCase());
+    const defaultNextDue =
+      bucket === 'SINKING' ? addMonthsToYearMonth(toYearMonth(new Date()), 1) : undefined;
+    setItems((prev) => [
+      ...prev,
+      {
+        id,
+        name: '',
+        bucket,
+        amountMode: bucket === 'SINKING' ? 'RANGE' : 'EXACT',
+        amount: 0,
+        minAmount: bucket === 'SINKING' ? 0 : undefined,
+        maxAmount: bucket === 'SINKING' ? 0 : undefined,
+        rangeStrategy: bucket === 'SINKING' ? 'CONSERVATIVE' : 'AVERAGE',
+        cadenceMonths: bucket === 'SINKING' ? 2 : 1,
+        nextDueMonth: defaultNextDue,
+        isEssential: true,
+      },
+    ]);
+  };
+
+  const updateItem = (id: string, patch: Partial<SmartBudgetItem>) =>
+    setItems((prev) => prev.map((it) => (it.id === id ? { ...it, ...patch } : it)));
+
+  const removeItem = (id: string) =>
+    setItems((prev) => prev.filter((it) => it.id !== id));
+
+  const toggleExpandItem = (id: string) =>
+    setExpandedItemIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+
+  const toggleExpandIncome = (id: string) =>
+    setExpandedIncomeIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+
+  // ── Save ──────────────────────────────────────────────────────────────────
+  const handleSave = async () => {
+    const cleanName = name.trim();
+    if (!cleanName) {
+      alert('Please enter a plan name.');
+      return;
+    }
+    const cleanIncome = incomeSources
+      .filter((s) => s.name.trim() && Number(s.expectedAmount) > 0)
+      .map((s) => ({
+        ...s,
+        name: s.name.trim(),
+        expectedAmount: Number(s.expectedAmount) || 0,
+      }));
+    const cleanItems = items
+      .filter((i) => i.name.trim() && getEffectiveOccurrenceAmount(i) > 0)
+      .map((i) => ({
+        ...i,
+        name: i.name.trim(),
+        amount:
+          i.amountMode === 'RANGE'
+            ? Number(i.maxAmount ?? i.amount) || 0
+            : Number(i.amount) || 0,
+        minAmount:
+          i.amountMode === 'RANGE' ? Number(i.minAmount) || 0 : undefined,
+        maxAmount:
+          i.amountMode === 'RANGE' ? Number(i.maxAmount) || 0 : undefined,
+        cadenceMonths: i.bucket === 'SINKING' ? i.cadenceMonths : (1 as SmartCadenceMonths),
+      }));
+
+    if (cleanItems.length === 0) {
+      alert('Add at least one expense item with an amount greater than 0.');
+      return;
+    }
+
+    const { totalBudget } = syncSmartBudgetTotals(cleanItems);
+    const payload = {
+      name: cleanName,
+      budgetMode: 'RECURRING' as const,
+      budgetStrategy: 'SMART' as const,
+      status: 'ACTIVE',
+      totalBudget,
+      budgetLimitConfig: [], // Smart engine handles split + keyword matching across all expenses
+      smartIncomeSources: cleanIncome,
+      smartItems: cleanItems,
+      smartSettings: {
+        savingsTargetPercent: savingsTargetPct,
+        stressTestGuaranteedOnly: true,
+      },
+    };
+
+    setSaving(true);
+    try {
+      if (editId) {
+        await updateBudget(editId, payload);
+        router.push(`/budgets/${editId}`);
+      } else {
+        const created = await addBudget({ ...payload, totalSpent: 0 });
+        router.push(`/budgets/${created.id}`);
+      }
+    } catch (e) {
+      console.error(e);
+      alert('Failed to save Smart Budget plan.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  if (loading || catsLoading) {
+    return (
+      <div className="min-h-screen bg-black flex items-center justify-center">
+        <Loader2 className="w-6 h-6 text-white animate-spin" />
+      </div>
+    );
+  }
+
+  const bucketConfig: Array<{
+    bucket: SmartItemBucket;
+    title: string;
+    subtitle: string;
+    icon: typeof Lock;
+    accentText: string;
+    accentBg: string;
+    addLabel: string;
+  }> = [
+    {
+      bucket: 'FIXED',
+      title: 'Fixed Monthly Commitments',
+      subtitle: 'EMIs, rent, broadband — exact predictable monthly outflows.',
+      icon: Lock,
+      accentText: 'text-blue-400',
+      accentBg: 'bg-blue-500/15 border-blue-500/20',
+      addLabel: 'Add Fixed Bill',
+    },
+    {
+      bucket: 'VARIABLE',
+      title: 'Dynamic Monthly Essentials',
+      subtitle: 'Petrol, vegetables, fruits, non-veg — flexible or range-based.',
+      icon: ShoppingBasket,
+      accentText: 'text-emerald-400',
+      accentBg: 'bg-emerald-500/15 border-emerald-500/20',
+      addLabel: 'Add Dynamic Expense',
+    },
+    {
+      bucket: 'SINKING',
+      title: 'Periodic Bills & Sinking Funds',
+      subtitle:
+        'Bi-monthly EB (₹3k–₹5k), quarterly LIC (₹11k) — auto-smoothed into monthly reserves.',
+      icon: CalendarClock,
+      accentText: 'text-purple-400',
+      accentBg: 'bg-purple-500/15 border-purple-500/20',
+      addLabel: 'Add Periodic Bill',
+    },
+  ];
+
+  const renderItemRow = (item: SmartBudgetItem) => {
+    const isExpanded = expandedItemIds.has(item.id);
+    const monthlyReserve = getMonthlyReserve(item);
+    const selectedCat = expenseCategories.find((c) => c.id === item.categoryId);
+    const isSinking = item.bucket === 'SINKING';
+
+    return (
+      <motion.div
+        key={item.id}
+        layout
+        initial={{ opacity: 0, y: 8 }}
+        animate={{ opacity: 1, y: 0 }}
+        exit={{ opacity: 0, height: 0 }}
+        className="bg-black/40 border border-white/5 rounded-2xl p-3.5 sm:p-4 space-y-3"
+      >
+        <div className="flex flex-col sm:flex-row sm:items-center gap-3">
+          <div className="flex-1 min-w-0">
+            <input
+              type="text"
+              value={item.name}
+              onChange={(e) => updateItem(item.id, { name: e.target.value })}
+              placeholder={
+                isSinking
+                  ? 'e.g. EB Electricity Bill'
+                  : item.bucket === 'FIXED'
+                  ? 'e.g. Home Loan EMI'
+                  : 'e.g. Vegetables'
+              }
+              className="w-full bg-transparent text-white font-semibold text-sm placeholder-gray-600 focus:outline-none"
+            />
+            <div className="flex flex-wrap items-center gap-2 mt-1.5">
+              {/* Exact vs Range Toggle */}
+              <div className="inline-flex bg-[#1c1c1e] rounded-lg p-0.5 border border-white/5">
+                {(['EXACT', 'RANGE'] as SmartAmountMode[]).map((mode) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    onClick={() =>
+                      updateItem(item.id, {
+                        amountMode: mode,
+                        minAmount:
+                          mode === 'RANGE'
+                            ? item.minAmount || Math.round((item.amount || 0) * 0.8)
+                            : undefined,
+                        maxAmount:
+                          mode === 'RANGE'
+                            ? item.maxAmount || Math.round((item.amount || 0) * 1.2)
+                            : undefined,
+                        rangeStrategy: item.rangeStrategy || (isSinking ? 'CONSERVATIVE' : 'AVERAGE'),
+                      })
+                    }
+                    className={clsx(
+                      'px-2 py-0.5 rounded-md text-[10px] font-bold transition-colors',
+                      item.amountMode === mode
+                        ? 'bg-white/15 text-white'
+                        : 'text-gray-500 hover:text-gray-300',
+                    )}
+                  >
+                    {mode === 'EXACT' ? 'Fixed ₹' : 'Range ₹'}
+                  </button>
+                ))}
+              </div>
+
+              {isSinking && (
+                <select
+                  value={item.cadenceMonths}
+                  onChange={(e) =>
+                    updateItem(item.id, {
+                      cadenceMonths: Number(e.target.value) as SmartCadenceMonths,
+                    })
+                  }
+                  className="bg-[#1c1c1e] border border-white/10 rounded-lg px-2 py-1 text-[11px] text-purple-300 font-semibold focus:outline-none"
+                >
+                  {([2, 3, 6, 12] as SmartCadenceMonths[]).map((c) => (
+                    <option key={c} value={c} className="bg-[#1c1c1e]">
+                      {CADENCE_LABELS[c]}
+                    </option>
+                  ))}
+                </select>
+              )}
+
+              <span className="text-[11px] font-mono text-gray-400">
+                → <strong className="text-white">{fmtINR(monthlyReserve)}</strong>/mo
+                {isSinking ? ' reserve' : ''}
+              </span>
+            </div>
+          </div>
+
+          {/* Amount inputs */}
+          <div className="flex items-center gap-2 shrink-0">
+            {item.amountMode === 'EXACT' ? (
+              <div className="flex items-center bg-[#1c1c1e] border border-white/10 rounded-xl px-2.5 py-2">
+                <span className="text-gray-500 text-xs mr-1">₹</span>
+                <input
+                  type="number"
+                  inputMode="numeric"
+                  value={item.amount || ''}
+                  onChange={(e) =>
+                    updateItem(item.id, { amount: parseFloat(e.target.value) || 0 })
+                  }
+                  placeholder="0"
+                  className="w-24 bg-transparent text-right text-white font-mono text-sm focus:outline-none"
+                />
+              </div>
+            ) : (
+              <div className="flex items-center gap-1.5">
+                <div className="flex items-center bg-[#1c1c1e] border border-white/10 rounded-xl px-2 py-2">
+                  <span className="text-gray-500 text-[10px] mr-0.5">₹</span>
+                  <input
+                    type="number"
+                    inputMode="numeric"
+                    value={item.minAmount ?? ''}
+                    onChange={(e) => {
+                      const v = parseFloat(e.target.value) || 0;
+                      updateItem(item.id, { minAmount: v });
+                    }}
+                    placeholder="Min"
+                    className="w-16 bg-transparent text-right text-white font-mono text-xs focus:outline-none"
+                  />
+                </div>
+                <span className="text-gray-600 text-xs">–</span>
+                <div className="flex items-center bg-[#1c1c1e] border border-white/10 rounded-xl px-2 py-2">
+                  <span className="text-gray-500 text-[10px] mr-0.5">₹</span>
+                  <input
+                    type="number"
+                    inputMode="numeric"
+                    value={item.maxAmount ?? ''}
+                    onChange={(e) => {
+                      const v = parseFloat(e.target.value) || 0;
+                      updateItem(item.id, { maxAmount: v, amount: v });
+                    }}
+                    placeholder="Max"
+                    className="w-16 bg-transparent text-right text-white font-mono text-xs focus:outline-none"
+                  />
+                </div>
+              </div>
+            )}
+
+            <button
+              type="button"
+              onClick={() => toggleExpandItem(item.id)}
+              className="p-2 rounded-xl bg-white/5 hover:bg-white/10 text-gray-400 hover:text-white transition-colors"
+              title="More options (due month, range mode, category link)"
+            >
+              {isExpanded ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => removeItem(item.id)}
+              className="p-2 rounded-xl hover:bg-red-500/15 text-gray-500 hover:text-red-400 transition-colors"
+              title="Remove item"
+            >
+              <Trash2 className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+
+        {/* Expanded Smart Rules */}
+        <AnimatePresence>
+          {isExpanded && (
+            <motion.div
+              initial={{ opacity: 0, height: 0 }}
+              animate={{ opacity: 1, height: 'auto' }}
+              exit={{ opacity: 0, height: 0 }}
+              className="overflow-hidden border-t border-white/5 pt-3 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 text-xs"
+            >
+              {item.amountMode === 'RANGE' && (
+                <div>
+                  <label className="text-[10px] font-bold uppercase tracking-wider text-gray-500 block mb-1">
+                    Planning Mode
+                  </label>
+                  <select
+                    value={item.rangeStrategy || (isSinking ? 'CONSERVATIVE' : 'AVERAGE')}
+                    onChange={(e) =>
+                      updateItem(item.id, {
+                        rangeStrategy: e.target.value as SmartRangeStrategy,
+                      })
+                    }
+                    className="w-full bg-[#1c1c1e] border border-white/10 rounded-xl px-2.5 py-2 text-white focus:outline-none"
+                  >
+                    <option value="CONSERVATIVE" className="bg-[#1c1c1e]">
+                      Conservative (Plan Max ₹{(item.maxAmount ?? 0).toLocaleString('en-IN')})
+                    </option>
+                    <option value="AVERAGE" className="bg-[#1c1c1e]">
+                      Average (Midpoint ₹{Math.round(((item.minAmount ?? 0) + (item.maxAmount ?? 0)) / 2).toLocaleString('en-IN')})
+                    </option>
+                    <option value="MINIMUM" className="bg-[#1c1c1e]">
+                      Minimum (Plan Min ₹{(item.minAmount ?? 0).toLocaleString('en-IN')})
+                    </option>
+                  </select>
+                </div>
+              )}
+
+              {isSinking && (
+                <>
+                  <div>
+                    <label className="text-[10px] font-bold uppercase tracking-wider text-gray-500 block mb-1">
+                      Next Due Month
+                    </label>
+                    <input
+                      type="month"
+                      value={item.nextDueMonth || ''}
+                      onChange={(e) =>
+                        updateItem(item.id, { nextDueMonth: e.target.value })
+                      }
+                      className="w-full bg-[#1c1c1e] border border-white/10 rounded-xl px-2.5 py-2 text-white focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-[10px] font-bold uppercase tracking-wider text-gray-500 block mb-1">
+                      Already Saved Reserve (₹)
+                    </label>
+                    <input
+                      type="number"
+                      inputMode="numeric"
+                      value={item.reserveBalanceOffset || ''}
+                      onChange={(e) =>
+                        updateItem(item.id, {
+                          reserveBalanceOffset: parseFloat(e.target.value) || 0,
+                        })
+                      }
+                      placeholder="0"
+                      className="w-full bg-[#1c1c1e] border border-white/10 rounded-xl px-2.5 py-2 text-white font-mono focus:outline-none"
+                    />
+                  </div>
+                </>
+              )}
+
+              <div>
+                <label className="text-[10px] font-bold uppercase tracking-wider text-gray-500 block mb-1">
+                  Link Expense Category
+                </label>
+                <select
+                  value={item.categoryId || ''}
+                  onChange={(e) =>
+                    updateItem(item.id, {
+                      categoryId: e.target.value || undefined,
+                      subCategoryId: undefined,
+                    })
+                  }
+                  className="w-full bg-[#1c1c1e] border border-white/10 rounded-xl px-2.5 py-2 text-white focus:outline-none"
+                >
+                  <option value="" className="bg-[#1c1c1e]">
+                    Auto-match by keywords
+                  </option>
+                  {expenseCategories.map((c: Category) => (
+                    <option key={c.id} value={c.id} className="bg-[#1c1c1e]">
+                      {c.icon ? `${c.icon} ` : ''}
+                      {c.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {selectedCat?.subCategories && selectedCat.subCategories.length > 0 && (
+                <div>
+                  <label className="text-[10px] font-bold uppercase tracking-wider text-gray-500 block mb-1">
+                    Sub-Category (Optional)
+                  </label>
+                  <select
+                    value={item.subCategoryId || ''}
+                    onChange={(e) =>
+                      updateItem(item.id, {
+                        subCategoryId: e.target.value || undefined,
+                      })
+                    }
+                    className="w-full bg-[#1c1c1e] border border-white/10 rounded-xl px-2.5 py-2 text-white focus:outline-none"
+                  >
+                    <option value="" className="bg-[#1c1c1e]">
+                      Any sub-category
+                    </option>
+                    {selectedCat.subCategories.map((sub) => (
+                      <option key={sub.id} value={sub.id} className="bg-[#1c1c1e]">
+                        {sub.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              <div className="sm:col-span-2 lg:col-span-1">
+                <label className="text-[10px] font-bold uppercase tracking-wider text-gray-500 block mb-1">
+                  Match Keywords (comma-sep)
+                </label>
+                <input
+                  type="text"
+                  value={(item.matchKeywords ?? []).join(', ')}
+                  onChange={(e) =>
+                    updateItem(item.id, {
+                      matchKeywords: parseKeywords(e.target.value),
+                    })
+                  }
+                  placeholder="e.g. eb, tneb, power"
+                  className="w-full bg-[#1c1c1e] border border-white/10 rounded-xl px-2.5 py-2 text-white placeholder-gray-600 focus:outline-none"
+                />
+              </div>
+            </motion.div>
+          )}
+        </AnimatePresence>
+      </motion.div>
+    );
+  };
+
+  return (
+    <div className="min-h-screen bg-black text-white font-sans pb-44 md:pb-32 relative overflow-x-clip">
+      <div className="pointer-events-none fixed inset-x-0 top-0 h-80 bg-gradient-to-b from-purple-600/[0.09] via-blue-600/[0.04] to-transparent" />
+      <Navbar />
+
+      <main className="max-w-4xl mx-auto px-4 sm:px-6 pt-0 md:pt-8 space-y-6 relative z-10">
+        <NativeHeader
+          title={editId ? 'Edit Smart Plan' : 'Smart Budget Engine'}
+          backUrl={editId ? `/budgets/${editId}` : '/budgets'}
+        />
+
+        {/* Desktop Title */}
+        <div className="hidden md:flex items-center justify-between gap-4">
+          <div>
+            <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-purple-500/15 border border-purple-500/25 text-purple-300 text-[11px] font-bold mb-2">
+              <Sparkles className="w-3 h-3" /> Smart Budget Engine
+            </div>
+            <h1 className="text-3xl font-bold tracking-tight">
+              {editId ? 'Edit Smart Plan' : 'Build Your Smart Budget'}
+            </h1>
+            <p className="text-sm text-gray-400 mt-1">
+              Handle multiple income streams, fixed EMIs, dynamic groceries & periodic sinking funds automatically.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => setShowTemplates((v) => !v)}
+            className="px-4 py-2 rounded-2xl bg-[#1c1c1e]/80 border border-white/10 text-xs font-bold text-gray-300 hover:text-white flex items-center gap-2 transition-colors"
+          >
+            <SlidersHorizontal className="w-3.5 h-3.5" />
+            {showTemplates ? 'Hide Templates' : 'Load Template'}
+          </button>
+        </div>
+
+        {/* Template Picker */}
+        <AnimatePresence>
+          {showTemplates && (
+            <motion.section
+              initial={{ opacity: 0, y: -8 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, height: 0 }}
+              className="bg-[#1c1c1e]/80 backdrop-blur-xl border border-purple-500/20 rounded-3xl p-5 space-y-3"
+            >
+              <div className="flex items-center justify-between">
+                <h2 className="text-xs font-bold uppercase tracking-wider text-purple-300 flex items-center gap-1.5">
+                  <Sparkles className="w-3.5 h-3.5" /> Quick-Start Templates
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => setShowTemplates(false)}
+                  className="text-xs text-gray-500 hover:text-white"
+                >
+                  Close
+                </button>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                {templates.map((tpl) => (
+                  <button
+                    key={tpl.id}
+                    type="button"
+                    onClick={() => applyTemplate(tpl.id)}
+                    className="text-left p-4 rounded-2xl bg-black/50 border border-white/5 hover:border-purple-500/50 transition-all active:scale-[0.98] space-y-1.5"
+                  >
+                    <p className="text-sm font-bold text-white">{tpl.name}</p>
+                    <p className="text-xs text-gray-400 leading-relaxed">
+                      {tpl.subtitle}
+                    </p>
+                  </button>
+                ))}
+              </div>
+            </motion.section>
+          )}
+        </AnimatePresence>
+
+        {/* Plan Name & Savings Goal */}
+        <section className="bg-[#1c1c1e]/80 backdrop-blur-xl border border-white/5 rounded-3xl p-5 grid grid-cols-1 sm:grid-cols-3 gap-4">
+          <div className="sm:col-span-2">
+            <label className="text-[11px] font-bold uppercase tracking-wider text-gray-500 block mb-1.5">
+              Plan Name
+            </label>
+            <input
+              type="text"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder="e.g. Smart Household Plan"
+              className="w-full bg-black/50 border border-white/10 rounded-2xl px-4 py-2.5 text-sm text-white placeholder-gray-600 focus:outline-none focus:border-blue-500/60"
+            />
+          </div>
+          <div>
+            <label className="text-[11px] font-bold uppercase tracking-wider text-gray-500 block mb-1.5">
+              Savings Goal (%)
+            </label>
+            <div className="flex items-center bg-black/50 border border-white/10 rounded-2xl px-4 py-2.5">
+              <input
+                type="number"
+                min={0}
+                max={90}
+                value={savingsTargetPct}
+                onChange={(e) =>
+                  setSavingsTargetPct(
+                    Math.max(0, Math.min(90, Number(e.target.value) || 0)),
+                  )
+                }
+                className="flex-1 bg-transparent text-sm text-white font-mono focus:outline-none"
+              />
+              <span className="text-gray-500 text-xs font-bold">%</span>
+            </div>
+          </div>
+        </section>
+
+        {/* Live Stress-Test Banner */}
+        <section className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+          <div className="bg-gradient-to-br from-blue-500/20 to-purple-600/20 border border-blue-500/25 rounded-3xl p-4">
+            <span className="text-[10px] font-bold uppercase tracking-wider text-blue-200">
+              Total Income
+            </span>
+            <p className="text-xl font-bold font-mono tabular-nums text-white mt-1">
+              {fmtINR(live.expectedIncome)}
+            </p>
+            <p className="text-[10px] text-blue-200/70 mt-0.5 font-mono">
+              {fmtINR(live.guaranteedIncome)} base + {fmtINR(live.variableIncome)} var
+            </p>
+          </div>
+          <div className="bg-[#1c1c1e]/80 border border-white/5 rounded-3xl p-4">
+            <span className="text-[10px] font-bold uppercase tracking-wider text-gray-400">
+              Monthly Outflow
+            </span>
+            <p className="text-xl font-bold font-mono tabular-nums text-white mt-1">
+              {fmtINR(live.totalOutflow)}
+            </p>
+            <p className="text-[10px] text-gray-500 mt-0.5 font-mono">
+              incl. {fmtINR(live.sinkingReserveTotal)} reserves
+            </p>
+          </div>
+          <div className="bg-[#1c1c1e]/80 border border-white/5 rounded-3xl p-4">
+            <span className="text-[10px] font-bold uppercase tracking-wider text-gray-400">
+              Full Surplus
+            </span>
+            <p
+              className={clsx(
+                'text-xl font-bold font-mono tabular-nums mt-1',
+                live.surplusFull >= 0 ? 'text-emerald-400' : 'text-red-400',
+              )}
+            >
+              {live.surplusFull < 0 ? '-' : ''}
+              {fmtINR(Math.abs(live.surplusFull))}
+            </p>
+            <p className="text-[10px] text-gray-500 mt-0.5 font-mono">
+              {live.savingsRateFull}% savings rate
+            </p>
+          </div>
+          <div
+            className={clsx(
+              'rounded-3xl p-4 border',
+              live.isBaseSafe
+                ? 'bg-emerald-500/10 border-emerald-500/20'
+                : 'bg-amber-500/10 border-amber-500/25',
+            )}
+          >
+            <span
+              className={clsx(
+                'text-[10px] font-bold uppercase tracking-wider flex items-center gap-1',
+                live.isBaseSafe ? 'text-emerald-300' : 'text-amber-300',
+              )}
+            >
+              {live.isBaseSafe ? (
+                <ShieldCheck className="w-3 h-3" />
+              ) : (
+                <AlertTriangle className="w-3 h-3" />
+              )}
+              Base-Only Test
+            </span>
+            <p
+              className={clsx(
+                'text-xl font-bold font-mono tabular-nums mt-1',
+                live.isBaseSafe ? 'text-emerald-400' : 'text-amber-400',
+              )}
+            >
+              {live.surplusBaseOnly < 0 ? '-' : '+'}
+              {fmtINR(Math.abs(live.surplusBaseOnly))}
+            </p>
+            <p className="text-[10px] text-gray-400 mt-0.5">
+              if variable = ₹0
+            </p>
+          </div>
+        </section>
+
+        {/* Income Streams */}
+        <section className="bg-[#1c1c1e]/80 backdrop-blur-xl border border-white/5 rounded-3xl p-5 space-y-4">
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <div className="w-10 h-10 rounded-2xl bg-emerald-500/15 border border-emerald-500/20 flex items-center justify-center text-emerald-400 shrink-0">
+                <TrendingUp className="w-5 h-5" />
+              </div>
+              <div>
+                <h2 className="text-base font-bold text-white">Income Streams</h2>
+                <p className="text-xs text-gray-400">
+                  Separate guaranteed salary from variable freelance so the engine can stress-test your bills.
+                </p>
+              </div>
+            </div>
+            <span className="text-sm font-bold font-mono text-emerald-400 shrink-0">
+              {fmtINR(live.expectedIncome)}/mo
+            </span>
+          </div>
+
+          <div className="space-y-2.5">
+            {incomeSources.map((src) => {
+              const isExp = expandedIncomeIds.has(src.id);
+              return (
+                <div
+                  key={src.id}
+                  className="bg-black/40 border border-white/5 rounded-2xl p-3.5 sm:p-4 space-y-3"
+                >
+                  <div className="flex flex-col sm:flex-row sm:items-center gap-3">
+                    <div className="flex-1 min-w-0">
+                      <input
+                        type="text"
+                        value={src.name}
+                        onChange={(e) => updateIncome(src.id, { name: e.target.value })}
+                        placeholder="e.g. Full-Time Salary or Freelance"
+                        className="w-full bg-transparent text-white font-semibold text-sm placeholder-gray-600 focus:outline-none"
+                      />
+                      <div className="flex flex-wrap items-center gap-2 mt-1.5">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            updateIncome(src.id, { isGuaranteed: !src.isGuaranteed })
+                          }
+                          className={clsx(
+                            'px-2.5 py-0.5 rounded-full text-[10px] font-bold border transition-colors flex items-center gap-1',
+                            src.isGuaranteed
+                              ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300'
+                              : 'bg-amber-500/15 border-amber-500/30 text-amber-300',
+                          )}
+                        >
+                          {src.isGuaranteed ? (
+                            <>
+                              <CheckCircle2 className="w-3 h-3" /> Guaranteed
+                            </>
+                          ) : (
+                            <>
+                              <Zap className="w-3 h-3" /> Variable
+                            </>
+                          )}
+                        </button>
+                        <select
+                          value={src.frequency}
+                          onChange={(e) =>
+                            updateIncome(src.id, {
+                              frequency: e.target.value as SmartIncomeFrequency,
+                            })
+                          }
+                          className="bg-[#1c1c1e] border border-white/10 rounded-lg px-2 py-0.5 text-[11px] text-gray-300 focus:outline-none"
+                        >
+                          <option value="MONTHLY" className="bg-[#1c1c1e]">Monthly</option>
+                          <option value="BI_MONTHLY" className="bg-[#1c1c1e]">Bi-monthly</option>
+                          <option value="QUARTERLY" className="bg-[#1c1c1e]">Quarterly</option>
+                          <option value="HALF_YEARLY" className="bg-[#1c1c1e]">Half-yearly</option>
+                          <option value="YEARLY" className="bg-[#1c1c1e]">Yearly</option>
+                        </select>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-2 shrink-0">
+                      <div className="flex items-center bg-[#1c1c1e] border border-white/10 rounded-xl px-2.5 py-2">
+                        <span className="text-gray-500 text-xs mr-1">₹</span>
+                        <input
+                          type="number"
+                          inputMode="numeric"
+                          value={src.expectedAmount || ''}
+                          onChange={(e) =>
+                            updateIncome(src.id, {
+                              expectedAmount: parseFloat(e.target.value) || 0,
+                            })
+                          }
+                          placeholder="0"
+                          className="w-24 bg-transparent text-right text-white font-mono text-sm focus:outline-none"
+                        />
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => toggleExpandIncome(src.id)}
+                        className="p-2 rounded-xl bg-white/5 hover:bg-white/10 text-gray-400 hover:text-white transition-colors"
+                      >
+                        {isExp ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => removeIncome(src.id)}
+                        className="p-2 rounded-xl hover:bg-red-500/15 text-gray-500 hover:text-red-400 transition-colors"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </div>
+
+                  {isExp && (
+                    <div className="border-t border-white/5 pt-3 grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                      <div>
+                        <label className="text-[10px] font-bold uppercase tracking-wider text-gray-500 block mb-1">
+                          Link Income Category
+                        </label>
+                        <select
+                          value={src.categoryId || ''}
+                          onChange={(e) =>
+                            updateIncome(src.id, {
+                              categoryId: e.target.value || undefined,
+                            })
+                          }
+                          className="w-full bg-[#1c1c1e] border border-white/10 rounded-xl px-2.5 py-2 text-white focus:outline-none"
+                        >
+                          <option value="" className="bg-[#1c1c1e]">Auto-match by keywords</option>
+                          {incomeCategories.map((c: Category) => (
+                            <option key={c.id} value={c.id} className="bg-[#1c1c1e]">
+                              {c.icon ? `${c.icon} ` : ''}
+                              {c.name}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div>
+                        <label className="text-[10px] font-bold uppercase tracking-wider text-gray-500 block mb-1">
+                          Match Keywords
+                        </label>
+                        <input
+                          type="text"
+                          value={(src.matchKeywords ?? []).join(', ')}
+                          onChange={(e) =>
+                            updateIncome(src.id, {
+                              matchKeywords: parseKeywords(e.target.value),
+                            })
+                          }
+                          placeholder="e.g. salary, freelance"
+                          className="w-full bg-[#1c1c1e] border border-white/10 rounded-xl px-2.5 py-2 text-white placeholder-gray-600 focus:outline-none"
+                        />
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+
+          <button
+            type="button"
+            onClick={addIncomeSource}
+            className="w-full py-2.5 border border-dashed border-white/10 hover:border-emerald-500/40 rounded-2xl text-xs font-bold text-gray-400 hover:text-emerald-300 flex items-center justify-center gap-1.5 transition-colors"
+          >
+            <Plus className="w-3.5 h-3.5" /> Add Income Stream
+          </button>
+        </section>
+
+        {/* Expense Buckets: FIXED / VARIABLE / SINKING */}
+        {bucketConfig.map((cfg) => {
+          const Icon = cfg.icon;
+          const bucketItems = items.filter((i) => i.bucket === cfg.bucket);
+          const bucketTotal = bucketItems.reduce(
+            (s, i) => s + getMonthlyReserve(i),
+            0,
+          );
+          return (
+            <section
+              key={cfg.bucket}
+              className="bg-[#1c1c1e]/80 backdrop-blur-xl border border-white/5 rounded-3xl p-5 space-y-4"
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-center gap-3">
+                  <div
+                    className={clsx(
+                      'w-10 h-10 rounded-2xl border flex items-center justify-center shrink-0',
+                      cfg.accentBg,
+                      cfg.accentText,
+                    )}
+                  >
+                    <Icon className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h2 className="text-base font-bold text-white">{cfg.title}</h2>
+                    <p className="text-xs text-gray-400">{cfg.subtitle}</p>
+                  </div>
+                </div>
+                <span className={clsx('text-sm font-bold font-mono shrink-0', cfg.accentText)}>
+                  {fmtINR(bucketTotal)}/mo
+                </span>
+              </div>
+
+              <div className="space-y-2.5">
+                <AnimatePresence initial={false}>
+                  {bucketItems.map(renderItemRow)}
+                </AnimatePresence>
+                {bucketItems.length === 0 && (
+                  <p className="text-xs text-gray-500 text-center py-4 bg-black/30 rounded-2xl border border-dashed border-white/5">
+                    No items in this bucket yet.
+                  </p>
+                )}
+              </div>
+
+              <button
+                type="button"
+                onClick={() => addItem(cfg.bucket)}
+                className="w-full py-2.5 border border-dashed border-white/10 hover:border-white/25 rounded-2xl text-xs font-bold text-gray-400 hover:text-white flex items-center justify-center gap-1.5 transition-colors"
+              >
+                <Plus className="w-3.5 h-3.5" /> {cfg.addLabel}
+              </button>
+            </section>
+          );
+        })}
+      </main>
+
+      {/* Sticky Save Footer */}
+      <div className="fixed bottom-0 left-0 right-0 z-30 bg-black/85 backdrop-blur-2xl border-t border-white/10 px-4 pt-3 pb-7 md:pb-4">
+        <div className="max-w-4xl mx-auto flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-center gap-4 text-xs font-mono">
+            <div>
+              <span className="text-gray-500 block text-[10px] uppercase font-sans font-bold">
+                Monthly Outflow
+              </span>
+              <span className="text-white font-bold">{fmtINR(live.totalOutflow)}</span>
+            </div>
+            <div className="w-px h-7 bg-white/10" />
+            <div>
+              <span className="text-gray-500 block text-[10px] uppercase font-sans font-bold">
+                Full Surplus
+              </span>
+              <span
+                className={clsx(
+                  'font-bold',
+                  live.surplusFull >= 0 ? 'text-emerald-400' : 'text-red-400',
+                )}
+              >
+                {fmtINR(live.surplusFull)}
+              </span>
+            </div>
+            <div className="w-px h-7 bg-white/10" />
+            <div>
+              <span className="text-gray-500 block text-[10px] uppercase font-sans font-bold">
+                Base Only
+              </span>
+              <span
+                className={clsx(
+                  'font-bold',
+                  live.isBaseSafe ? 'text-blue-400' : 'text-amber-400',
+                )}
+              >
+                {live.surplusBaseOnly >= 0 ? '+' : ''}
+                {fmtINR(live.surplusBaseOnly)}
+              </span>
+            </div>
+          </div>
+
+          <div className="flex gap-2.5">
+            <button
+              type="button"
+              onClick={() => router.back()}
+              className="flex-1 sm:flex-none px-5 py-3 rounded-2xl bg-white/5 border border-white/10 text-sm font-bold text-gray-200 hover:bg-white/10 transition-colors"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              onClick={handleSave}
+              disabled={saving}
+              className="flex-[2] sm:flex-none px-6 py-3 rounded-2xl bg-gradient-to-r from-blue-500 to-purple-600 text-sm font-bold text-white shadow-lg shadow-purple-900/30 hover:opacity-95 disabled:opacity-50 flex items-center justify-center gap-2 transition-all active:scale-[0.98]"
+            >
+              {saving ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <>
+                  <Sparkles className="w-4 h-4" />
+                  {editId ? 'Save Smart Plan' : 'Activate Smart Plan'}
+                </>
+              )}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export default function SmartBudgetPage() {
+  return (
+    <Suspense
+      fallback={
+        <div className="min-h-screen bg-black flex items-center justify-center">
+          <Loader2 className="w-6 h-6 text-white animate-spin" />
+        </div>
+      }
+    >
+      <SmartBudgetBuilderInner />
+    </Suspense>
+  );
+}

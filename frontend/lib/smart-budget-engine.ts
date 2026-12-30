@@ -1,0 +1,1455 @@
+/**
+ * smart-budget-engine.ts
+ *
+ * Pure, framework-agnostic Smart Budget Engine designed for real-life households:
+ *  • Multi-income support (Guaranteed salary + Variable freelance/bonus)
+ *  • Fixed monthly commitments (EMIs, rent, internet)
+ *  • Dynamic / range-based monthly essentials (petrol, vegetables, fruits, non-veg)
+ *  • Periodic & range-based sinking funds (bi-monthly EB bill ₹3k–₹5k, quarterly LIC ₹11k)
+ *  • 12-month cashflow & peak-spike forecast with running reserve pool tracking
+ *  • Guaranteed-income stress test ("what if freelance drops to ₹0?")
+ *  • Split-aware + keyword-aware transaction matching without double-counting
+ *  • Actionable insights & interactive What-If simulation
+ *
+ * Zero React or DB imports — safe to run in components, hooks, workers, and tests.
+ */
+
+import type {
+  Budget,
+  Category,
+  HouseholdSettings,
+  SmartBudgetItem,
+  SmartBudgetSettings,
+  SmartCadenceMonths,
+  SmartIncomeFrequency,
+  SmartIncomeSource,
+  SmartRangeStrategy,
+  Transaction,
+} from './db-types';
+import { getBudgetPeriodWindow } from './budget-engine';
+import { getSplitPieces } from './split-utils';
+
+// ─────────────────────────────────────────────────────────────────────────────
+// CONSTANTS & HELPERS
+// ─────────────────────────────────────────────────────────────────────────────
+
+export const INCOME_FREQUENCY_MONTHS: Record<SmartIncomeFrequency, number> = {
+  MONTHLY: 1,
+  BI_MONTHLY: 2,
+  QUARTERLY: 3,
+  HALF_YEARLY: 6,
+  YEARLY: 12,
+};
+
+export const CADENCE_LABELS: Record<SmartCadenceMonths, string> = {
+  1: 'Monthly',
+  2: 'Every 2 months',
+  3: 'Quarterly (3 mo)',
+  6: 'Half-yearly (6 mo)',
+  12: 'Yearly (12 mo)',
+};
+
+export const toYearMonth = (date: Date): string =>
+  `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`;
+
+export const parseYearMonth = (ym: string): { year: number; month: number } | null => {
+  const match = /^(\d{4})-(\d{2})$/.exec(ym.trim());
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]) - 1; // 0-indexed
+  if (month < 0 || month > 11) return null;
+  return { year, month };
+};
+
+/** Returns integer month index from year 0: year * 12 + month (0-indexed). */
+export const yearMonthIndex = (ym: string): number | null => {
+  const parsed = parseYearMonth(ym);
+  if (!parsed) return null;
+  return parsed.year * 12 + parsed.month;
+};
+
+export const addMonthsToYearMonth = (ym: string, offset: number): string => {
+  const idx = yearMonthIndex(ym);
+  if (idx === null) return ym;
+  const next = idx + offset;
+  const year = Math.floor(next / 12);
+  const month = ((next % 12) + 12) % 12;
+  return `${year}-${String(month + 1).padStart(2, '0')}`;
+};
+
+export const formatYearMonthLabel = (
+  ym: string,
+  style: 'short' | 'long' = 'short',
+): string => {
+  const parsed = parseYearMonth(ym);
+  if (!parsed) return ym;
+  const d = new Date(parsed.year, parsed.month, 1);
+  return d.toLocaleDateString('en-IN', {
+    month: style === 'long' ? 'long' : 'short',
+    year: style === 'long' ? 'numeric' : '2-digit',
+  });
+};
+
+const roundRupee = (n: number): number => (Number.isFinite(n) ? Math.round(n) : 0);
+
+const normalizeText = (s: string): string =>
+  s
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+// ─────────────────────────────────────────────────────────────────────────────
+// AMOUNT & RESERVE MATH
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Normalizes a SmartIncomeSource to its monthly equivalent.
+ */
+export function getIncomeMonthlyEquivalent(source: SmartIncomeSource): number {
+  const months = INCOME_FREQUENCY_MONTHS[source.frequency] || 1;
+  const expected = Math.max(0, Number(source.expectedAmount) || 0);
+  return roundRupee(expected / months);
+}
+
+/**
+ * Effective amount bounds (min / avg / max) for one occurrence of a SmartBudgetItem.
+ */
+export function getItemOccurrenceRange(item: SmartBudgetItem): {
+  min: number;
+  avg: number;
+  max: number;
+} {
+  if (item.amountMode === 'RANGE') {
+    const rawMin = Math.max(0, Number(item.minAmount ?? item.amount) || 0);
+    const rawMax = Math.max(rawMin, Number(item.maxAmount ?? rawMin) || rawMin);
+    return {
+      min: rawMin,
+      avg: (rawMin + rawMax) / 2,
+      max: rawMax,
+    };
+  }
+  const exact = Math.max(0, Number(item.amount) || 0);
+  return { min: exact, avg: exact, max: exact };
+}
+
+/**
+ * Returns the planned amount for a single occurrence respecting `rangeStrategy`.
+ * Defaults to CONSERVATIVE (ceiling) for RANGE items so variable spikes never surprise the user.
+ */
+export function getEffectiveOccurrenceAmount(
+  item: SmartBudgetItem,
+  strategyOverride?: SmartRangeStrategy,
+): number {
+  const { min, avg, max } = getItemOccurrenceRange(item);
+  if (item.amountMode !== 'RANGE') return roundRupee(max);
+  const strategy = strategyOverride ?? item.rangeStrategy ?? 'CONSERVATIVE';
+  if (strategy === 'MINIMUM') return roundRupee(min);
+  if (strategy === 'AVERAGE') return roundRupee(avg);
+  return roundRupee(max);
+}
+
+/**
+ * Returns the smoothed monthly reserve / budget allowance for any item.
+ *  • Monthly fixed ₹30,000        → ₹30,000/mo
+ *  • Bi-monthly EB ₹3,000–₹5,000  → ₹2,500/mo (CONSERVATIVE) / ₹2,000/mo (AVERAGE)
+ *  • Quarterly LIC ₹11,000        → ₹3,667/mo
+ */
+export function getMonthlyReserve(
+  item: SmartBudgetItem,
+  strategyOverride?: SmartRangeStrategy,
+): number {
+  const cadence = Math.max(1, Number(item.cadenceMonths) || 1);
+  const occurrence = getEffectiveOccurrenceAmount(item, strategyOverride);
+  return roundRupee(occurrence / cadence);
+}
+
+/**
+ * Exact (unrounded) monthly accrual for precise multi-month pool accumulation.
+ */
+function getExactMonthlyReserve(
+  item: SmartBudgetItem,
+  strategyOverride?: SmartRangeStrategy,
+): number {
+  const cadence = Math.max(1, Number(item.cadenceMonths) || 1);
+  const occurrence = getEffectiveOccurrenceAmount(item, strategyOverride);
+  return occurrence / cadence;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// PERIODIC DUE SCHEDULE
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * True if `item` is scheduled to fall due in `targetYM` ("YYYY-MM").
+ * Monthly items (cadence === 1) are always due every month.
+ * Periodic items without `nextDueMonth` are assumed due at multiples of cadence starting now (caller passes fallback).
+ */
+export function isItemDueInMonth(
+  item: SmartBudgetItem,
+  targetYM: string,
+  anchorFallbackYM?: string,
+): boolean {
+  const cadence = Math.max(1, Number(item.cadenceMonths) || 1);
+  if (cadence === 1) return true;
+  const targetIdx = yearMonthIndex(targetYM);
+  const dueIdx = yearMonthIndex(item.nextDueMonth || anchorFallbackYM || targetYM);
+  if (targetIdx === null || dueIdx === null) return false;
+  const diff = targetIdx - dueIdx;
+  return ((diff % cadence) + cadence) % cadence === 0;
+}
+
+/**
+ * Number of months from `currentYM` until the next occurrence of `item` (0 = due this month).
+ */
+export function getMonthsUntilNextDue(
+  item: SmartBudgetItem,
+  currentYM: string,
+): number {
+  const cadence = Math.max(1, Number(item.cadenceMonths) || 1);
+  if (cadence === 1) return 0;
+  const curIdx = yearMonthIndex(currentYM);
+  const dueIdx = yearMonthIndex(item.nextDueMonth || currentYM);
+  if (curIdx === null || dueIdx === null) return 0;
+  const diff = dueIdx - curIdx;
+  return ((diff % cadence) + cadence) % cadence;
+}
+
+/**
+ * Returns the next due month ("YYYY-MM") on or after `currentYM`.
+ */
+export function getNextDueYearMonth(
+  item: SmartBudgetItem,
+  currentYM: string,
+): string {
+  const monthsAway = getMonthsUntilNextDue(item, currentYM);
+  return addMonthsToYearMonth(currentYM, monthsAway);
+}
+
+/**
+ * Calculates how much of the sinking fund reserve should already be accumulated
+ * *including* the current month's contribution so the target is ready in the due month.
+ *
+ * Example (Quarterly LIC ₹11,000, cadence 3, due in March):
+ *  • Jan (2 months away) → 1 of 3 slices = ₹3,667 ready
+ *  • Feb (1 month away)  → 2 of 3 slices = ₹7,333 ready
+ *  • Mar (0 months away) → 3 of 3 slices = ₹11,000 ready
+ */
+export function getExpectedReserveBalance(
+  item: SmartBudgetItem,
+  currentYM: string,
+  strategyOverride?: SmartRangeStrategy,
+): {
+  monthsUntilDue: number;
+  slicesAccumulated: number;
+  expectedSaved: number;
+  targetAmount: number;
+} {
+  const cadence = Math.max(1, Number(item.cadenceMonths) || 1);
+  const targetAmount = getEffectiveOccurrenceAmount(item, strategyOverride);
+  if (cadence === 1) {
+    return {
+      monthsUntilDue: 0,
+      slicesAccumulated: 1,
+      expectedSaved: targetAmount,
+      targetAmount,
+    };
+  }
+  const monthsUntilDue = getMonthsUntilNextDue(item, currentYM);
+  const slicesAccumulated = cadence - monthsUntilDue;
+  const expectedSaved = roundRupee(
+    (targetAmount * slicesAccumulated) / cadence,
+  );
+  return { monthsUntilDue, slicesAccumulated, expectedSaved, targetAmount };
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// TRANSACTION MATCHING (SPLIT-AWARE + KEYWORD-AWARE, NO DOUBLE-COUNTING)
+// ─────────────────────────────────────────────────────────────────────────────
+
+interface ExpensePieceRef {
+  tx: Transaction;
+  amount: number;
+  categoryId: string;
+  subCategoryId?: string;
+  text: string;
+}
+
+const matchesKeyword = (text: string, keywords?: string[]): boolean => {
+  if (!keywords || keywords.length === 0 || !text) return false;
+  return keywords.some((raw) => {
+    const kw = normalizeText(raw);
+    return kw.length >= 2 && text.includes(kw);
+  });
+};
+
+/**
+ * Scores how well a single expense piece matches a SmartBudgetItem.
+ * Higher score wins so specific matches (sub-category + keyword) always beat
+ * broad parent-category matches (e.g. "Groceries › Fruits" beats "Groceries").
+ */
+function scorePieceMatch(piece: ExpensePieceRef, item: SmartBudgetItem): number {
+  const hasCat = Boolean(item.categoryId);
+  const hasSub = Boolean(item.subCategoryId);
+  const hasKw = Boolean(item.matchKeywords && item.matchKeywords.length > 0);
+
+  const subMatches = hasSub && piece.subCategoryId === item.subCategoryId;
+  const catMatches = hasCat && piece.categoryId === item.categoryId;
+  const kwMatches = hasKw && matchesKeyword(piece.text, item.matchKeywords);
+
+  if (subMatches && kwMatches) return 100;
+  if (subMatches) return 90;
+  if (catMatches && kwMatches) return 80;
+  if (!hasSub && catMatches) {
+    // Only match parent-only if this piece isn't matched more specifically elsewhere
+    return 50;
+  }
+  if (kwMatches) {
+    // Keyword match works even if the user didn't link a category yet!
+    return hasCat ? 35 : 70;
+  }
+  return 0;
+}
+
+/**
+ * Scores an INCOME transaction against a SmartIncomeSource.
+ */
+function scoreIncomeMatch(tx: Transaction, src: SmartIncomeSource): number {
+  const text = normalizeText(tx.description || '');
+  const catMatches = Boolean(src.categoryId && tx.categoryId === src.categoryId);
+  const kwMatches = matchesKeyword(text, src.matchKeywords);
+  const nameMatches = normalizeText(src.name).length >= 3 && text.includes(normalizeText(src.name));
+
+  if (catMatches && (kwMatches || nameMatches)) return 100;
+  if (kwMatches) return 80;
+  if (nameMatches) return 60;
+  if (catMatches) return 50;
+  return 0;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// SNAPSHOT TYPES
+// ─────────────────────────────────────────────────────────────────────────────
+
+export interface SmartIncomeStatus {
+  source: SmartIncomeSource;
+  monthlyExpected: number;
+  actualReceived: number;
+  gap: number;
+  status: 'RECEIVED' | 'PARTIAL' | 'PENDING' | 'EXCEEDED';
+  matchedTransactions: Transaction[];
+}
+
+export type SmartItemStatus =
+  | 'ON_TRACK'
+  | 'NEAR_LIMIT'
+  | 'OVER_BUDGET'
+  | 'PAID'
+  | 'DUE_NOW'
+  | 'RESERVING'
+  | 'READY'
+  | 'UNDERFUNDED'
+  | 'SAVED_BUFFER';
+
+export interface SmartItemSnapshot {
+  item: SmartBudgetItem;
+  categoryName?: string;
+  categoryColor?: string;
+  categoryIcon?: string;
+  /** Effective amount per occurrence (respecting range strategy) */
+  occurrenceTarget: number;
+  occurrenceMin: number;
+  occurrenceMax: number;
+  /** Smoothed monthly allowance / reserve */
+  monthlyPlanned: number;
+  monthlyMin: number;
+  monthlyMax: number;
+  /** Actual spending matched in the viewed period */
+  actualSpent: number;
+  /** For FIXED/VARIABLE: monthlyPlanned - actualSpent; for SINKING: occurrenceTarget - actualSpent when due */
+  remaining: number;
+  /** 0..∞ percentage spent against the relevant target */
+  percentUsed: number;
+  /** Positive means user spent LESS than ceiling/planned (buffer saved!) */
+  varianceFromCeiling: number;
+  isDueThisMonth: boolean;
+  monthsUntilDue: number;
+  nextDueYM: string;
+  /** Sinking fund projected reserve ready (offset + accrued slices up to viewed month) */
+  reserveSavedSoFar: number;
+  reserveShortfall: number;
+  status: SmartItemStatus;
+  matchedTransactions: Transaction[];
+}
+
+export interface SmartInsight {
+  id: string;
+  severity: 'success' | 'info' | 'warning' | 'danger';
+  category: 'STRESS_TEST' | 'SPIKE' | 'PACING' | 'VARIANCE' | 'INCOME' | 'SAVINGS' | 'UNPLANNED';
+  title: string;
+  description: string;
+  metric?: string;
+}
+
+export interface SmartMonthForecast {
+  yearMonth: string;
+  label: string;
+  incomeExpected: number;
+  guaranteedIncome: number;
+  fixedOutflow: number;
+  variableOutflow: number;
+  /** Actual periodic bills due in this month (creates cashflow spikes!) */
+  sinkingBillsDue: number;
+  /** Smoothed monthly reserve contribution */
+  sinkingReserveContribution: number;
+  dueBillNames: string[];
+  /** Total cash leaving bank account this month */
+  totalCashOutflow: number;
+  /** Smoothed monthly budget cost */
+  smoothedOutflow: number;
+  netCashflow: number;
+  netCashflowBaseOnly: number;
+  isSpikeMonth: boolean;
+  /** Running reserve pool balance after paying due bills */
+  reservePoolBalance: number;
+}
+
+export interface SmartBudgetSnapshot {
+  periodStart: Date;
+  periodEnd: Date;
+  yearMonth: string;
+  daysInMonth: number;
+  daysElapsed: number;
+  daysRemaining: number;
+  expectedPacePct: number;
+
+  // Income
+  incomeStatuses: SmartIncomeStatus[];
+  expectedIncomeTotal: number;
+  guaranteedIncomeTotal: number;
+  variableIncomeTotal: number;
+  actualIncomeReceived: number;
+  unmatchedIncomeTotal: number;
+
+  // Buckets
+  fixedItems: SmartItemSnapshot[];
+  variableItems: SmartItemSnapshot[];
+  sinkingItems: SmartItemSnapshot[];
+
+  // Totals
+  fixedTotal: number;
+  variableTotal: number;
+  variableMinTotal: number;
+  variableMaxTotal: number;
+  sinkingReserveTotal: number;
+  sinkingReserveAvgTotal: number;
+  sinkingBillsDueThisMonth: number;
+
+  /** fixedTotal + variableTotal + sinkingReserveTotal */
+  monthlyPlannedOutflow: number;
+  /** fixedTotal + variableTotal + sinkingBillsDueThisMonth (raw cash due this month) */
+  rawCashOutflowPlannedThisMonth: number;
+
+  actualFixedSpent: number;
+  actualVariableSpent: number;
+  actualSinkingPaid: number;
+  unplannedExpenses: { amount: number; transactions: Transaction[] };
+  totalActualExpenses: number;
+
+  // Surplus & safety
+  projectedSurplusFull: number;
+  projectedSurplusBaseOnly: number;
+  savingsRateFullPct: number;
+  savingsRateBaseOnlyPct: number;
+  fixedToGuaranteedPct: number;
+  /** Safe to spend on remaining variable essentials + discretionary this month */
+  safeToSpendRemaining: number;
+  /** Remaining allowance for variable essentials alone */
+  variableRemaining: number;
+  dailySafeVariableSpend: number;
+  /** Actual cash surplus so far (actual income - actual expenses) */
+  liveNetCashflow: number;
+
+  /** Is the user's guaranteed salary alone enough to cover all fixed + dynamic + reserves? */
+  isBaseIncomeSelfSufficient: boolean;
+  /** Upcoming spike warning inside next 3 months, if any */
+  nextSpikeMonth: SmartMonthForecast | null;
+
+  insights: SmartInsight[];
+  forecast: SmartMonthForecast[];
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// CORE SNAPSHOT COMPUTATION
+// ─────────────────────────────────────────────────────────────────────────────
+
+export function calculateSmartBudgetSnapshot(
+  budget: Budget,
+  transactions: Transaction[],
+  categories: Category[],
+  viewDate: Date = new Date(),
+  settings?: HouseholdSettings | null,
+  strategyOverride?: SmartRangeStrategy,
+): SmartBudgetSnapshot {
+  const { start: periodStart, end: periodEnd } = getBudgetPeriodWindow(
+    budget,
+    viewDate,
+    settings,
+  );
+  const yearMonth = toYearMonth(viewDate);
+
+  // Days progress inside the period
+  const msPerDay = 86_400_000;
+  const daysInMonth = Math.max(
+    1,
+    Math.round((periodEnd.getTime() - periodStart.getTime()) / msPerDay) + 1,
+  );
+  const today = new Date();
+  let daysElapsed = daysInMonth;
+  if (today < periodStart) daysElapsed = 0;
+  else if (today <= periodEnd) {
+    const startMidnight = new Date(periodStart);
+    startMidnight.setHours(0, 0, 0, 0);
+    const todayMidnight = new Date(today);
+    todayMidnight.setHours(0, 0, 0, 0);
+    daysElapsed = Math.min(
+      daysInMonth,
+      Math.max(1, Math.round((todayMidnight.getTime() - startMidnight.getTime()) / msPerDay) + 1),
+    );
+  }
+  const daysRemaining = Math.max(0, daysInMonth - daysElapsed);
+  const expectedPacePct = Math.round((daysElapsed / daysInMonth) * 100);
+
+  const catMap = new Map(categories.map((c) => [c.id, c]));
+  const incomeSources = budget.smartIncomeSources ?? [];
+  const items = budget.smartItems ?? [];
+
+  // Period transactions
+  const periodTxs = transactions.filter((t) => {
+    const d = new Date(t.date);
+    return d >= periodStart && d <= periodEnd;
+  });
+  const periodIncomes = periodTxs.filter((t) => t.type === 'INCOME');
+  const periodExpenses = periodTxs.filter((t) => t.type === 'EXPENSE');
+
+  // ── 1. Income Matching ────────────────────────────────────────────────────
+  const incomeSpendBySource = new Map<string, { amount: number; txs: Transaction[] }>();
+  for (const src of incomeSources) {
+    incomeSpendBySource.set(src.id, { amount: 0, txs: [] });
+  }
+  let unmatchedIncomeTotal = 0;
+
+  for (const tx of periodIncomes) {
+    let bestSrc: SmartIncomeSource | null = null;
+    let bestScore = 0;
+    for (const src of incomeSources) {
+      const score = scoreIncomeMatch(tx, src);
+      if (score > bestScore) {
+        bestScore = score;
+        bestSrc = src;
+      }
+    }
+    if (bestSrc) {
+      const bucket = incomeSpendBySource.get(bestSrc.id)!;
+      bucket.amount += Number(tx.amount) || 0;
+      bucket.txs.push(tx);
+    } else {
+      unmatchedIncomeTotal += Number(tx.amount) || 0;
+    }
+  }
+
+  const incomeStatuses: SmartIncomeStatus[] = incomeSources.map((source) => {
+    const monthlyExpected = getIncomeMonthlyEquivalent(source);
+    const rec = incomeSpendBySource.get(source.id)!;
+    const actualReceived = roundRupee(rec.amount);
+    const gap = roundRupee(monthlyExpected - actualReceived);
+    let status: SmartIncomeStatus['status'] = 'PENDING';
+    if (actualReceived === 0) status = 'PENDING';
+    else if (actualReceived > monthlyExpected * 1.02) status = 'EXCEEDED';
+    else if (actualReceived >= monthlyExpected * 0.98) status = 'RECEIVED';
+    else status = 'PARTIAL';
+    return {
+      source,
+      monthlyExpected,
+      actualReceived,
+      gap,
+      status,
+      matchedTransactions: rec.txs,
+    };
+  });
+
+  const expectedIncomeTotal = incomeStatuses.reduce((s, x) => s + x.monthlyExpected, 0);
+  const guaranteedIncomeTotal = incomeStatuses
+    .filter((x) => x.source.isGuaranteed)
+    .reduce((s, x) => s + x.monthlyExpected, 0);
+  const variableIncomeTotal = expectedIncomeTotal - guaranteedIncomeTotal;
+  const actualIncomeReceived = roundRupee(
+    periodIncomes.reduce((s, t) => s + (Number(t.amount) || 0), 0),
+  );
+
+  // ── 2. Split-Aware Expense Matching ───────────────────────────────────────
+  const itemMatches = new Map<string, { amount: number; txs: Transaction[] }>();
+  for (const item of items) {
+    itemMatches.set(item.id, { amount: 0, txs: [] });
+  }
+  let unplannedAmount = 0;
+  const unplannedTxIds = new Set<string>();
+  const unplannedTxs: Transaction[] = [];
+
+  for (const tx of periodExpenses) {
+    const pieces = getSplitPieces(tx);
+    for (const piece of pieces) {
+      const pieceRef: ExpensePieceRef = {
+        tx,
+        amount: piece.amount,
+        categoryId: piece.categoryId,
+        subCategoryId: piece.subCategoryId,
+        text: normalizeText(`${tx.description || ''} ${piece.note || ''}`),
+      };
+
+      let bestItem: SmartBudgetItem | null = null;
+      let bestScore = 0;
+      for (const item of items) {
+        const score = scorePieceMatch(pieceRef, item);
+        if (score > bestScore) {
+          bestScore = score;
+          bestItem = item;
+        }
+      }
+
+      if (bestItem) {
+        const bucket = itemMatches.get(bestItem.id)!;
+        bucket.amount += piece.amount;
+        if (!bucket.txs.some((t) => t.id === tx.id)) {
+          bucket.txs.push(tx);
+        }
+      } else {
+        unplannedAmount += piece.amount;
+        if (!unplannedTxIds.has(tx.id)) {
+          unplannedTxIds.add(tx.id);
+          unplannedTxs.push(tx);
+        }
+      }
+    }
+  }
+
+  // ── 3. Build Item Snapshots ───────────────────────────────────────────────
+  const buildSnapshot = (item: SmartBudgetItem): SmartItemSnapshot => {
+    const cat = item.categoryId ? catMap.get(item.categoryId) : undefined;
+    const range = getItemOccurrenceRange(item);
+    const occurrenceTarget = getEffectiveOccurrenceAmount(item, strategyOverride);
+    const cadence = Math.max(1, Number(item.cadenceMonths) || 1);
+    const monthlyPlanned = getMonthlyReserve(item, strategyOverride);
+    const monthlyMin = roundRupee(range.min / cadence);
+    const monthlyMax = roundRupee(range.max / cadence);
+
+    const match = itemMatches.get(item.id)!;
+    const actualSpent = roundRupee(match.amount);
+    const isDueThisMonth = isItemDueInMonth(item, yearMonth);
+    const expectedRes = getExpectedReserveBalance(item, yearMonth, strategyOverride);
+    const nextDueYM = getNextDueYearMonth(item, yearMonth);
+
+    // Reserve saved: user's starting offset + accrued slices (minus paid this month if due & paid)
+    const baseReserve = Math.max(0, Number(item.reserveBalanceOffset) || 0);
+    const rawReserve = item.bucket === 'SINKING'
+      ? Math.min(occurrenceTarget, baseReserve + expectedRes.expectedSaved)
+      : monthlyPlanned;
+    const reserveSavedSoFar =
+      item.bucket === 'SINKING' && isDueThisMonth && actualSpent > 0
+        ? Math.max(0, roundRupee(rawReserve - actualSpent))
+        : roundRupee(rawReserve);
+    const reserveShortfall =
+      item.bucket === 'SINKING' ? Math.max(0, occurrenceTarget - reserveSavedSoFar) : 0;
+
+    // Relevant comparison target
+    const targetForStatus =
+      item.bucket === 'SINKING' ? occurrenceTarget : monthlyPlanned;
+    const remaining = roundRupee(targetForStatus - actualSpent);
+    const percentUsed =
+      targetForStatus > 0 ? Math.round((actualSpent / targetForStatus) * 100) : 0;
+    const varianceFromCeiling = roundRupee(range.max - actualSpent);
+
+    let status: SmartItemStatus = 'ON_TRACK';
+    if (item.bucket === 'SINKING') {
+      if (isDueThisMonth && actualSpent > 0) {
+        if (actualSpent > range.max) status = 'OVER_BUDGET';
+        else if (item.amountMode === 'RANGE' && actualSpent < range.max) status = 'SAVED_BUFFER';
+        else status = 'PAID';
+      } else if (isDueThisMonth) {
+        status = reserveSavedSoFar >= occurrenceTarget ? 'DUE_NOW' : 'UNDERFUNDED';
+      } else if (reserveSavedSoFar >= occurrenceTarget) {
+        status = 'READY';
+      } else {
+        status = 'RESERVING';
+      }
+    } else if (item.bucket === 'FIXED') {
+      if (actualSpent === 0) status = 'ON_TRACK';
+      else if (actualSpent > monthlyPlanned * 1.02) status = 'OVER_BUDGET';
+      else if (actualSpent >= monthlyPlanned * 0.95) status = 'PAID';
+      else status = 'ON_TRACK';
+    } else {
+      // VARIABLE
+      if (actualSpent > monthlyMax) status = 'OVER_BUDGET';
+      else if (actualSpent > monthlyPlanned) status = 'NEAR_LIMIT';
+      else if (percentUsed >= 85) status = 'NEAR_LIMIT';
+      else status = 'ON_TRACK';
+    }
+
+    return {
+      item,
+      categoryName: cat?.name,
+      categoryColor: cat?.color,
+      categoryIcon: cat?.icon,
+      occurrenceTarget,
+      occurrenceMin: roundRupee(range.min),
+      occurrenceMax: roundRupee(range.max),
+      monthlyPlanned,
+      monthlyMin,
+      monthlyMax,
+      actualSpent,
+      remaining,
+      percentUsed,
+      varianceFromCeiling,
+      isDueThisMonth,
+      monthsUntilDue: expectedRes.monthsUntilDue,
+      nextDueYM,
+      reserveSavedSoFar,
+      reserveShortfall,
+      status,
+      matchedTransactions: match.txs,
+    };
+  };
+
+  const fixedItems = items.filter((i) => i.bucket === 'FIXED').map(buildSnapshot);
+  const variableItems = items.filter((i) => i.bucket === 'VARIABLE').map(buildSnapshot);
+  const sinkingItems = items.filter((i) => i.bucket === 'SINKING').map(buildSnapshot);
+
+  // ── 4. Aggregate Monthly Totals ───────────────────────────────────────────
+  const fixedTotal = fixedItems.reduce((s, x) => s + x.monthlyPlanned, 0);
+  const variableTotal = variableItems.reduce((s, x) => s + x.monthlyPlanned, 0);
+  const variableMinTotal = variableItems.reduce((s, x) => s + x.monthlyMin, 0);
+  const variableMaxTotal = variableItems.reduce((s, x) => s + x.monthlyMax, 0);
+  const sinkingReserveTotal = sinkingItems.reduce((s, x) => s + x.monthlyPlanned, 0);
+  const sinkingReserveAvgTotal = sinkingItems.reduce(
+    (s, x) => s + getMonthlyReserve(x.item, 'AVERAGE'),
+    0,
+  );
+  const sinkingBillsDueThisMonth = sinkingItems
+    .filter((x) => x.isDueThisMonth)
+    .reduce((s, x) => s + x.occurrenceTarget, 0);
+
+  const monthlyPlannedOutflow = fixedTotal + variableTotal + sinkingReserveTotal;
+  const rawCashOutflowPlannedThisMonth =
+    fixedTotal + variableTotal + sinkingBillsDueThisMonth;
+
+  const actualFixedSpent = fixedItems.reduce((s, x) => s + x.actualSpent, 0);
+  const actualVariableSpent = variableItems.reduce((s, x) => s + x.actualSpent, 0);
+  const actualSinkingPaid = sinkingItems.reduce((s, x) => s + x.actualSpent, 0);
+  const totalActualExpenses = roundRupee(
+    actualFixedSpent + actualVariableSpent + actualSinkingPaid + unplannedAmount,
+  );
+
+  const projectedSurplusFull = roundRupee(expectedIncomeTotal - monthlyPlannedOutflow);
+  const projectedSurplusBaseOnly = roundRupee(
+    guaranteedIncomeTotal - monthlyPlannedOutflow,
+  );
+  const savingsRateFullPct =
+    expectedIncomeTotal > 0
+      ? Math.round((projectedSurplusFull / expectedIncomeTotal) * 1000) / 10
+      : 0;
+  const savingsRateBaseOnlyPct =
+    guaranteedIncomeTotal > 0
+      ? Math.round((projectedSurplusBaseOnly / guaranteedIncomeTotal) * 1000) / 10
+      : 0;
+  const fixedToGuaranteedPct =
+    guaranteedIncomeTotal > 0
+      ? Math.round((fixedTotal / guaranteedIncomeTotal) * 100)
+      : 0;
+
+  // Safe-to-spend remaining: protects Fixed + Sinking Reserves first!
+  const activeIncomeBase =
+    expectedIncomeTotal > 0
+      ? actualIncomeReceived >= guaranteedIncomeTotal
+        ? Math.max(actualIncomeReceived, expectedIncomeTotal)
+        : expectedIncomeTotal
+      : actualIncomeReceived;
+  const safeToSpendRemaining = roundRupee(
+    activeIncomeBase - fixedTotal - sinkingReserveTotal - actualVariableSpent - unplannedAmount,
+  );
+  const variableRemaining = roundRupee(variableTotal - actualVariableSpent);
+  const dailySafeVariableSpend =
+    daysRemaining > 0
+      ? roundRupee(Math.max(0, variableRemaining) / daysRemaining)
+      : Math.max(0, variableRemaining);
+  const liveNetCashflow = roundRupee(actualIncomeReceived - totalActualExpenses);
+  const isBaseIncomeSelfSufficient = guaranteedIncomeTotal >= monthlyPlannedOutflow;
+
+  // ── 5. 12-Month Cashflow & Spike Forecast ─────────────────────────────────
+  const forecast: SmartMonthForecast[] = [];
+  // Seed reserve pool with already-accumulated expected reserves prior to this month
+  // (plus user offsets) so the pool shows how sinking funds smooth every spike cleanly.
+  let runningPool = sinkingItems.reduce((sum, s) => {
+    const cadence = Math.max(1, Number(s.item.cadenceMonths) || 1);
+    const monthsUntil = s.monthsUntilDue;
+    const preSlices = Math.max(0, cadence - monthsUntil - 1);
+    const exactPre = preSlices * getExactMonthlyReserve(s.item, strategyOverride);
+    const offset = Math.max(0, Number(s.item.reserveBalanceOffset) || 0);
+    return sum + exactPre + offset;
+  }, 0);
+
+  for (let mOffset = 0; mOffset < 12; mOffset++) {
+    const ym = addMonthsToYearMonth(yearMonth, mOffset);
+    const dueBills = sinkingItems.filter((s) =>
+      isItemDueInMonth(s.item, ym, yearMonth),
+    );
+    const sinkingBillsDue = dueBills.reduce((s, b) => s + b.occurrenceTarget, 0);
+    const exactReserveAdd = sinkingItems.reduce(
+      (s, b) => s + getExactMonthlyReserve(b.item, strategyOverride),
+      0,
+    );
+    runningPool = runningPool + exactReserveAdd - sinkingBillsDue;
+
+    const totalCashOutflow = fixedTotal + variableTotal + sinkingBillsDue;
+    const smoothedOutflow = monthlyPlannedOutflow;
+    // Spike month = actual sinking bills due exceed the smoothed monthly reserve by >= 20%
+    const isSpikeMonth =
+      sinkingBillsDue > 0 &&
+      (dueBills.length >= 2 || sinkingBillsDue >= sinkingReserveTotal * 1.25);
+
+    forecast.push({
+      yearMonth: ym,
+      label: formatYearMonthLabel(ym, 'short'),
+      incomeExpected: expectedIncomeTotal,
+      guaranteedIncome: guaranteedIncomeTotal,
+      fixedOutflow: fixedTotal,
+      variableOutflow: variableTotal,
+      sinkingBillsDue,
+      sinkingReserveContribution: sinkingReserveTotal,
+      dueBillNames: dueBills.map((b) => b.item.name),
+      totalCashOutflow,
+      smoothedOutflow,
+      netCashflow: roundRupee(expectedIncomeTotal - totalCashOutflow),
+      netCashflowBaseOnly: roundRupee(guaranteedIncomeTotal - totalCashOutflow),
+      isSpikeMonth,
+      reservePoolBalance: roundRupee(runningPool),
+    });
+  }
+
+  const nextSpikeMonth =
+    forecast.slice(0, 6).find((m) => m.isSpikeMonth) ??
+    forecast.find((m) => m.isSpikeMonth) ??
+    null;
+
+  // ── 6. Smart Actionable Insights ──────────────────────────────────────────
+  const insights: SmartInsight[] = [];
+
+  // A. Guaranteed-income stress test
+  if (guaranteedIncomeTotal > 0) {
+    if (isBaseIncomeSelfSufficient) {
+      insights.push({
+        id: 'stress-safe',
+        severity: 'success',
+        category: 'STRESS_TEST',
+        title: 'Base salary covers 100% of your plan',
+        description: `Fixed bills take ${fixedToGuaranteedPct}% of your ₹${guaranteedIncomeTotal.toLocaleString('en-IN')} guaranteed income. Even if variable income drops to ₹0, you still keep ₹${projectedSurplusBaseOnly.toLocaleString('en-IN')}/mo.`,
+        metric: `+₹${projectedSurplusBaseOnly.toLocaleString('en-IN')}`,
+      });
+    } else {
+      const shortfall = Math.abs(projectedSurplusBaseOnly);
+      insights.push({
+        id: 'stress-risk',
+        severity: 'danger',
+        category: 'STRESS_TEST',
+        title: 'Plan relies on variable income',
+        description: `Your ₹${guaranteedIncomeTotal.toLocaleString('en-IN')} base income is ₹${shortfall.toLocaleString('en-IN')} short of monthly outflows. Build a 2–3 month buffer from your variable income.`,
+        metric: `-₹${shortfall.toLocaleString('en-IN')}`,
+      });
+    }
+  }
+
+  // B. Fixed EMI/commitment burden check
+  if (guaranteedIncomeTotal > 0 && fixedToGuaranteedPct > 65) {
+    insights.push({
+      id: 'fixed-heavy',
+      severity: 'warning',
+      category: 'STRESS_TEST',
+      title: `High fixed load (${fixedToGuaranteedPct}% of base)`,
+      description: `₹${fixedTotal.toLocaleString('en-IN')} goes to fixed commitments every month. Consider directing surplus or freelance income toward closing your highest-interest loan first.`,
+      metric: `${fixedToGuaranteedPct}%`,
+    });
+  }
+
+  // C. Spike month protection insight
+  if (nextSpikeMonth) {
+    const isNow = nextSpikeMonth.yearMonth === yearMonth;
+    const extraNeeded = Math.max(
+      0,
+      nextSpikeMonth.sinkingBillsDue - sinkingReserveTotal,
+    );
+    insights.push({
+      id: 'upcoming-spike',
+      severity: isNow ? 'warning' : 'info',
+      category: 'SPIKE',
+      title: isNow
+        ? `Peak bill month right now (${nextSpikeMonth.label})`
+        : `Upcoming bill spike in ${nextSpikeMonth.label}`,
+      description: `${nextSpikeMonth.dueBillNames.join(' + ')} due together (₹${nextSpikeMonth.sinkingBillsDue.toLocaleString('en-IN')}). Parking ₹${sinkingReserveTotal.toLocaleString('en-IN')}/mo smooths this ₹${extraNeeded.toLocaleString('en-IN')} spike automatically.`,
+      metric: `₹${nextSpikeMonth.sinkingBillsDue.toLocaleString('en-IN')}`,
+    });
+  }
+
+  // D. Variable range buffer savings (e.g. EB bill ₹3,600 vs ₹5,000 ceiling!)
+  for (const s of sinkingItems) {
+    if (s.status === 'SAVED_BUFFER' && s.varianceFromCeiling > 0) {
+      insights.push({
+        id: `buffer-${s.item.id}`,
+        severity: 'success',
+        category: 'VARIANCE',
+        title: `${s.item.name} came in under budget`,
+        description: `Paid ₹${s.actualSpent.toLocaleString('en-IN')} against your ₹${s.occurrenceMax.toLocaleString('en-IN')} ceiling — ₹${s.varianceFromCeiling.toLocaleString('en-IN')} buffer freed up!`,
+        metric: `+₹${s.varianceFromCeiling.toLocaleString('en-IN')}`,
+      });
+    } else if (s.status === 'OVER_BUDGET') {
+      insights.push({
+        id: `over-${s.item.id}`,
+        severity: 'danger',
+        category: 'VARIANCE',
+        title: `${s.item.name} exceeded planned ceiling`,
+        description: `Paid ₹${s.actualSpent.toLocaleString('en-IN')} vs ₹${s.occurrenceMax.toLocaleString('en-IN')} target (+₹${(s.actualSpent - s.occurrenceMax).toLocaleString('en-IN')}). Consider raising its range max.`,
+        metric: `-₹${(s.actualSpent - s.occurrenceMax).toLocaleString('en-IN')}`,
+      });
+    }
+  }
+
+  // E. Dynamic essential pacing warnings
+  for (const v of variableItems) {
+    if (v.status === 'OVER_BUDGET') {
+      insights.push({
+        id: `var-over-${v.item.id}`,
+        severity: 'danger',
+        category: 'PACING',
+        title: `${v.item.name} is over target`,
+        description: `Spent ₹${v.actualSpent.toLocaleString('en-IN')} of ₹${v.monthlyPlanned.toLocaleString('en-IN')} (${v.percentUsed}%).`,
+        metric: `${v.percentUsed}%`,
+      });
+    } else if (v.actualSpent > 0 && expectedPacePct > 0 && v.percentUsed > expectedPacePct + 20 && daysRemaining > 3) {
+      insights.push({
+        id: `var-pace-${v.item.id}`,
+        severity: 'warning',
+        category: 'PACING',
+        title: `${v.item.name} spending is running fast`,
+        description: `Used ${v.percentUsed}% of monthly target with ${daysRemaining} days left (expected ~${expectedPacePct}%). ₹${Math.max(0, v.remaining).toLocaleString('en-IN')} left.`,
+        metric: `${v.percentUsed}%`,
+      });
+    }
+  }
+
+  // F. Variable income status
+  const pendingVariable = incomeStatuses.filter(
+    (x) => !x.source.isGuaranteed && x.status === 'PENDING' && x.monthlyExpected > 0,
+  );
+  if (pendingVariable.length > 0 && expectedIncomeTotal > 0) {
+    const pendingSum = pendingVariable.reduce((s, x) => s + x.monthlyExpected, 0);
+    insights.push({
+      id: 'variable-pending',
+      severity: 'info',
+      category: 'INCOME',
+      title: `₹${pendingSum.toLocaleString('en-IN')} variable income pending`,
+      description: `${pendingVariable.map((x) => x.source.name).join(', ')} hasn't landed yet. ${
+        isBaseIncomeSelfSufficient
+          ? 'All fixed bills and reserves stay safe without it.'
+          : 'Hold discretionary spend until it arrives.'
+      }`,
+    });
+  }
+
+  // G. Savings potential callout
+  const targetPct = budget.smartSettings?.savingsTargetPercent ?? 20;
+  if (projectedSurplusFull > 0 && expectedIncomeTotal > 0) {
+    insights.push({
+      id: 'savings-target',
+      severity: savingsRateFullPct >= targetPct ? 'success' : 'warning',
+      category: 'SAVINGS',
+      title: `${savingsRateFullPct}% projected savings rate`,
+      description:
+        savingsRateFullPct >= targetPct
+          ? `Exceeds your ${targetPct}% target! Consider automating ₹${projectedSurplusFull.toLocaleString('en-IN')}/mo toward investments or loan prepayment.`
+          : `Below your ${targetPct}% target by ₹${Math.max(0, roundRupee((expectedIncomeTotal * targetPct) / 100 - projectedSurplusFull)).toLocaleString('en-IN')}/mo.`,
+      metric: `₹${projectedSurplusFull.toLocaleString('en-IN')}`,
+    });
+  }
+
+  // H. Unplanned spend alert
+  if (unplannedAmount > 0) {
+    insights.push({
+      id: 'unplanned-spend',
+      severity: unplannedAmount > variableTotal * 0.5 ? 'warning' : 'info',
+      category: 'UNPLANNED',
+      title: `₹${roundRupee(unplannedAmount).toLocaleString('en-IN')} unplanned spending`,
+      description: `${unplannedTxs.length} transaction${unplannedTxs.length === 1 ? '' : 's'} didn't match any smart budget item. Link categories or keywords to track automatically.`,
+      metric: `₹${roundRupee(unplannedAmount).toLocaleString('en-IN')}`,
+    });
+  }
+
+  return {
+    periodStart,
+    periodEnd,
+    yearMonth,
+    daysInMonth,
+    daysElapsed,
+    daysRemaining,
+    expectedPacePct,
+    incomeStatuses,
+    expectedIncomeTotal,
+    guaranteedIncomeTotal,
+    variableIncomeTotal,
+    actualIncomeReceived,
+    unmatchedIncomeTotal: roundRupee(unmatchedIncomeTotal),
+    fixedItems,
+    variableItems,
+    sinkingItems,
+    fixedTotal,
+    variableTotal,
+    variableMinTotal,
+    variableMaxTotal,
+    sinkingReserveTotal,
+    sinkingReserveAvgTotal,
+    sinkingBillsDueThisMonth,
+    monthlyPlannedOutflow,
+    rawCashOutflowPlannedThisMonth,
+    actualFixedSpent,
+    actualVariableSpent,
+    actualSinkingPaid,
+    unplannedExpenses: {
+      amount: roundRupee(unplannedAmount),
+      transactions: unplannedTxs,
+    },
+    totalActualExpenses,
+    projectedSurplusFull,
+    projectedSurplusBaseOnly,
+    savingsRateFullPct,
+    savingsRateBaseOnlyPct,
+    fixedToGuaranteedPct,
+    safeToSpendRemaining,
+    variableRemaining,
+    dailySafeVariableSpend,
+    liveNetCashflow,
+    isBaseIncomeSelfSufficient,
+    nextSpikeMonth,
+    insights,
+    forecast,
+  };
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// WHAT-IF SIMULATOR
+// ─────────────────────────────────────────────────────────────────────────────
+
+export interface WhatIfParams {
+  /** Multiplier for variable income (0 = freelance drops to 0, 1 = 100%, 1.5 = +50%) */
+  variableIncomeFactor: number;
+  /** Multiplier for dynamic monthly essentials (1 = planned, 1.25 = +25% inflation) */
+  variableExpenseFactor: number;
+  /** Override strategy for range-based bills like EB */
+  rangeStrategy: SmartRangeStrategy;
+  /** Extra monthly loan prepayment or SIP simulated out of surplus */
+  extraMonthlyGoal?: number;
+}
+
+export interface WhatIfResult {
+  income: number;
+  fixed: number;
+  variable: number;
+  sinkingReserve: number;
+  totalOutflow: number;
+  surplus: number;
+  savingsRatePct: number;
+  isSafe: boolean;
+  deltaFromBaseline: number;
+  afterGoalLeftover: number;
+}
+
+export function simulateSmartBudget(
+  budget: Budget,
+  params: WhatIfParams,
+): WhatIfResult {
+  const incomeSources = budget.smartIncomeSources ?? [];
+  const items = budget.smartItems ?? [];
+
+  const guaranteed = incomeSources
+    .filter((s) => s.isGuaranteed)
+    .reduce((s, x) => s + getIncomeMonthlyEquivalent(x), 0);
+  const variableInc = incomeSources
+    .filter((s) => !s.isGuaranteed)
+    .reduce((s, x) => s + getIncomeMonthlyEquivalent(x), 0);
+  const simulatedIncome = roundRupee(
+    guaranteed + variableInc * Math.max(0, params.variableIncomeFactor),
+  );
+  const baseIncome = guaranteed + variableInc;
+
+  const fixed = items
+    .filter((i) => i.bucket === 'FIXED')
+    .reduce((s, i) => s + getMonthlyReserve(i, params.rangeStrategy), 0);
+  const variableBase = items
+    .filter((i) => i.bucket === 'VARIABLE')
+    .reduce((s, i) => s + getMonthlyReserve(i, params.rangeStrategy), 0);
+  const variable = roundRupee(
+    variableBase * Math.max(0, params.variableExpenseFactor),
+  );
+  const sinkingReserve = items
+    .filter((i) => i.bucket === 'SINKING')
+    .reduce((s, i) => s + getMonthlyReserve(i, params.rangeStrategy), 0);
+
+  const baselineOutflow = items.reduce((s, i) => s + getMonthlyReserve(i), 0);
+  const baselineSurplus = baseIncome - baselineOutflow;
+
+  const totalOutflow = fixed + variable + sinkingReserve;
+  const surplus = simulatedIncome - totalOutflow;
+  const savingsRatePct =
+    simulatedIncome > 0 ? Math.round((surplus / simulatedIncome) * 1000) / 10 : 0;
+  const afterGoalLeftover = surplus - Math.max(0, roundRupee(params.extraMonthlyGoal ?? 0));
+
+  return {
+    income: simulatedIncome,
+    fixed,
+    variable,
+    sinkingReserve,
+    totalOutflow,
+    surplus,
+    savingsRatePct,
+    isSafe: surplus >= 0,
+    deltaFromBaseline: roundRupee(surplus - baselineSurplus),
+    afterGoalLeftover,
+  };
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// CATEGORY AUTO-MATCH & SYNC HELPERS
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Finds the best existing category (and optional sub-category) matching a smart item's
+ * name or keywords so templates seamlessly link to the user's real categories.
+ */
+export function autoMatchCategoryForItem(
+  name: string,
+  keywords: string[],
+  categories: Category[],
+  type: 'EXPENSE' | 'INCOME' = 'EXPENSE',
+): { categoryId?: string; subCategoryId?: string } {
+  const pool = categories.filter(
+    (c) => c.isActive !== false && (!c.type || c.type === type),
+  );
+  const searchTokens = [name, ...keywords].map(normalizeText).filter((t) => t.length >= 2);
+
+  // 1. Sub-category match first (more specific!)
+  for (const cat of pool) {
+    for (const sub of cat.subCategories || []) {
+      const subName = normalizeText(sub.name);
+      if (subName && searchTokens.some((tok) => tok === subName || tok.includes(subName) || subName.includes(tok))) {
+        return { categoryId: cat.id, subCategoryId: sub.id };
+      }
+    }
+  }
+  // 2. Category name match
+  for (const cat of pool) {
+    const catName = normalizeText(cat.name);
+    if (catName && searchTokens.some((tok) => tok === catName || tok.includes(catName) || catName.includes(tok))) {
+      return { categoryId: cat.id };
+    }
+  }
+  return {};
+}
+
+/**
+ * Computes the synced `totalBudget` scalar (monthly smoothed outflow) so existing
+ * summary widgets and reports show accurate numbers for SMART budgets.
+ * Intentionally returns an empty `budgetLimitConfig` so legacy `calculateBudgetSpent`
+ * counts all household expenses rather than dropping keyword-matched items.
+ */
+export function syncSmartBudgetTotals(
+  items: SmartBudgetItem[],
+): { totalBudget: number } {
+  const totalBudget = items.reduce((s, item) => s + getMonthlyReserve(item), 0);
+  return { totalBudget: roundRupee(totalBudget) };
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// BUILT-IN SMART TEMPLATES
+// ─────────────────────────────────────────────────────────────────────────────
+
+export interface SmartBudgetTemplate {
+  id: 'salaried-freelance-household' | 'salaried-starter' | 'blank';
+  name: string;
+  subtitle: string;
+  incomeSources: SmartIncomeSource[];
+  items: SmartBudgetItem[];
+  settings: SmartBudgetSettings;
+}
+
+const nextYmOffset = (offset: number, refDate: Date = new Date()): string =>
+  addMonthsToYearMonth(toYearMonth(refDate), offset);
+
+export function buildSmartTemplates(
+  categories: Category[] = [],
+  refDate: Date = new Date(),
+): SmartBudgetTemplate[] {
+  const attachCat = (
+    name: string,
+    keywords: string[],
+    type: 'EXPENSE' | 'INCOME' = 'EXPENSE',
+  ) => autoMatchCategoryForItem(name, keywords, categories, type);
+
+  return [
+    {
+      id: 'salaried-freelance-household',
+      name: 'Salary + Freelance & Periodic Bills',
+      subtitle: '₹1L job + ₹30k freelance, EMIs, rent, dynamic groceries, bi-monthly EB (₹3k–₹5k) & quarterly LIC (₹11k).',
+      incomeSources: [
+        {
+          id: 'inc-salary',
+          name: 'Full-Time Job Salary',
+          expectedAmount: 100000,
+          isGuaranteed: true,
+          frequency: 'MONTHLY',
+          creditDay: 1,
+          matchKeywords: ['salary', 'payroll', 'ctc'],
+          ...attachCat('Salary', ['salary', 'payroll'], 'INCOME'),
+        },
+        {
+          id: 'inc-freelance',
+          name: 'Freelance Income',
+          expectedAmount: 30000,
+          minAmount: 0,
+          maxAmount: 45000,
+          isGuaranteed: false,
+          frequency: 'MONTHLY',
+          matchKeywords: ['freelance', 'client', 'consulting', 'project'],
+          ...attachCat('Freelance', ['freelance', 'side'], 'INCOME'),
+        },
+      ],
+      items: [
+        // Fixed Monthly (₹63,000)
+        {
+          id: 'fix-home-loan',
+          name: 'Home Loan EMI',
+          bucket: 'FIXED',
+          amountMode: 'EXACT',
+          amount: 30000,
+          cadenceMonths: 1,
+          dueDay: 5,
+          isEssential: true,
+          matchKeywords: ['home loan', 'housing loan', 'mortgage'],
+          ...attachCat('Home Loan', ['home loan', 'emi', 'loan']),
+        },
+        {
+          id: 'fix-personal-loan',
+          name: 'Personal Loan EMI',
+          bucket: 'FIXED',
+          amountMode: 'EXACT',
+          amount: 16000,
+          cadenceMonths: 1,
+          dueDay: 10,
+          isEssential: true,
+          matchKeywords: ['personal loan'],
+          ...attachCat('Personal Loan', ['personal loan', 'emi']),
+        },
+        {
+          id: 'fix-rent',
+          name: 'House Rent',
+          bucket: 'FIXED',
+          amountMode: 'EXACT',
+          amount: 16000,
+          cadenceMonths: 1,
+          dueDay: 1,
+          isEssential: true,
+          matchKeywords: ['rent', 'landlord'],
+          ...attachCat('Rent', ['rent', 'housing']),
+        },
+        {
+          id: 'fix-internet',
+          name: 'Internet / Broadband',
+          bucket: 'FIXED',
+          amountMode: 'EXACT',
+          amount: 1000,
+          cadenceMonths: 1,
+          dueDay: 15,
+          isEssential: true,
+          matchKeywords: ['internet', 'broadband', 'wifi', 'fiber', 'airtel', 'jio'],
+          ...attachCat('Internet', ['internet', 'broadband', 'wifi', 'bill']),
+        },
+        // Dynamic Monthly Essentials (₹8,000)
+        {
+          id: 'var-petrol',
+          name: 'Petrol / Fuel',
+          bucket: 'VARIABLE',
+          amountMode: 'EXACT',
+          amount: 2000,
+          cadenceMonths: 1,
+          isEssential: true,
+          matchKeywords: ['petrol', 'fuel', 'diesel', 'shell', 'hpcl', 'bpcl', 'iocl'],
+          ...attachCat('Petrol', ['petrol', 'fuel', 'transport']),
+        },
+        {
+          id: 'var-vegetables',
+          name: 'Vegetables',
+          bucket: 'VARIABLE',
+          amountMode: 'RANGE',
+          amount: 2000,
+          minAmount: 1500,
+          maxAmount: 2500,
+          rangeStrategy: 'AVERAGE',
+          cadenceMonths: 1,
+          isEssential: true,
+          matchKeywords: ['veg', 'vegetable', 'tomato', 'onion', 'greens', 'mandi'],
+          ...attachCat('Vegetables', ['vegetable', 'veg', 'grocer']),
+        },
+        {
+          id: 'var-fruits',
+          name: 'Fruits',
+          bucket: 'VARIABLE',
+          amountMode: 'RANGE',
+          amount: 2000,
+          minAmount: 1500,
+          maxAmount: 2500,
+          rangeStrategy: 'AVERAGE',
+          cadenceMonths: 1,
+          isEssential: true,
+          matchKeywords: ['fruit', 'apple', 'banana', 'orange', 'mango', 'grape'],
+          ...attachCat('Fruits', ['fruit', 'grocer']),
+        },
+        {
+          id: 'var-nonveg',
+          name: 'Non-Veg (Chicken & Egg)',
+          bucket: 'VARIABLE',
+          amountMode: 'RANGE',
+          amount: 2000,
+          minAmount: 1500,
+          maxAmount: 2500,
+          rangeStrategy: 'AVERAGE',
+          cadenceMonths: 1,
+          isEssential: true,
+          matchKeywords: ['chicken', 'egg', 'meat', 'mutton', 'fish', 'non veg', 'nonveg', 'poultry'],
+          ...attachCat('Non-Veg', ['non veg', 'meat', 'chicken', 'egg', 'food']),
+        },
+        // Periodic Sinking Funds (₹6,167/mo conservative)
+        {
+          id: 'sink-eb',
+          name: 'EB Electricity Bill',
+          bucket: 'SINKING',
+          amountMode: 'RANGE',
+          amount: 5000,
+          minAmount: 3000,
+          maxAmount: 5000,
+          rangeStrategy: 'CONSERVATIVE',
+          cadenceMonths: 2,
+          nextDueMonth: nextYmOffset(1, refDate),
+          dueDay: 15,
+          isEssential: true,
+          matchKeywords: ['eb', 'electricity', 'tneb', 'bescom', 'power bill', 'current bill'],
+          notes: 'Dynamic bi-monthly bill (₹3k–₹5k). Planning at ₹5k ceiling frees buffer when lower.',
+          ...attachCat('Electricity', ['electricity', 'eb', 'power', 'utilities']),
+        },
+        {
+          id: 'sink-lic',
+          name: 'LIC Fixed Plan',
+          bucket: 'SINKING',
+          amountMode: 'EXACT',
+          amount: 11000,
+          cadenceMonths: 3,
+          nextDueMonth: nextYmOffset(2, refDate),
+          dueDay: 20,
+          isEssential: true,
+          matchKeywords: ['lic', 'insurance', 'premium'],
+          notes: 'Quarterly fixed payment — auto-reserves ₹3,667 every month.',
+          ...attachCat('LIC', ['lic', 'insurance']),
+        },
+      ],
+      settings: {
+        savingsTargetPercent: 25,
+        stressTestGuaranteedOnly: true,
+      },
+    },
+    {
+      id: 'salaried-starter',
+      name: 'Simple Salaried + Periodic Bills',
+      subtitle: 'Single fixed salary, rent, groceries, utilities & annual/quarterly sinking funds.',
+      incomeSources: [
+        {
+          id: 'inc-main',
+          name: 'Monthly Salary',
+          expectedAmount: 75000,
+          isGuaranteed: true,
+          frequency: 'MONTHLY',
+          creditDay: 1,
+          matchKeywords: ['salary'],
+          ...attachCat('Salary', ['salary'], 'INCOME'),
+        },
+      ],
+      items: [
+        {
+          id: 'fix-rent',
+          name: 'House Rent',
+          bucket: 'FIXED',
+          amountMode: 'EXACT',
+          amount: 15000,
+          cadenceMonths: 1,
+          dueDay: 1,
+          isEssential: true,
+          matchKeywords: ['rent'],
+          ...attachCat('Rent', ['rent']),
+        },
+        {
+          id: 'var-groceries',
+          name: 'Groceries',
+          bucket: 'VARIABLE',
+          amountMode: 'RANGE',
+          amount: 8000,
+          minAmount: 6500,
+          maxAmount: 9500,
+          rangeStrategy: 'AVERAGE',
+          cadenceMonths: 1,
+          isEssential: true,
+          matchKeywords: ['grocery', 'groceries', 'supermarket'],
+          ...attachCat('Groceries', ['grocer']),
+        },
+        {
+          id: 'sink-insurance',
+          name: 'Insurance / LIC',
+          bucket: 'SINKING',
+          amountMode: 'EXACT',
+          amount: 12000,
+          cadenceMonths: 6,
+          nextDueMonth: nextYmOffset(3, refDate),
+          isEssential: true,
+          matchKeywords: ['insurance', 'lic'],
+          ...attachCat('Insurance', ['insurance', 'lic']),
+        },
+      ],
+      settings: {
+        savingsTargetPercent: 20,
+        stressTestGuaranteedOnly: true,
+      },
+    },
+    {
+      id: 'blank',
+      name: 'Start From Scratch',
+      subtitle: 'Add your own income streams, fixed bills, dynamic limits & sinking funds.',
+      incomeSources: [
+        {
+          id: 'inc-1',
+          name: 'Primary Income',
+          expectedAmount: 0,
+          isGuaranteed: true,
+          frequency: 'MONTHLY',
+          matchKeywords: ['salary'],
+        },
+      ],
+      items: [],
+      settings: {
+        savingsTargetPercent: 20,
+        stressTestGuaranteedOnly: true,
+      },
+    },
+  ];
+}

@@ -1,0 +1,218 @@
+import { describe, expect, it } from 'vitest';
+import type { Budget, Category, Transaction } from './db-types';
+import {
+  addMonthsToYearMonth,
+  buildSmartTemplates,
+  calculateSmartBudgetSnapshot,
+  getEffectiveOccurrenceAmount,
+  getExpectedReserveBalance,
+  getIncomeMonthlyEquivalent,
+  getMonthlyReserve,
+  isItemDueInMonth,
+  simulateSmartBudget,
+  syncSmartBudgetTotals,
+} from './smart-budget-engine';
+
+const sampleCategories: Category[] = [
+  {
+    id: 'cat-groceries',
+    name: 'Groceries',
+    type: 'EXPENSE',
+    householdId: 'h1',
+    subCategories: [
+      { id: 'sub-veg', name: 'Vegetables' },
+      { id: 'sub-fruits', name: 'Fruits' },
+      { id: 'sub-nonveg', name: 'Non-Veg' },
+    ],
+  },
+  { id: 'cat-utilities', name: 'Utilities', type: 'EXPENSE', householdId: 'h1' },
+  { id: 'cat-insurance', name: 'Insurance', type: 'EXPENSE', householdId: 'h1' },
+  { id: 'cat-salary', name: 'Salary', type: 'INCOME', householdId: 'h1' },
+];
+
+const createUserScenarioBudget = (refDate = new Date('2026-12-15')): Budget => {
+  const tpl = buildSmartTemplates(sampleCategories, refDate).find(
+    (t) => t.id === 'salaried-freelance-household',
+  )!;
+  return {
+    id: 'b-smart-1',
+    name: 'My Smart Household Plan',
+    budgetMode: 'RECURRING',
+    budgetStrategy: 'SMART',
+    status: 'ACTIVE',
+    householdId: 'h1',
+    smartIncomeSources: tpl.incomeSources,
+    smartItems: tpl.items,
+    smartSettings: tpl.settings,
+    ...syncSmartBudgetTotals(tpl.items),
+  };
+};
+
+describe('smart-budget-engine', () => {
+  it('computes exact monthly reserves for user scenario (conservative default)', () => {
+    const budget = createUserScenarioBudget(new Date('2026-12-15'));
+    const eb = budget.smartItems!.find((i) => i.id === 'sink-eb')!;
+    const lic = budget.smartItems!.find((i) => i.id === 'sink-lic')!;
+
+    expect(getEffectiveOccurrenceAmount(eb)).toBe(5000);
+    expect(getEffectiveOccurrenceAmount(eb, 'AVERAGE')).toBe(4000);
+    expect(getEffectiveOccurrenceAmount(eb, 'MINIMUM')).toBe(3000);
+
+    expect(getMonthlyReserve(eb)).toBe(2500);
+    expect(getMonthlyReserve(eb, 'AVERAGE')).toBe(2000);
+    expect(getMonthlyReserve(lic)).toBe(3667);
+    expect(getIncomeMonthlyEquivalent(budget.smartIncomeSources![0])).toBe(100000);
+  });
+
+  it('produces exact surplus, stress-test and safe-to-spend snapshot for user scenario', () => {
+    const refDate = new Date('2026-12-15');
+    const budget = createUserScenarioBudget(refDate);
+    const snap = calculateSmartBudgetSnapshot(budget, [], sampleCategories, refDate);
+
+    // Income
+    expect(snap.expectedIncomeTotal).toBe(130000);
+    expect(snap.guaranteedIncomeTotal).toBe(100000);
+    expect(snap.variableIncomeTotal).toBe(30000);
+
+    // Buckets
+    expect(snap.fixedTotal).toBe(63000); // 30k + 16k + 16k + 1k
+    expect(snap.variableTotal).toBe(8000); // 2k + 2k + 2k + 2k
+    expect(snap.sinkingReserveTotal).toBe(6167); // 2500 + 3667
+    expect(snap.monthlyPlannedOutflow).toBe(77167);
+
+    // Surplus
+    expect(snap.projectedSurplusFull).toBe(52833);
+    expect(snap.projectedSurplusBaseOnly).toBe(22833);
+    expect(snap.isBaseIncomeSelfSufficient).toBe(true);
+    expect(snap.fixedToGuaranteedPct).toBe(63);
+  });
+
+  it('handles periodic due dates across year boundaries and detects overlapping spike months', () => {
+    const refDate = new Date('2026-12-15');
+    const budget = createUserScenarioBudget(refDate);
+
+    // EB next due in 2027-01 (every 2 months: Jan, Mar, May, Jul...)
+    const eb = budget.smartItems!.find((i) => i.id === 'sink-eb')!;
+    expect(isItemDueInMonth(eb, '2027-01')).toBe(true);
+    expect(isItemDueInMonth(eb, '2027-02')).toBe(false);
+    expect(isItemDueInMonth(eb, '2027-03')).toBe(true);
+
+    // LIC next due in 2027-02 (every 3 months: Feb, May, Aug, Nov)
+    const lic = budget.smartItems!.find((i) => i.id === 'sink-lic')!;
+    expect(isItemDueInMonth(lic, '2027-02')).toBe(true);
+    expect(isItemDueInMonth(lic, '2027-05')).toBe(true);
+
+    // May 2027 should be a spike month with BOTH EB (₹5,000) + LIC (₹11,000) = ₹16,000!
+    const snap = calculateSmartBudgetSnapshot(budget, [], sampleCategories, refDate);
+    const may2027 = snap.forecast.find((m) => m.yearMonth === '2027-05');
+    expect(may2027).toBeDefined();
+    expect(may2027!.sinkingBillsDue).toBe(16000);
+    expect(may2027!.isSpikeMonth).toBe(true);
+    expect(may2027!.totalCashOutflow).toBe(87000); // 63k + 8k + 16k
+    expect(may2027!.dueBillNames).toContain('EB Electricity Bill');
+    expect(may2027!.dueBillNames).toContain('LIC Fixed Plan');
+
+    // Reserve pool stays >= 0 across the entire 12-month horizon
+    expect(snap.forecast.every((m) => m.reservePoolBalance >= -1)).toBe(true);
+  });
+
+  it('matches split grocery transactions and reports EB buffer savings accurately', () => {
+    const refDate = new Date('2027-01-15'); // EB due month!
+    const budget = createUserScenarioBudget(new Date('2026-12-15'));
+
+    const txs: Transaction[] = [
+      {
+        id: 'tx-sal',
+        amount: 100000,
+        type: 'INCOME',
+        description: 'Monthly Salary Credit',
+        date: '2027-01-01T10:00:00Z',
+        accountId: 'acc1',
+        householdId: 'h1',
+        categoryId: 'cat-salary',
+      },
+      {
+        id: 'tx-supermarket',
+        amount: 4500,
+        type: 'EXPENSE',
+        description: 'Supermarket Run',
+        date: '2027-01-05T10:00:00Z',
+        accountId: 'acc1',
+        householdId: 'h1',
+        isSplit: true,
+        splits: [
+          { id: 's1', amount: 1500, categoryId: 'cat-groceries', subCategoryId: 'sub-veg', note: 'tomato onion' },
+          { id: 's2', amount: 1200, categoryId: 'cat-groceries', subCategoryId: 'sub-fruits', note: 'apples' },
+          { id: 's3', amount: 1800, categoryId: 'cat-groceries', subCategoryId: 'sub-nonveg', note: 'chicken egg' },
+        ],
+      },
+      {
+        id: 'tx-eb',
+        amount: 3600,
+        type: 'EXPENSE',
+        description: 'TNEB Electricity Bill',
+        date: '2027-01-10T10:00:00Z',
+        accountId: 'acc1',
+        householdId: 'h1',
+        categoryId: 'cat-utilities',
+      },
+    ];
+
+    const snap = calculateSmartBudgetSnapshot(budget, txs, sampleCategories, refDate);
+
+    expect(snap.actualIncomeReceived).toBe(100000);
+    expect(snap.variableItems.find((x) => x.item.id === 'var-vegetables')?.actualSpent).toBe(1500);
+    expect(snap.variableItems.find((x) => x.item.id === 'var-fruits')?.actualSpent).toBe(1200);
+    expect(snap.variableItems.find((x) => x.item.id === 'var-nonveg')?.actualSpent).toBe(1800);
+
+    const ebSnap = snap.sinkingItems.find((x) => x.item.id === 'sink-eb')!;
+    expect(ebSnap.isDueThisMonth).toBe(true);
+    expect(ebSnap.actualSpent).toBe(3600);
+    expect(ebSnap.status).toBe('SAVED_BUFFER');
+    expect(ebSnap.varianceFromCeiling).toBe(1400); // 5000 - 3600 buffer saved!
+    expect(snap.unplannedExpenses.amount).toBe(0);
+    expect(snap.insights.some((i) => i.id === 'buffer-sink-eb')).toBe(true);
+  });
+
+  it('computes expected sinking reserve balance accurately mid-cycle', () => {
+    const lic = {
+      id: 'lic',
+      name: 'LIC',
+      bucket: 'SINKING' as const,
+      amountMode: 'EXACT' as const,
+      amount: 11000,
+      cadenceMonths: 3 as const,
+      nextDueMonth: '2027-03',
+    };
+
+    expect(getExpectedReserveBalance(lic, '2027-01').expectedSaved).toBe(3667);
+    expect(getExpectedReserveBalance(lic, '2027-02').expectedSaved).toBe(7333);
+    expect(getExpectedReserveBalance(lic, '2027-03').expectedSaved).toBe(11000);
+  });
+
+  it('runs interactive What-If simulation accurately', () => {
+    const budget = createUserScenarioBudget(new Date('2026-12-15'));
+
+    // What if freelance drops to ₹0, groceries +25%, EB uses AVERAGE?
+    const res = simulateSmartBudget(budget, {
+      variableIncomeFactor: 0,
+      variableExpenseFactor: 1.25,
+      rangeStrategy: 'AVERAGE',
+      extraMonthlyGoal: 15000,
+    });
+
+    expect(res.income).toBe(100000);
+    expect(res.fixed).toBe(63000);
+    expect(res.variable).toBe(10000); // 8000 * 1.25
+    expect(res.sinkingReserve).toBe(5667); // EB avg 2000 + LIC 3667
+    expect(res.surplus).toBe(21333);
+    expect(res.isSafe).toBe(true);
+    expect(res.afterGoalLeftover).toBe(6333);
+  });
+
+  it('handles addMonthsToYearMonth cleanly across year boundaries', () => {
+    expect(addMonthsToYearMonth('2026-12', 1)).toBe('2027-01');
+    expect(addMonthsToYearMonth('2026-12', 3)).toBe('2027-03');
+    expect(addMonthsToYearMonth('2027-01', -1)).toBe('2026-12');
+  });
+});

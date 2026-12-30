@@ -12,7 +12,7 @@ import { getSplitPieces } from '@/lib/split-utils';
 import { 
     ArrowLeft, PieChart, TrendingUp, AlertCircle, 
     Calendar, Wallet, CheckCircle2, AlertTriangle, ArrowUpRight,
-    ChevronLeft, ChevronRight, Edit2, Layers
+    ChevronLeft, ChevronRight, Edit2, Layers, Sparkles
 } from 'lucide-react';
 import { motion } from 'framer-motion';
 import { 
@@ -22,6 +22,7 @@ import {
 import { Transaction, Budget, Category, Account, CreditCard, BudgetCategoryLimit } from '@/lib/db-types';
 import PieChartDetailsList from '@/components/dashboard/PieChartDetailsList';
 import EnvelopeView from '@/components/EnvelopeView';
+import SmartBudgetDashboard from '@/components/smart-budget/SmartBudgetDashboard';
 import { useHouseholdSettings } from '@/hooks/useLocalData';
 
 export default function BudgetDetailPage() {
@@ -48,6 +49,7 @@ export default function BudgetDetailPage() {
       events.on(EVENTS.TRANSACTIONS_CHANGED, fetchInitialData),
       events.on(EVENTS.ACCOUNTS_CHANGED, fetchInitialData),
       events.on(EVENTS.CREDIT_CARDS_CHANGED, fetchInitialData),
+      events.on(EVENTS.BUDGETS_CHANGED, fetchInitialData),
       events.on(EVENTS.SETTINGS_CHANGED, fetchInitialData),
     ];
     return () => unsubs.forEach(fn => fn());
@@ -271,6 +273,13 @@ export default function BudgetDetailPage() {
     (settings?.salaryCycle?.cycleType === 'SALARY') &&
     (budget?.budgetMode === 'RECURRING' || !budget?.budgetMode);
 
+  const isSmart = budget?.budgetStrategy === 'SMART';
+  const editUrl = budget
+    ? isSmart
+      ? `/budgets/smart?id=${budget.id}`
+      : `/budgets/edit/${budget.id}`
+    : '/budgets';
+
   const isRecurring = budget?.budgetMode === 'RECURRING' || !budget?.budgetMode; 
   
   // if (loading || !budget || !analytics) return ... (Removed blocking loader)
@@ -310,7 +319,7 @@ export default function BudgetDetailPage() {
                         <h1 className="text-3xl font-bold flex items-center gap-3">
                             {budget.name}
                             <button 
-                                onClick={() => router.push(`/budgets/edit/${budget.id}`)}
+                                onClick={() => router.push(editUrl)}
                                 className="p-1.5 bg-white/10 hover:bg-white/10 rounded-lg text-gray-400 hover:text-white transition-colors"
                             >
                                 <Edit2 className="h-4 w-4" />
@@ -318,8 +327,17 @@ export default function BudgetDetailPage() {
                         </h1>
                      )}
                     <div className="flex items-center gap-2 text-gray-400 text-sm">
-                        <Calendar className="h-4 w-4" />
-                        <span>{isRecurring ? 'Recurring Budget Plan' : 'Event Budget Plan'}</span>
+                        {isSmart ? (
+                            <>
+                                <Sparkles className="h-4 w-4 text-purple-400" />
+                                <span className="text-purple-300 font-medium">Smart Budget Engine</span>
+                            </>
+                        ) : (
+                            <>
+                                <Calendar className="h-4 w-4" />
+                                <span>{isRecurring ? 'Recurring Budget Plan' : 'Event Budget Plan'}</span>
+                            </>
+                        )}
                     </div>
                 </div>
             </div>
@@ -363,11 +381,11 @@ export default function BudgetDetailPage() {
         {/* Mobile Actions */}
         <div className="grid grid-cols-2 gap-3 mb-6 md:hidden">
             <button 
-                  onClick={() => budget && router.push(`/budgets/edit/${budget.id}`)}
+                  onClick={() => budget && router.push(editUrl)}
                   disabled={loading || !budget}
                   className="py-3 bg-[#1c1c1e] border border-white/10 text-white rounded-2xl font-medium flex items-center justify-center gap-2 text-sm disabled:opacity-50"
             >
-                <Edit2 className="h-4 w-4" /> Edit Budget
+                <Edit2 className="h-4 w-4" /> {isSmart ? 'Configure Plan' : 'Edit Budget'}
             </button>
              {isRecurring && (
                 <div className="flex items-center justify-between bg-[#1c1c1e] rounded-2xl p-1 border border-white/10 px-2">
@@ -384,8 +402,20 @@ export default function BudgetDetailPage() {
             )}
         </div>
 
+        {/* ── Smart Budget Engine View ──────────────────────────────────── */}
+        {isSmart && budget && !loading && (
+            <SmartBudgetDashboard
+                budget={budget}
+                transactions={allTransactions}
+                categories={categories}
+                viewDate={viewDate}
+                settings={settings}
+                onEdit={() => router.push(editUrl)}
+            />
+        )}
+
         {/* ── Tab bar (only when envelope strategy is enabled) ───────────────────────── */}
-        {budget?.budgetStrategy === 'ENVELOPE' && !loading && (
+        {!isSmart && budget?.budgetStrategy === 'ENVELOPE' && !loading && (
             <div className="flex gap-1 mb-6 bg-[#1c1c1e] border border-white/5 rounded-2xl p-1">
                 <button
                     onClick={() => setActiveTab('analytics')}
@@ -413,7 +443,7 @@ export default function BudgetDetailPage() {
         )}
 
         {/* ── Envelope View ─────────────────────────────────────────────── */}
-        {activeTab === 'envelopes' && budget && analytics && (
+        {!isSmart && activeTab === 'envelopes' && budget && analytics && (
             <EnvelopeView
                 budget={budget}
                 transactions={allTransactions}
@@ -425,7 +455,7 @@ export default function BudgetDetailPage() {
         )}
 
         {/* ── Analytics View (default) ────────────────────────────────────── */}
-        {activeTab === 'analytics' && (
+        {!isSmart && activeTab === 'analytics' && (
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
             
             {/* Left Col: Overview & Insights */}

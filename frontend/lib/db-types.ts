@@ -251,6 +251,72 @@ export interface EnvelopeState {
   isOverBudget: boolean;
 }
 
+// ── Smart Budget Engine ──────────────────────────────────────────────────────
+
+export type SmartIncomeFrequency = 'MONTHLY' | 'BI_MONTHLY' | 'QUARTERLY' | 'HALF_YEARLY' | 'YEARLY';
+
+export interface SmartIncomeSource {
+  id: string;
+  /** Human label, e.g. "Full-Time Salary", "Freelance Projects" */
+  name: string;
+  /** Expected amount per occurrence */
+  expectedAmount: number;
+  /** Optional min/max for variable income sources */
+  minAmount?: number;
+  maxAmount?: number;
+  /** true = predictable base income (salary); false = variable/bonus (freelance) */
+  isGuaranteed: boolean;
+  frequency: SmartIncomeFrequency;
+  /** Optional day of month income typically lands (1-31) */
+  creditDay?: number;
+  /** Optional linked INCOME category for auto-tracking actual credits */
+  categoryId?: string;
+  /** Optional case-insensitive keywords matched against transaction descriptions */
+  matchKeywords?: string[];
+}
+
+export type SmartItemBucket = 'FIXED' | 'VARIABLE' | 'SINKING';
+export type SmartAmountMode = 'EXACT' | 'RANGE';
+export type SmartRangeStrategy = 'CONSERVATIVE' | 'AVERAGE' | 'MINIMUM';
+export type SmartCadenceMonths = 1 | 2 | 3 | 6 | 12;
+
+export interface SmartBudgetItem {
+  id: string;
+  name: string;
+  bucket: SmartItemBucket;
+  amountMode: SmartAmountMode;
+  /** Used when amountMode === 'EXACT' (or as fallback target) */
+  amount: number;
+  /** Used when amountMode === 'RANGE' (e.g. EB bill ₹3,000 – ₹5,000) */
+  minAmount?: number;
+  maxAmount?: number;
+  /** How a range is converted into a monthly plan target (default CONSERVATIVE) */
+  rangeStrategy?: SmartRangeStrategy;
+  /** Months between bills: 1=monthly, 2=bi-monthly, 3=quarterly, 6=half-yearly, 12=yearly */
+  cadenceMonths: SmartCadenceMonths;
+  /** Next month (YYYY-MM) when a periodic bill actually falls due */
+  nextDueMonth?: string;
+  /** Optional day of month bill is due (1-31) */
+  dueDay?: number;
+  /** Optional linked EXPENSE category ID */
+  categoryId?: string;
+  /** Optional linked sub-category ID (e.g. Groceries > Fruits) */
+  subCategoryId?: string;
+  /** Optional keywords for smart offline description matching (e.g. ['eb', 'tneb']) */
+  matchKeywords?: string[];
+  /** Already saved reserve balance when setting up mid-cycle */
+  reserveBalanceOffset?: number;
+  isEssential?: boolean;
+  notes?: string;
+}
+
+export interface SmartBudgetSettings {
+  /** Target monthly savings percentage (e.g. 20 = 20% of income) */
+  savingsTargetPercent?: number;
+  /** Show base-salary-only safety check by default */
+  stressTestGuaranteedOnly?: boolean;
+}
+
 // ── Budget ────────────────────────────────────────────────────────────────────
 
 export interface Budget {
@@ -272,13 +338,18 @@ export interface Budget {
   planItems?: BudgetPlanItem[];
   _rev?: string;
 
-  // ── Envelope addon fields (only present when budgetStrategy === 'ENVELOPE') ──
-  /** 'STANDARD' (default / legacy) or 'ENVELOPE' */
-  budgetStrategy?: 'STANDARD' | 'ENVELOPE';
-  /** Per-envelope allocation + rollover settings */
+  // ── Strategy selector ───────────────────────────────────────────────────────
+  /** 'STANDARD' (default / legacy), 'ENVELOPE', or 'SMART' */
+  budgetStrategy?: 'STANDARD' | 'ENVELOPE' | 'SMART';
+  /** Per-envelope allocation + rollover settings (when budgetStrategy === 'ENVELOPE') */
   envelopeConfig?: EnvelopeConfig[];
   /** Fund transfers between envelopes – stored on the budget doc for offline safety */
   envelopeTransfers?: EnvelopeTransfer[];
+
+  // ── Smart Budget Engine addon fields (when budgetStrategy === 'SMART') ──────
+  smartIncomeSources?: SmartIncomeSource[];
+  smartItems?: SmartBudgetItem[];
+  smartSettings?: SmartBudgetSettings;
 }
 
 export interface Household {
