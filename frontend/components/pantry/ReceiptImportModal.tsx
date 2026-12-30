@@ -1,20 +1,14 @@
 'use client';
 
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect } from 'react';
 import {
   X,
   FileText,
-  Camera,
   Sparkles,
   Loader2,
   CheckCircle2,
-  Upload,
   Receipt,
 } from 'lucide-react';
-import {
-  isGeminiConfigured,
-  parseGroceryReceiptWithGemini,
-} from '@/app/actions/gemini-transaction';
 import {
   formatPantryQuantity,
   PANTRY_CATEGORY_META,
@@ -35,8 +29,6 @@ interface ReceiptImportModalProps {
   onImported?: (summary: { itemCount: number; recordedExpense: boolean }) => void;
 }
 
-type ImportTab = 'TEXT' | 'IMAGE';
-
 interface PreviewItem extends IngestItemInput {
   selected: boolean;
 }
@@ -49,19 +41,10 @@ export default function ReceiptImportModal({
   creditCards = [],
   onImported,
 }: ReceiptImportModalProps) {
-  const [tab, setTab] = useState<ImportTab>('TEXT');
-  const [geminiReady, setGeminiReady] = useState<boolean>(false);
   const [rawText, setRawText] = useState('');
-  const [imagePreview, setImagePreview] = useState<string | null>(null);
-  const [imageBase64, setImageBase64] = useState<string | null>(null);
-  const [imageMime, setImageMime] = useState<string | null>(null);
-  const [imageName, setImageName] = useState<string>('');
-  const fileInputRef = useRef<HTMLInputElement>(null);
-
   const [parsing, setParsing] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
-  const [parseSource, setParseSource] = useState<'AI' | 'OFFLINE' | null>(null);
 
   const [items, setItems] = useState<PreviewItem[]>([]);
   const [storeName, setStoreName] = useState('');
@@ -80,20 +63,13 @@ export default function ReceiptImportModal({
 
   useEffect(() => {
     if (!isOpen) return;
-    isGeminiConfigured().then(setGeminiReady).catch(() => setGeminiReady(false));
     setError('');
     setItems([]);
-    setParseSource(null);
     setRawText('');
-    setImagePreview(null);
-    setImageBase64(null);
-    setImageMime(null);
-    setImageName('');
     setStoreName('');
     setReceiptDate(new Date().toISOString().split('T')[0]);
     setTotalAmount('');
 
-    // Pre-select a grocery-looking expense category if available
     const groceryCat = expenseCategories.find((c) =>
       /grocer|veg|kirana|provision|supermarket/i.test(c.name),
     );
@@ -104,113 +80,44 @@ export default function ReceiptImportModal({
 
   if (!isOpen) return null;
 
-  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    if (!file.type.startsWith('image/')) {
-      setError('Please select a valid image file (PNG, JPG, or WebP).');
-      return;
-    }
-    if (file.size > 6 * 1024 * 1024) {
-      setError('Image is larger than 6 MB. Please upload a smaller screenshot or photo.');
-      return;
-    }
-
-    setError('');
-    setImageName(file.name);
-    setImageMime(file.type);
-    const reader = new FileReader();
-    reader.onload = () => {
-      const dataUrl = reader.result as string;
-      setImagePreview(dataUrl);
-      const base64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl;
-      setImageBase64(base64);
-    };
-    reader.readAsDataURL(file);
-  };
-
   const handleParse = async () => {
     setError('');
-    setItems([]);
-    setParseSource(null);
 
-    if (tab === 'TEXT' && !rawText.trim()) {
+    if (!rawText.trim()) {
       setError('Paste your bill text, order summary, or grocery list first.');
-      return;
-    }
-    if (tab === 'IMAGE' && !imageBase64) {
-      setError('Upload a receipt photo or order screenshot first.');
-      return;
-    }
-    if (tab === 'IMAGE' && !geminiReady) {
-      setError('Receipt image OCR requires GEMINI_API_KEY. Switch to Paste Text for offline parsing.');
       return;
     }
 
     setParsing(true);
     try {
-      let extracted = null;
-      if (geminiReady) {
-        extracted = await parseGroceryReceiptWithGemini(
-          tab === 'TEXT'
-            ? { text: rawText }
-            : { imageBase64: imageBase64!, mimeType: imageMime || 'image/jpeg' },
-        );
-      }
-
-      if (extracted && extracted.items.length > 0) {
-        setParseSource('AI');
+      const offline = parseGroceryDescription(rawText);
+      if (offline.items.length > 0) {
         setItems(
-          extracted.items.map((item) => ({
-            ...item,
-            confidence: 0.92,
+          offline.items.map((p) => ({
+            canonicalName: p.canonicalName,
+            pantryCategory: p.pantryCategory,
+            quantity: p.quantity,
+            baseUnit: p.baseUnit,
+            rawQuantity: p.rawQuantity,
+            rawText: p.rawText,
+            price: p.price,
+            shelfLifeDays: p.shelfLifeDays,
+            confidence: p.confidence,
+            isStaple: p.isStaple,
             selected: true,
           })),
         );
-        if (extracted.storeName) setStoreName(extracted.storeName);
-        if (extracted.date && /^\d{4}-\d{2}-\d{2}$/.test(extracted.date)) {
-          setReceiptDate(extracted.date);
-        }
-        if (extracted.totalAmount && extracted.totalAmount > 0) {
-          setTotalAmount(String(extracted.totalAmount));
-        }
+        const sumPrices = offline.items.reduce((s, i) => s + (i.price || 0), 0);
+        if (sumPrices > 0) setTotalAmount(String(Math.round(sumPrices * 100) / 100));
         return;
       }
 
-      // Offline fallback for text tab
-      if (tab === 'TEXT') {
-        const offline = parseGroceryDescription(rawText);
-        if (offline.items.length > 0) {
-          setParseSource('OFFLINE');
-          setItems(
-            offline.items.map((p) => ({
-              canonicalName: p.canonicalName,
-              pantryCategory: p.pantryCategory,
-              quantity: p.quantity,
-              baseUnit: p.baseUnit,
-              rawQuantity: p.rawQuantity,
-              rawText: p.rawText,
-              price: p.price,
-              shelfLifeDays: p.shelfLifeDays,
-              confidence: p.confidence,
-              isStaple: p.isStaple,
-              selected: true,
-            })),
-          );
-          const sumPrices = offline.items.reduce((s, i) => s + (i.price || 0), 0);
-          if (sumPrices > 0) setTotalAmount(String(Math.round(sumPrices * 100) / 100));
-          return;
-        }
-      }
-
       setError(
-        tab === 'IMAGE'
-          ? 'Could not extract grocery items from this image. Try a clearer photo or paste the text.'
-          : 'No grocery items recognized. Try listing items with commas or quantities (e.g. "2kg rice, 1kg onion, 500ml milk").',
+        'No grocery items recognized. Try listing items with commas or quantities (e.g. "2kg rice, 1kg onion, 500ml milk").',
       );
     } catch (err) {
       console.error(err);
-      setError('Failed to parse receipt. Please try again.');
+      setError('Failed to parse receipt text. Please try again.');
     } finally {
       setParsing(false);
     }
@@ -265,7 +172,7 @@ export default function ReceiptImportModal({
 
       if (linkedTx) {
         await pantryService.ingestTransactionItems(householdId, linkedTx, selectedItems, {
-          source: parseSource === 'AI' ? 'AI_RECEIPT' : 'AUTO_TX',
+          source: 'AUTO_TX',
         });
       } else {
         for (const item of selectedItems) {
@@ -305,18 +212,12 @@ export default function ReceiptImportModal({
             <div>
               <div className="flex items-center gap-2">
                 <h2 className="text-lg font-bold text-white">Import Grocery Bill</h2>
-                <span
-                  className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
-                    geminiReady
-                      ? 'bg-purple-500/15 text-purple-300 border-purple-500/30'
-                      : 'bg-white/5 text-gray-400 border-white/10'
-                  }`}
-                >
-                  {geminiReady ? 'Gemini Flash AI' : 'Offline Parser'}
+                <span className="px-2 py-0.5 rounded-full text-[10px] font-bold border bg-emerald-500/10 text-emerald-300 border-emerald-500/25">
+                  Offline Parser
                 </span>
               </div>
               <p className="text-xs text-gray-400">
-                Paste a Zepto/Blinkit/BigBasket order or upload a bill screenshot
+                Paste a Zepto/Blinkit/BigBasket order summary or grocery list
               </p>
             </div>
           </div>
@@ -331,26 +232,8 @@ export default function ReceiptImportModal({
 
         {/* Body */}
         <div className="p-5 overflow-y-auto space-y-4 flex-1">
-          {/* Tabs */}
-          <div className="grid grid-cols-2 gap-2 bg-black/40 p-1 rounded-xl border border-white/10">
-            <button
-              type="button"
-              onClick={() => setTab('TEXT')}
-              className={`flex items-center justify-center gap-2 py-2 rounded-lg text-xs font-semibold transition-all ${
-                tab === 'TEXT' ? 'bg-white/15 text-white' : 'text-gray-400 hover:text-white'
-              }`}
-            >
-              <FileText className="w-3.5 h-3.5" /> Paste Text / List
-            </button>
-            <button
-              type="button"
-              onClick={() => setTab('IMAGE')}
-              className={`flex items-center justify-center gap-2 py-2 rounded-lg text-xs font-semibold transition-all ${
-                tab === 'IMAGE' ? 'bg-white/15 text-white' : 'text-gray-400 hover:text-white'
-              }`}
-            >
-              <Camera className="w-3.5 h-3.5" /> Screenshot / Photo
-            </button>
+          <div className="flex items-center gap-2 text-xs font-semibold text-gray-300">
+            <FileText className="w-3.5 h-3.5 text-purple-400" /> Paste Text / Order List
           </div>
 
           {error && (
@@ -359,65 +242,21 @@ export default function ReceiptImportModal({
             </div>
           )}
 
-          {tab === 'TEXT' ? (
-            <div className="space-y-2">
-              <textarea
-                value={rawText}
-                onChange={(e) => setRawText(e.target.value)}
-                rows={4}
-                placeholder={'Paste order summary or items, e.g.:\n2kg Onion ₹80\n1kg Tomato ₹40\n1L Aavin Milk ₹54\n12 Eggs ₹90\n500g Toor Dal ₹95'}
-                className="w-full px-3.5 py-3 rounded-2xl bg-black/40 border border-white/10 text-sm text-white placeholder-gray-500 focus:outline-none focus:ring-2 focus:ring-purple-500/40 resize-none"
-              />
-            </div>
-          ) : (
-            <div className="space-y-3">
-              {!geminiReady && (
-                <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/20 text-amber-200 text-xs">
-                  Image OCR needs <code className="font-mono">GEMINI_API_KEY</code> configured on the server. You can still paste bill text in the other tab for offline parsing.
-                </div>
-              )}
-
-              <input
-                ref={fileInputRef}
-                type="file"
-                accept="image/*"
-                onChange={handleFileChange}
-                className="hidden"
-              />
-
-              <button
-                type="button"
-                onClick={() => fileInputRef.current?.click()}
-                className="w-full rounded-2xl border-2 border-dashed border-white/15 hover:border-purple-500/50 bg-black/30 p-6 flex flex-col items-center justify-center gap-2 transition-colors"
-              >
-                {imagePreview ? (
-                  <>
-                    {/* eslint-disable-next-line @next/next/no-img-element */}
-                    <img
-                      src={imagePreview}
-                      alt="Receipt preview"
-                      className="max-h-48 rounded-xl object-contain border border-white/10"
-                    />
-                    <span className="text-xs text-gray-400">{imageName} — click to replace</span>
-                  </>
-                ) : (
-                  <>
-                    <div className="w-11 h-11 rounded-2xl bg-purple-500/15 text-purple-300 flex items-center justify-center">
-                      <Upload className="w-5 h-5" />
-                    </div>
-                    <p className="text-sm font-semibold text-white">Upload bill photo or screenshot</p>
-                    <p className="text-xs text-gray-500">PNG, JPG, or WebP up to 6 MB</p>
-                  </>
-                )}
-              </button>
-            </div>
-          )}
+          <div className="space-y-2">
+            <textarea
+              value={rawText}
+              onChange={(e) => setRawText(e.target.value)}
+              rows={4}
+              placeholder={'Paste order summary or items, e.g.:\n2kg Onion ₹80\n1kg Tomato ₹40\n1L Aavin Milk ₹54\n12 Eggs ₹90\n500g Toor Dal ₹95'}
+              className="w-full px-3.5 py-3 rounded-2xl bg-black/40 border border-white/10 text-sm text-white placeholder-gray-500 focus:outline-none focus:ring-2 focus:ring-purple-500/40 resize-none"
+            />
+          </div>
 
           <div className="flex justify-end">
             <button
               type="button"
               onClick={handleParse}
-              disabled={parsing || (tab === 'TEXT' ? !rawText.trim() : !imageBase64)}
+              disabled={parsing || !rawText.trim()}
               className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-purple-600 hover:bg-purple-500 text-white text-xs font-semibold transition-all disabled:opacity-40"
             >
               {parsing ? (
@@ -439,14 +278,12 @@ export default function ReceiptImportModal({
                 <h3 className="text-xs font-bold uppercase tracking-wider text-emerald-400">
                   Extracted Items ({selectedCount}/{items.length} selected)
                 </h3>
-                {parseSource && (
-                  <span className="text-[10px] text-gray-400">
-                    Parsed via {parseSource === 'AI' ? 'Gemini Flash' : 'Offline Dictionary'}
-                  </span>
-                )}
+                <span className="text-[10px] text-gray-400">
+                  Parsed via Offline Dictionary
+                </span>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-56 overflow-y-auto pr-1">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-56 overflow-y-auto pr-1 custom-scrollbar">
                 {items.map((item, idx) => {
                   const meta = PANTRY_CATEGORY_META[item.pantryCategory];
                   const qty = formatPantryQuantity(item.quantity, item.baseUnit);

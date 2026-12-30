@@ -10,7 +10,12 @@ import { usePiggyWithdrawalGuard } from './piggy/PiggyWithdrawalGuard';
 import SplitTransactionForm from './SplitTransactionForm';
 import SmartTransactionInput from './SmartTransactionInput';
 import Select from './ui/Select';
-import { isGeminiConfigured, type ExtractedPantryItem, type ParseResult } from '../app/actions/gemini-transaction';
+import {
+  loadSmartAddWasm,
+  suggestCategoryLocal,
+  type ExtractedPantryItem,
+  type ParseResult,
+} from '../lib/wasm/smart-add-wasm';
 import {
   classifyGroceryTransaction,
   formatPantryQuantity,
@@ -87,17 +92,27 @@ function TransactionModal({
   const [isSplitValid, setIsSplitValid] = useState(true);
   const [splitTotal, setSplitTotal] = useState(0);
 
-  // Smart Add
+  // Smart Add (local Blood Wasm engine — always available offline)
   const [showSmartAdd, setShowSmartAdd] = useState(false);
-  const [smartAddAvailable, setSmartAddAvailable] = useState(false);
 
   // Virtual Pantry live capture
   const [aiPantryItems, setAiPantryItems] = useState<ExtractedPantryItem[] | null>(null);
   const [syncToPantry, setSyncToPantry] = useState(true);
 
   useEffect(() => {
-    isGeminiConfigured().then(setSmartAddAvailable);
-  }, []);
+    if (isOpen && !isEditMode) {
+      void loadSmartAddWasm();
+    }
+  }, [isOpen, isEditMode]);
+
+  const smartRecentContext = useMemo(() => {
+    if (!recentTransactions || recentTransactions.length === 0) return undefined;
+    return recentTransactions.map((tx) => ({
+      description: tx.description,
+      categoryName: categories.find((c) => c.id === tx.categoryId)?.name,
+      accountName: accounts.find((a) => a.id === tx.accountId)?.name,
+    }));
+  }, [recentTransactions, categories, accounts]);
 
   const handleSmartParsed = (data: ParseResult) => {
     if (data.amount) setAmount(data.amount.toString());
@@ -109,6 +124,11 @@ function TransactionModal({
         const acc = accounts.find(a => a.name.toLowerCase() === data.accountName!.toLowerCase());
         if (acc) setAccountId(acc.id);
     }
+
+    if (data.transferAccountName) {
+        const toAcc = accounts.find(a => a.name.toLowerCase() === data.transferAccountName!.toLowerCase());
+        if (toAcc) setTransferAccountId(toAcc.id);
+    }
     
     if (data.categoryName) {
         // Try exact match first, then partial
@@ -116,7 +136,7 @@ function TransactionModal({
                     categories.find(c => c.name.toLowerCase().includes(data.categoryName!.toLowerCase()));
         if (cat) {
             setCategoryId(cat.id);
-            if (cat.type && cat.type !== data.type) setType(cat.type); // Trust category type over AI type if conflict? Or vice versa. AI usually right on context.
+            if (cat.type && cat.type !== data.type && data.type !== 'TRANSFER') setType(cat.type);
         }
     }
 
@@ -142,34 +162,29 @@ function TransactionModal({
   };
 
   const handleDescriptionBlur = async () => {
-    if (!description || categoryId) return; 
+    if (!description || categoryId || type === 'TRANSFER') return;
 
     setIsSuggesting(true);
     try {
-        const res = await fetch('/api/suggest-category', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ 
-                description,
-                categories: categories.map(c => c.name) 
-            })
-        });
-        const data = await res.json();
-        
-        if (data.category) {
-            const foundCategory = categories.find(c => c.name.toLowerCase() === data.category.toLowerCase());
-            
-            if (foundCategory) {
-                if (foundCategory.type && foundCategory.type !== type) {
-                    setType(foundCategory.type);
-                }
-                setCategoryId(foundCategory.id);
-            }
+      const wasm = await loadSmartAddWasm();
+      const suggested = suggestCategoryLocal(
+        description,
+        categories.map(c => c.name),
+        wasm,
+      );
+      if (suggested) {
+        const foundCategory = categories.find(c => c.name.toLowerCase() === suggested.toLowerCase());
+        if (foundCategory) {
+          if (foundCategory.type && foundCategory.type !== type) {
+            setType(foundCategory.type);
+          }
+          setCategoryId(foundCategory.id);
         }
+      }
     } catch (err) {
-        console.error('Failed to get suggestion', err);
+      console.error('Failed to get local suggestion', err);
     } finally {
-        setIsSuggesting(false);
+      setIsSuggesting(false);
     }
   };
 
@@ -404,7 +419,7 @@ function TransactionModal({
         try {
           const householdId = savedTx.householdId || (await getHouseholdId());
           await pantryService.ingestTransactionItems(householdId, savedTx, detectedPantryItems, {
-            source: aiPantryItems ? 'AI_RECEIPT' : 'AUTO_TX',
+            source: 'AUTO_TX',
           });
         } catch (pantryErr) {
           console.warn('Could not auto-stock pantry items:', pantryErr);
@@ -448,14 +463,14 @@ function TransactionModal({
             <div className="flex-1 overflow-y-auto p-6 space-y-4 custom-scrollbar">
 
                 {/* Smart Add Toggle */}
-                {!isEditMode && smartAddAvailable && (
+                {!isEditMode && (
                     <div className="flex justify-end mb-2">
                         <button
                             type="button"
                             onClick={() => setShowSmartAdd(!showSmartAdd)}
                             className="text-xs font-bold text-transparent bg-clip-text bg-gradient-to-r from-purple-400 to-blue-400 hover:opacity-80 transition-opacity"
                         >
-                            {showSmartAdd ? 'Hide Smart Add' : '✨ Use AI Smart Add'}
+                            {showSmartAdd ? 'Hide Smart Add' : '✨ Use Smart Add'}
                         </button>
                     </div>
                 )}
@@ -465,6 +480,7 @@ function TransactionModal({
                         onParsed={handleSmartParsed}
                         categories={categories.map(c => c.name)}
                         accounts={accounts.map(a => a.name)}
+                        recentTransactions={smartRecentContext}
                     />
                 )}
 
@@ -643,7 +659,7 @@ function TransactionModal({
                   {/* ... Description ... */}
                 <label className="text-sm font-medium text-gray-300 flex justify-between">
                     <span>Description</span>
-                    {isSuggesting && <span className="text-xs text-purple-400 animate-pulse">✨ AI Suggesting...</span>}
+                    {isSuggesting && <span className="text-xs text-purple-400 animate-pulse">✨ Suggesting...</span>}
                 </label>
                 <input
                   type="text"

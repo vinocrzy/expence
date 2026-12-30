@@ -1,0 +1,1288 @@
+namespace smart_add
+
+// Smart Add Blood -> WebAssembly kernel.
+// Deterministic, offline-first, zero-GC natural-language transaction parser:
+//   - Amount extraction in exact i64 paise (supports ₹ / Rs / INR / $, commas, k/lakh, skips qty & date numbers)
+//   - Transaction type detection (EXPENSE, INCOME, TRANSFER, INVESTMENT, DEBT)
+//   - Relative & absolute date parsing (today, yesterday, tomorrow, YYYY-MM-DD, DD/MM/YYYY, DD Mon, Mon DD)
+//   - Word-boundary & fuzzy Levenshtein matching against user categories & accounts
+//   - Built-in canonical merchant/keyword category group hint (for instant fallback matching)
+//   - Fixed-width 48-byte little-endian output struct (SA_RESULT_SIZE = 48)
+//
+// `householdId` remains untouched on the TypeScript/PouchDB side.
+
+// ── Constants matching frontend/lib/wasm/smart-add-wasm.ts ───────────────────
+
+pub const TX_EXPENSE: u8 = 0
+pub const TX_INCOME: u8 = 1
+pub const TX_TRANSFER: u8 = 2
+pub const TX_INVESTMENT: u8 = 3
+pub const TX_DEBT: u8 = 4
+
+pub const DATE_NONE: u8 = 0
+pub const DATE_OFFSET: u8 = 1
+pub const DATE_ABSOLUTE: u8 = 2   // YYYYMMDD
+pub const DATE_MONTH_DAY: u8 = 3  // MMDD
+
+// Canonical keyword category groups returned by `sa_suggest_category_group`
+pub const GROUP_NONE: u8 = 0
+pub const GROUP_GROCERIES: u8 = 1
+pub const GROUP_FOOD: u8 = 2
+pub const GROUP_TRANSPORT: u8 = 3
+pub const GROUP_ENTERTAINMENT: u8 = 4
+pub const GROUP_SHOPPING: u8 = 5
+pub const GROUP_HOUSING: u8 = 6
+pub const GROUP_UTILITIES: u8 = 7
+pub const GROUP_HEALTH: u8 = 8
+pub const GROUP_INCOME: u8 = 9
+pub const GROUP_INVESTMENT: u8 = 10
+pub const GROUP_DEBT: u8 = 11
+pub const GROUP_EDUCATION: u8 = 12
+pub const GROUP_PERSONAL_CARE: u8 = 13
+
+// SmartAddResult struct layout (48 bytes, little-endian):
+//   0..7   i64 amount_paise (-1 if not found)
+//   8..11  i32 date_value (offset days, YYYYMMDD, or MMDD)
+//   12..15 i32 category_idx (-1 if unmatched)
+//   16..19 i32 account_idx (-1 if unmatched)
+//   20     u8  tx_type (0..4)
+//   21     u8  confidence (0..100)
+//   22     u8  date_mode (0=NONE, 1=OFFSET, 2=ABSOLUTE, 3=MONTH_DAY)
+//   23     u8  category_group (GROUP_*)
+//   24..27 i32 category_score (0..100)
+//   28..31 i32 account_score (0..100)
+//   32..35 i32 to_account_idx (-1 if unmatched; used for transfers)
+//   36     u8  has_split_hint (0|1)
+//   37..47 reserved (0)
+pub const SA_RESULT_SIZE: u64 = 48
+
+// ── Byte & Little-Endian Helpers (Zero Unsafe!) ──────────────────────────────
+
+fn write_i32_le(mut buf: [u8], off: u64, value: i32) {
+    let u = value.to_u32()
+    buf[off] = (u & 0xff).to_u8()
+    buf[off + 1] = ((u >> 8) & 0xff).to_u8()
+    buf[off + 2] = ((u >> 16) & 0xff).to_u8()
+    buf[off + 3] = ((u >> 24) & 0xff).to_u8()
+}
+
+fn write_i64_le(mut buf: [u8], off: u64, value: i64) {
+    let u = value.to_u64()
+    buf[off] = (u & 0xff).to_u8()
+    buf[off + 1] = ((u >> 8) & 0xff).to_u8()
+    buf[off + 2] = ((u >> 16) & 0xff).to_u8()
+    buf[off + 3] = ((u >> 24) & 0xff).to_u8()
+    buf[off + 4] = ((u >> 32) & 0xff).to_u8()
+    buf[off + 5] = ((u >> 40) & 0xff).to_u8()
+    buf[off + 6] = ((u >> 48) & 0xff).to_u8()
+    buf[off + 7] = ((u >> 56) & 0xff).to_u8()
+}
+
+fn ascii_lower(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+fn is_space(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+fn is_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+fn is_alpha(b: u8) -> bool {
+    let c = ascii_lower(b)
+    c >= 97 && c <= 122
+}
+
+fn is_alnum(b: u8) -> bool {
+    is_alpha(b) || is_digit(b)
+}
+
+fn eq_slice_ci(buf: [u8], start: u64, len: u64, target: str) -> bool {
+    if len != target.len() {
+        return false
+    }
+    for i in 0..len {
+        if ascii_lower(buf[start + i]) != ascii_lower(target.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+fn contains_word_ci(buf: [u8], word: str) -> bool {
+    let n = buf.len()
+    let m = word.len()
+    if m == 0 || m > n {
+        return false
+    }
+    let limit = n - m
+    let i: u64 = 0
+    while i <= limit {
+        let left_ok = i == 0 || !is_alnum(buf[i - 1])
+        let right_ok = (i + m) == n || !is_alnum(buf[i + m])
+        if left_ok && right_ok && eq_slice_ci(buf, i, m, word) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn contains_phrase_ci(buf: [u8], start: u64, len: u64) -> bool {
+    let n = buf.len()
+    if len == 0 || len > n {
+        return false
+    }
+    let limit = n - len
+    let i: u64 = 0
+    while i <= limit {
+        let left_ok = i == 0 || !is_alnum(buf[i - 1])
+        let right_ok = (i + len) == n || !is_alnum(buf[i + len])
+        if left_ok && right_ok {
+            let ok = true
+            for j in 0..len {
+                if ascii_lower(buf[i + j]) != ascii_lower(buf[start + j]) {
+                    ok = false
+                    break
+                }
+            }
+            if ok {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+fn contains_phrase_blob_ci(text: [u8], blob: [u8], b_start: u64, b_len: u64) -> bool {
+    let n = text.len()
+    if b_len == 0 || b_len > n {
+        return false
+    }
+    let limit = n - b_len
+    let i: u64 = 0
+    while i <= limit {
+        let left_ok = i == 0 || !is_alnum(text[i - 1])
+        let right_ok = (i + b_len) == n || !is_alnum(text[i + b_len])
+        if left_ok && right_ok {
+            let ok = true
+            for j in 0..b_len {
+                if ascii_lower(text[i + j]) != ascii_lower(blob[b_start + j]) {
+                    ok = false
+                    break
+                }
+            }
+            if ok {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+fn edit_distance_slice(
+    a: [u8],
+    a_start: u64,
+    a_len: u64,
+    b: [u8],
+    b_start: u64,
+    b_len: u64,
+) -> i32 {
+    if a_len == 0 {
+        return b_len.to_i32()
+    }
+    if b_len == 0 {
+        return a_len.to_i32()
+    }
+    let prev: Vec<i32> = Vec.filled(b_len + 1, 0)
+    let curr: Vec<i32> = Vec.filled(b_len + 1, 0)
+    for j in 0..(b_len + 1) {
+        prev[j] = j.to_i32()
+    }
+    for i in 0..a_len {
+        let ca = ascii_lower(a[a_start + i])
+        curr[0] = (i + 1).to_i32()
+        for j in 0..b_len {
+            let cb = ascii_lower(b[b_start + j])
+            let cost: i32 = if ca == cb { 0 } else { 1 }
+            let del_cost = prev[j + 1] + 1
+            let ins_cost = curr[j] + 1
+            let sub_cost = prev[j] + cost
+            let best = if del_cost < ins_cost { del_cost } else { ins_cost }
+            curr[j + 1] = if sub_cost < best { sub_cost } else { best }
+        }
+        for j in 0..(b_len + 1) {
+            prev[j] = curr[j]
+        }
+    }
+    prev[b_len]
+}
+
+fn is_stop_word(buf: [u8], start: u64, len: u64) -> bool {
+    if len <= 1 {
+        return true
+    }
+    eq_slice_ci(buf, start, len, "to")
+        || eq_slice_ci(buf, start, len, "in")
+        || eq_slice_ci(buf, start, len, "on")
+        || eq_slice_ci(buf, start, len, "at")
+        || eq_slice_ci(buf, start, len, "of")
+        || eq_slice_ci(buf, start, len, "by")
+        || eq_slice_ci(buf, start, len, "or")
+        || eq_slice_ci(buf, start, len, "an")
+        || eq_slice_ci(buf, start, len, "my")
+        || eq_slice_ci(buf, start, len, "is")
+        || eq_slice_ci(buf, start, len, "for")
+        || eq_slice_ci(buf, start, len, "and")
+        || eq_slice_ci(buf, start, len, "the")
+        || eq_slice_ci(buf, start, len, "via")
+        || eq_slice_ci(buf, start, len, "from")
+        || eq_slice_ci(buf, start, len, "with")
+        || eq_slice_ci(buf, start, len, "using")
+        || eq_slice_ci(buf, start, len, "paid")
+        || eq_slice_ci(buf, start, len, "spent")
+        || eq_slice_ci(buf, start, len, "bought")
+        || eq_slice_ci(buf, start, len, "account")
+}
+
+fn month_number(buf: [u8], start: u64, len: u64) -> i32 {
+    if eq_slice_ci(buf, start, len, "jan") || eq_slice_ci(buf, start, len, "january") { return 1 }
+    if eq_slice_ci(buf, start, len, "feb") || eq_slice_ci(buf, start, len, "february") { return 2 }
+    if eq_slice_ci(buf, start, len, "mar") || eq_slice_ci(buf, start, len, "march") { return 3 }
+    if eq_slice_ci(buf, start, len, "apr") || eq_slice_ci(buf, start, len, "april") { return 4 }
+    if eq_slice_ci(buf, start, len, "may") { return 5 }
+    if eq_slice_ci(buf, start, len, "jun") || eq_slice_ci(buf, start, len, "june") { return 6 }
+    if eq_slice_ci(buf, start, len, "jul") || eq_slice_ci(buf, start, len, "july") { return 7 }
+    if eq_slice_ci(buf, start, len, "aug") || eq_slice_ci(buf, start, len, "august") { return 8 }
+    if eq_slice_ci(buf, start, len, "sep") || eq_slice_ci(buf, start, len, "sept") || eq_slice_ci(buf, start, len, "september") { return 9 }
+    if eq_slice_ci(buf, start, len, "oct") || eq_slice_ci(buf, start, len, "october") { return 10 }
+    if eq_slice_ci(buf, start, len, "nov") || eq_slice_ci(buf, start, len, "november") { return 11 }
+    if eq_slice_ci(buf, start, len, "dec") || eq_slice_ci(buf, start, len, "december") { return 12 }
+    0
+}
+
+fn is_rupee_utf8(buf: [u8], pos: u64) -> bool {
+    pos + 2 < buf.len() && buf[pos] == 0xe2 && buf[pos + 1] == 0x82 && buf[pos + 2] == 0xb9
+}
+
+fn is_euro_utf8(buf: [u8], pos: u64) -> bool {
+    pos + 2 < buf.len() && buf[pos] == 0xe2 && buf[pos + 1] == 0x82 && buf[pos + 2] == 0xac
+}
+
+fn is_pound_utf8(buf: [u8], pos: u64) -> bool {
+    pos + 1 < buf.len() && buf[pos] == 0xc2 && buf[pos + 1] == 0xa3
+}
+
+fn is_currency_before(text: [u8], num_start: u64) -> bool {
+    let p = num_start
+    while p > 0 && is_space(text[p - 1]) {
+        p -= 1
+    }
+    if p == 0 {
+        return false
+    }
+    // Single ASCII currency symbol: $ (36)
+    if text[p - 1] == 36 {
+        return true
+    }
+    // Period after "Rs."
+    if text[p - 1] == 46 {
+        p -= 1
+    }
+    // UTF-8 ₹ or € (3 bytes)
+    if p >= 3 && (is_rupee_utf8(text, p - 3) || is_euro_utf8(text, p - 3)) {
+        return true
+    }
+    // UTF-8 £ (2 bytes)
+    if p >= 2 && is_pound_utf8(text, p - 2) {
+        return true
+    }
+    // Word currency prefix: rs, inr, usd, eur, gbp
+    let w_end = p
+    while p > 0 && is_alpha(text[p - 1]) {
+        p -= 1
+    }
+    let w_len = w_end - p
+    let left_ok = p == 0 || !is_alnum(text[p - 1])
+    if left_ok && w_len > 0 {
+        return eq_slice_ci(text, p, w_len, "rs")
+            || eq_slice_ci(text, p, w_len, "inr")
+            || eq_slice_ci(text, p, w_len, "usd")
+            || eq_slice_ci(text, p, w_len, "eur")
+            || eq_slice_ci(text, p, w_len, "gbp")
+    }
+    false
+}
+
+fn is_amount_verb_before(text: [u8], num_start: u64) -> bool {
+    let p = num_start
+    while p > 0 && (is_space(text[p - 1]) || text[p - 1] == 58) { // ':'
+        p -= 1
+    }
+    if p == 0 {
+        return false
+    }
+    let w_end = p
+    while p > 0 && is_alpha(text[p - 1]) {
+        p -= 1
+    }
+    let w_len = w_end - p
+    if w_len == 0 {
+        return false
+    }
+    eq_slice_ci(text, p, w_len, "total")
+        || eq_slice_ci(text, p, w_len, "spent")
+        || eq_slice_ci(text, p, w_len, "paid")
+        || eq_slice_ci(text, p, w_len, "pay")
+        || eq_slice_ci(text, p, w_len, "cost")
+        || eq_slice_ci(text, p, w_len, "bill")
+        || eq_slice_ci(text, p, w_len, "amount")
+        || eq_slice_ci(text, p, w_len, "amt")
+        || eq_slice_ci(text, p, w_len, "for")
+        || eq_slice_ci(text, p, w_len, "of")
+        || eq_slice_ci(text, p, w_len, "got")
+        || eq_slice_ci(text, p, w_len, "received")
+        || eq_slice_ci(text, p, w_len, "earned")
+        || eq_slice_ci(text, p, w_len, "credited")
+        || eq_slice_ci(text, p, w_len, "debited")
+        || eq_slice_ci(text, p, w_len, "transferred")
+        || eq_slice_ci(text, p, w_len, "sent")
+        || eq_slice_ci(text, p, w_len, "invested")
+        || eq_slice_ci(text, p, w_len, "salary")
+        || eq_slice_ci(text, p, w_len, "refund")
+        || eq_slice_ci(text, p, w_len, "bonus")
+        || eq_slice_ci(text, p, w_len, "cashback")
+        || eq_slice_ci(text, p, w_len, "worth")
+}
+
+fn is_non_amount_unit_after(text: [u8], pos: u64) -> bool {
+    let n = text.len()
+    let p = pos
+    while p < n && is_space(text[p]) {
+        p += 1
+    }
+    if p >= n || !is_alpha(text[p]) {
+        return false
+    }
+    let w_start = p
+    while p < n && is_alpha(text[p]) {
+        p += 1
+    }
+    let w_len = p - w_start
+    // Quantity/measurement units & ordinals & common counted grocery nouns
+    eq_slice_ci(text, w_start, w_len, "kg")
+        || eq_slice_ci(text, w_start, w_len, "kgs")
+        || eq_slice_ci(text, w_start, w_len, "kilo")
+        || eq_slice_ci(text, w_start, w_len, "g")
+        || eq_slice_ci(text, w_start, w_len, "gm")
+        || eq_slice_ci(text, w_start, w_len, "gms")
+        || eq_slice_ci(text, w_start, w_len, "gram")
+        || eq_slice_ci(text, w_start, w_len, "grams")
+        || eq_slice_ci(text, w_start, w_len, "l")
+        || eq_slice_ci(text, w_start, w_len, "ltr")
+        || eq_slice_ci(text, w_start, w_len, "liter")
+        || eq_slice_ci(text, w_start, w_len, "litre")
+        || eq_slice_ci(text, w_start, w_len, "litres")
+        || eq_slice_ci(text, w_start, w_len, "ml")
+        || eq_slice_ci(text, w_start, w_len, "pcs")
+        || eq_slice_ci(text, w_start, w_len, "pc")
+        || eq_slice_ci(text, w_start, w_len, "piece")
+        || eq_slice_ci(text, w_start, w_len, "pieces")
+        || eq_slice_ci(text, w_start, w_len, "pack")
+        || eq_slice_ci(text, w_start, w_len, "packs")
+        || eq_slice_ci(text, w_start, w_len, "pkt")
+        || eq_slice_ci(text, w_start, w_len, "packet")
+        || eq_slice_ci(text, w_start, w_len, "packets")
+        || eq_slice_ci(text, w_start, w_len, "dozen")
+        || eq_slice_ci(text, w_start, w_len, "doz")
+        || eq_slice_ci(text, w_start, w_len, "eggs")
+        || eq_slice_ci(text, w_start, w_len, "egg")
+        || eq_slice_ci(text, w_start, w_len, "st")
+        || eq_slice_ci(text, w_start, w_len, "nd")
+        || eq_slice_ci(text, w_start, w_len, "rd")
+        || eq_slice_ci(text, w_start, w_len, "th")
+        || eq_slice_ci(text, w_start, w_len, "am")
+        || eq_slice_ci(text, w_start, w_len, "pm")
+        || eq_slice_ci(text, w_start, w_len, "km")
+        || eq_slice_ci(text, w_start, w_len, "gb")
+        || eq_slice_ci(text, w_start, w_len, "mb")
+        || eq_slice_ci(text, w_start, w_len, "hrs")
+        || eq_slice_ci(text, w_start, w_len, "hr")
+        || eq_slice_ci(text, w_start, w_len, "mins")
+        || eq_slice_ci(text, w_start, w_len, "min")
+        || month_number(text, w_start, w_len) > 0
+}
+
+fn is_month_before(text: [u8], num_start: u64) -> bool {
+    let p = num_start
+    while p > 0 && is_space(text[p - 1]) {
+        p -= 1
+    }
+    if p == 0 || !is_alpha(text[p - 1]) {
+        return false
+    }
+    let w_end = p
+    while p > 0 && is_alpha(text[p - 1]) {
+        p -= 1
+    }
+    month_number(text, p, w_end - p) > 0
+}
+
+fn parse_uint_slice(buf: [u8], start: u64, len: u64) -> i32 {
+    let val: i32 = 0
+    for i in 0..len {
+        let b = buf[start + i]
+        if !is_digit(b) {
+            return -1
+        }
+        val = val * 10 + (b - 48).to_i32()
+    }
+    val
+}
+
+// ── 1. Amount Extraction (exact i64 paise) ───────────────────────────────────
+
+@export("sa_extract_amount_paise")
+pub fn sa_extract_amount_paise(text: [u8]) -> i64 {
+    let n = text.len()
+    let best_paise: i64 = -1
+    let best_prio: i32 = 0
+
+    let i: u64 = 0
+    while i < n {
+        if is_digit(text[i]) {
+            let start = i
+            // Skip digits glued to letters before (e.g. "2b", "v2")
+            let prev_is_alpha = start > 0 && is_alpha(text[start - 1])
+            let prev_is_date_sep = start > 0 && (text[start - 1] == 45 || text[start - 1] == 47) // '-' or '/'
+
+            // Parse integer part (allowing commas like 1,25,000)
+            let int_part: i64 = 0
+            let digit_count: u64 = 0
+            let p = i
+            while p < n && (is_digit(text[p]) || (text[p] == 44 && p + 1 < n && is_digit(text[p + 1]))) {
+                if is_digit(text[p]) {
+                    int_part = int_part * 10 + (text[p] - 48).to_i64()
+                    digit_count += 1
+                }
+                p += 1
+            }
+
+            // Optional fractional part (up to 3 digits for k/lakh precision, kept as tenths of paise)
+            let frac_val: i64 = 0
+            let frac_scale: i64 = 1
+            if p < n && text[p] == 46 && p + 1 < n && is_digit(text[p + 1]) {
+                p += 1
+                let fdigits: u64 = 0
+                while p < n && is_digit(text[p]) {
+                    if fdigits < 3 {
+                        frac_val = frac_val * 10 + (text[p] - 48).to_i64()
+                        frac_scale *= 10
+                        fdigits += 1
+                    }
+                    p += 1
+                }
+            }
+
+            // Advance past this number for the outer loop
+            i = p
+
+            let next_is_date_sep = p < n && (text[p] == 45 || text[p] == 47)
+            let look_currency = is_currency_before(text, start)
+
+            // Skip dates like 2026-12-25 or 25/12/2026
+            if !look_currency && (prev_is_date_sep || next_is_date_sep) {
+                continue
+            }
+            // Skip digits attached to words like "item2"
+            if prev_is_alpha && !look_currency {
+                continue
+            }
+            // Skip standalone percentage like "10%"
+            if p < n && text[p] == 37 {
+                continue
+            }
+
+            // Check suffix multiplier: k (x1000) or lakh/lac (x100000)
+            let mult: i64 = 100 // default: rupees -> paise
+            let after_mult = p
+            let mp = p
+            while mp < n && is_space(text[mp]) {
+                mp += 1
+            }
+            let mw_start = mp
+            while mp < n && is_alpha(text[mp]) {
+                mp += 1
+            }
+            let mw_len = mp - mw_start
+            let has_mult = false
+            if mw_len == 1 && (ascii_lower(text[mw_start]) == 107) { // 'k'
+                // Only treat 'k' as thousand if glued or followed by non-alpha
+                if mw_start == p || !is_alpha(text[mw_start]) {
+                    mult = 100000 // 1000 * 100 paise
+                    after_mult = mp
+                    has_mult = true
+                }
+            } else if eq_slice_ci(text, mw_start, mw_len, "lakh") || eq_slice_ci(text, mw_start, mw_len, "lakhs") || eq_slice_ci(text, mw_start, mw_len, "lac") || eq_slice_ci(text, mw_start, mw_len, "lacs") {
+                mult = 10000000 // 100000 * 100 paise
+                after_mult = mp
+                has_mult = true
+            }
+
+            // Skip quantity units & month tokens (unless explicitly tagged with currency or k/lakh)
+            if !look_currency && !has_mult {
+                if is_non_amount_unit_after(text, p) || is_month_before(text, start) {
+                    continue
+                }
+                // Skip bare 4-digit year 2020..2039 when not preceded by currency/verb
+                if digit_count == 4 && int_part >= 2020 && int_part <= 2039 && !is_amount_verb_before(text, start) {
+                    continue
+                }
+            }
+
+            // Compute paise cleanly: int_part * mult + round(frac_val * mult / frac_scale)
+            let paise = int_part * mult + (frac_val * mult + frac_scale / 2) / frac_scale
+            if paise <= 0 {
+                continue
+            }
+
+            // Priority:
+            //   3 = explicit currency prefix (₹450, Rs 1200)
+            //   2 = action verb prefix (spent 450, total 500, paid 200)
+            //   1 = standalone number
+            let prio: i32 = if look_currency {
+                3
+            } else if is_amount_verb_before(text, start) {
+                2
+            } else {
+                1
+            }
+
+            // Prefer higher priority; on tie: prefer larger value for prio 1/3, or first verb match (e.g. "total 500, 200 food")
+            if prio > best_prio || (prio == best_prio && prio != 2 && paise > best_paise) {
+                best_prio = prio
+                best_paise = paise
+            }
+            let _ = after_mult
+        } else {
+            i += 1
+        }
+    }
+
+    best_paise
+}
+
+// ── 2. Transaction Type Detection ────────────────────────────────────────────
+
+@export("sa_detect_type")
+pub fn sa_detect_type(text: [u8]) -> u8 {
+    if contains_word_ci(text, "transfer")
+        || contains_word_ci(text, "transferred")
+        || contains_word_ci(text, "moved")
+        || contains_word_ci(text, "withdrew")
+        || contains_word_ci(text, "atm")
+        || contains_word_ci(text, "deposited")
+    {
+        return TX_TRANSFER
+    }
+    if contains_word_ci(text, "salary")
+        || contains_word_ci(text, "received")
+        || contains_word_ci(text, "credited")
+        || contains_word_ci(text, "earned")
+        || contains_word_ci(text, "income")
+        || contains_word_ci(text, "bonus")
+        || contains_word_ci(text, "refund")
+        || contains_word_ci(text, "cashback")
+        || contains_word_ci(text, "dividend")
+        || contains_word_ci(text, "paycheck")
+        || contains_word_ci(text, "reimbursed")
+        || contains_word_ci(text, "freelance")
+    {
+        return TX_INCOME
+    }
+    if contains_word_ci(text, "invested")
+        || contains_word_ci(text, "sip")
+        || contains_word_ci(text, "mutual")
+        || contains_word_ci(text, "stock")
+        || contains_word_ci(text, "stocks")
+        || contains_word_ci(text, "shares")
+        || contains_word_ci(text, "equity")
+        || contains_word_ci(text, "nifty")
+        || contains_word_ci(text, "etf")
+        || contains_word_ci(text, "ppf")
+        || contains_word_ci(text, "nps")
+        || contains_word_ci(text, "zerodha")
+        || contains_word_ci(text, "groww")
+    {
+        return TX_INVESTMENT
+    }
+    if contains_word_ci(text, "emi")
+        || contains_word_ci(text, "loan")
+        || contains_word_ci(text, "repaid")
+        || contains_word_ci(text, "borrowed")
+        || contains_word_ci(text, "lent")
+        || contains_word_ci(text, "repayment")
+        || contains_word_ci(text, "debt")
+    {
+        return TX_DEBT
+    }
+    TX_EXPENSE
+}
+
+// ── 3. Date Extraction ───────────────────────────────────────────────────────
+
+// Writes (date_mode, date_value). Returns DATE_NONE / DATE_OFFSET / DATE_ABSOLUTE / DATE_MONTH_DAY.
+fn extract_date(text: [u8], mut out_value: [u8]) -> u8 {
+    let n = text.len()
+    // Relative phrases first
+    if contains_word_ci(text, "yesterday") || contains_word_ci(text, "yday") {
+        // Check "day before yesterday"
+        if contains_word_ci(text, "before") && contains_word_ci(text, "day") {
+            write_i32_le(mut out_value, 0, -2)
+        } else {
+            write_i32_le(mut out_value, 0, -1)
+        }
+        return DATE_OFFSET
+    }
+    if contains_word_ci(text, "tomorrow") || contains_word_ci(text, "tmrw") {
+        write_i32_le(mut out_value, 0, 1)
+        return DATE_OFFSET
+    }
+    if contains_word_ci(text, "today") {
+        write_i32_le(mut out_value, 0, 0)
+        return DATE_OFFSET
+    }
+
+    // Numeric dates: YYYY-MM-DD or DD/MM/YYYY or DD-MM-YYYY
+    let i: u64 = 0
+    while i < n {
+        if is_digit(text[i]) {
+            let p1 = i
+            while p1 < n && is_digit(text[p1]) { p1 += 1 }
+            let l1 = p1 - i
+            if p1 < n && (text[p1] == 45 || text[p1] == 47) {
+                let sep = text[p1]
+                let s2 = p1 + 1
+                let p2 = s2
+                while p2 < n && is_digit(text[p2]) { p2 += 1 }
+                let l2 = p2 - s2
+                if p2 < n && text[p2] == sep {
+                    let s3 = p2 + 1
+                    let p3 = s3
+                    while p3 < n && is_digit(text[p3]) { p3 += 1 }
+                    let l3 = p3 - s3
+                    if l1 == 4 && l2 >= 1 && l2 <= 2 && l3 >= 1 && l3 <= 2 {
+                        let y = parse_uint_slice(text, i, l1)
+                        let m = parse_uint_slice(text, s2, l2)
+                        let d = parse_uint_slice(text, s3, l3)
+                        if y >= 2000 && y <= 2099 && m >= 1 && m <= 12 && d >= 1 && d <= 31 {
+                            write_i32_le(mut out_value, 0, y * 10000 + m * 100 + d)
+                            return DATE_ABSOLUTE
+                        }
+                    }
+                    if l1 >= 1 && l1 <= 2 && l2 >= 1 && l2 <= 2 && l3 == 4 {
+                        let d = parse_uint_slice(text, i, l1)
+                        let m = parse_uint_slice(text, s2, l2)
+                        let y = parse_uint_slice(text, s3, l3)
+                        if y >= 2000 && y <= 2099 && m >= 1 && m <= 12 && d >= 1 && d <= 31 {
+                            write_i32_le(mut out_value, 0, y * 10000 + m * 100 + d)
+                            return DATE_ABSOLUTE
+                        }
+                    }
+                }
+            }
+            i = p1 + 1
+        } else {
+            i += 1
+        }
+    }
+
+    // Named month dates: "12 Dec", "12th Dec", "Dec 12"
+    let j: u64 = 0
+    while j < n {
+        if is_alpha(text[j]) {
+            let ws = j
+            while j < n && is_alpha(text[j]) { j += 1 }
+            let wl = j - ws
+            let m = month_number(text, ws, wl)
+            if m > 0 {
+                // Check day right after month: "Dec 12"
+                let p = j
+                while p < n && is_space(text[p]) { p += 1 }
+                if p < n && is_digit(text[p]) {
+                    let ds = p
+                    while p < n && is_digit(text[p]) { p += 1 }
+                    let dl = p - ds
+                    if dl >= 1 && dl <= 2 {
+                        let d = parse_uint_slice(text, ds, dl)
+                        if d >= 1 && d <= 31 {
+                            write_i32_le(mut out_value, 0, m * 100 + d)
+                            return DATE_MONTH_DAY
+                        }
+                    }
+                }
+                // Check day right before month: "12 Dec" or "12th Dec"
+                let q = ws
+                while q > 0 && is_space(text[q - 1]) { q -= 1 }
+                // Skip optional ordinal suffix st/nd/rd/th
+                if q >= 2 {
+                    let sfx_ok = eq_slice_ci(text, q - 2, 2, "st")
+                        || eq_slice_ci(text, q - 2, 2, "nd")
+                        || eq_slice_ci(text, q - 2, 2, "rd")
+                        || eq_slice_ci(text, q - 2, 2, "th")
+                    if sfx_ok {
+                        q -= 2
+                    }
+                }
+                let de = q
+                while q > 0 && is_digit(text[q - 1]) { q -= 1 }
+                let dl = de - q
+                if dl >= 1 && dl <= 2 {
+                    let d = parse_uint_slice(text, q, dl)
+                    if d >= 1 && d <= 31 {
+                        write_i32_le(mut out_value, 0, m * 100 + d)
+                        return DATE_MONTH_DAY
+                    }
+                }
+            }
+        } else {
+            j += 1
+        }
+    }
+
+    write_i32_le(mut out_value, 0, 0)
+    DATE_NONE
+}
+
+// ── 4. Built-in Keyword Category Group Hint ──────────────────────────────────
+
+@export("sa_suggest_category_group")
+pub fn sa_suggest_category_group(text: [u8]) -> u8 {
+    // Groceries & essentials
+    if contains_word_ci(text, "zepto")
+        || contains_word_ci(text, "blinkit")
+        || contains_word_ci(text, "instamart")
+        || contains_word_ci(text, "bigbasket")
+        || contains_word_ci(text, "dmart")
+        || contains_word_ci(text, "grocery")
+        || contains_word_ci(text, "groceries")
+        || contains_word_ci(text, "supermarket")
+        || contains_word_ci(text, "kirana")
+        || contains_word_ci(text, "milk")
+        || contains_word_ci(text, "eggs")
+        || contains_word_ci(text, "egg")
+        || contains_word_ci(text, "onion")
+        || contains_word_ci(text, "onions")
+        || contains_word_ci(text, "tomato")
+        || contains_word_ci(text, "potato")
+        || contains_word_ci(text, "rice")
+        || contains_word_ci(text, "dal")
+        || contains_word_ci(text, "veggies")
+        || contains_word_ci(text, "vegetables")
+        || contains_word_ci(text, "fruits")
+        || contains_word_ci(text, "chicken")
+        || contains_word_ci(text, "mutton")
+        || contains_word_ci(text, "fish")
+        || contains_word_ci(text, "curd")
+        || contains_word_ci(text, "paneer")
+        || contains_word_ci(text, "bread")
+    {
+        return GROUP_GROCERIES
+    }
+    // Food & dining
+    if contains_word_ci(text, "swiggy")
+        || contains_word_ci(text, "zomato")
+        || contains_word_ci(text, "dinner")
+        || contains_word_ci(text, "lunch")
+        || contains_word_ci(text, "breakfast")
+        || contains_word_ci(text, "coffee")
+        || contains_word_ci(text, "tea")
+        || contains_word_ci(text, "starbucks")
+        || contains_word_ci(text, "restaurant")
+        || contains_word_ci(text, "cafe")
+        || contains_word_ci(text, "pizza")
+        || contains_word_ci(text, "burger")
+        || contains_word_ci(text, "biryani")
+        || contains_word_ci(text, "snack")
+        || contains_word_ci(text, "snacks")
+        || contains_word_ci(text, "food")
+        || contains_word_ci(text, "hotel")
+    {
+        return GROUP_FOOD
+    }
+    // Transport
+    if contains_word_ci(text, "uber")
+        || contains_word_ci(text, "ola")
+        || contains_word_ci(text, "rapido")
+        || contains_word_ci(text, "lyft")
+        || contains_word_ci(text, "petrol")
+        || contains_word_ci(text, "diesel")
+        || contains_word_ci(text, "fuel")
+        || contains_word_ci(text, "gas")
+        || contains_word_ci(text, "bus")
+        || contains_word_ci(text, "train")
+        || contains_word_ci(text, "metro")
+        || contains_word_ci(text, "auto")
+        || contains_word_ci(text, "cab")
+        || contains_word_ci(text, "parking")
+        || contains_word_ci(text, "toll")
+        || contains_word_ci(text, "flight")
+    {
+        return GROUP_TRANSPORT
+    }
+    // Utilities
+    if contains_word_ci(text, "electricity")
+        || contains_word_ci(text, "electric")
+        || contains_word_ci(text, "eb")
+        || contains_word_ci(text, "power")
+        || contains_word_ci(text, "water")
+        || contains_word_ci(text, "wifi")
+        || contains_word_ci(text, "internet")
+        || contains_word_ci(text, "broadband")
+        || contains_word_ci(text, "recharge")
+        || contains_word_ci(text, "mobile")
+        || contains_word_ci(text, "phone")
+        || contains_word_ci(text, "airtel")
+        || contains_word_ci(text, "jio")
+        || contains_word_ci(text, "cylinder")
+        || contains_word_ci(text, "lpg")
+    {
+        return GROUP_UTILITIES
+    }
+    // Housing
+    if contains_word_ci(text, "rent")
+        || contains_word_ci(text, "maintenance")
+        || contains_word_ci(text, "society")
+        || contains_word_ci(text, "plumber")
+        || contains_word_ci(text, "electrician")
+    {
+        return GROUP_HOUSING
+    }
+    // Entertainment
+    if contains_word_ci(text, "netflix")
+        || contains_word_ci(text, "spotify")
+        || contains_word_ci(text, "prime")
+        || contains_word_ci(text, "hotstar")
+        || contains_word_ci(text, "movie")
+        || contains_word_ci(text, "movies")
+        || contains_word_ci(text, "cinema")
+        || contains_word_ci(text, "theatre")
+        || contains_word_ci(text, "game")
+        || contains_word_ci(text, "steam")
+    {
+        return GROUP_ENTERTAINMENT
+    }
+    // Shopping
+    if contains_word_ci(text, "amazon")
+        || contains_word_ci(text, "flipkart")
+        || contains_word_ci(text, "myntra")
+        || contains_word_ci(text, "ajio")
+        || contains_word_ci(text, "mall")
+        || contains_word_ci(text, "clothes")
+        || contains_word_ci(text, "shirt")
+        || contains_word_ci(text, "shoes")
+        || contains_word_ci(text, "shopping")
+    {
+        return GROUP_SHOPPING
+    }
+    // Health
+    if contains_word_ci(text, "doctor")
+        || contains_word_ci(text, "hospital")
+        || contains_word_ci(text, "clinic")
+        || contains_word_ci(text, "pharmacy")
+        || contains_word_ci(text, "medicine")
+        || contains_word_ci(text, "medicines")
+        || contains_word_ci(text, "apollo")
+        || contains_word_ci(text, "gym")
+        || contains_word_ci(text, "fitness")
+        || contains_word_ci(text, "tablet")
+    {
+        return GROUP_HEALTH
+    }
+    // Education
+    if contains_word_ci(text, "school")
+        || contains_word_ci(text, "tuition")
+        || contains_word_ci(text, "course")
+        || contains_word_ci(text, "udemy")
+        || contains_word_ci(text, "book")
+        || contains_word_ci(text, "books")
+        || contains_word_ci(text, "college")
+        || contains_word_ci(text, "fees")
+    {
+        return GROUP_EDUCATION
+    }
+    // Personal Care
+    if contains_word_ci(text, "salon")
+        || contains_word_ci(text, "haircut")
+        || contains_word_ci(text, "barber")
+        || contains_word_ci(text, "spa")
+        || contains_word_ci(text, "cosmetics")
+    {
+        return GROUP_PERSONAL_CARE
+    }
+    // Income
+    if contains_word_ci(text, "salary")
+        || contains_word_ci(text, "paycheck")
+        || contains_word_ci(text, "dividend")
+        || contains_word_ci(text, "bonus")
+        || contains_word_ci(text, "freelance")
+        || contains_word_ci(text, "cashback")
+        || contains_word_ci(text, "refund")
+    {
+        return GROUP_INCOME
+    }
+    // Investment
+    if contains_word_ci(text, "sip")
+        || contains_word_ci(text, "mutual")
+        || contains_word_ci(text, "stock")
+        || contains_word_ci(text, "stocks")
+        || contains_word_ci(text, "zerodha")
+        || contains_word_ci(text, "groww")
+        || contains_word_ci(text, "etf")
+        || contains_word_ci(text, "ppf")
+        || contains_word_ci(text, "nps")
+    {
+        return GROUP_INVESTMENT
+    }
+    // Debt
+    if contains_word_ci(text, "emi")
+        || contains_word_ci(text, "loan")
+        || contains_word_ci(text, "repayment")
+    {
+        return GROUP_DEBT
+    }
+    GROUP_NONE
+}
+
+// ── 5. Candidate Matching (Categories & Accounts) ────────────────────────────
+
+// Scores how strongly candidate `blob[c_start..c_start+c_len]` matches `text`.
+// Returns 0..100.
+fn score_candidate_against_text(
+    text: [u8],
+    blob: [u8],
+    c_start: u64,
+    c_len: u64,
+) -> i32 {
+    if c_len == 0 || text.len() == 0 {
+        return 0
+    }
+
+    // 1. Exact full phrase match on word boundary (longest wins tie)
+    if contains_phrase_blob_ci(text, blob, c_start, c_len) {
+        let bonus: i32 = if c_len >= 12 { 4 } else if c_len >= 8 { 2 } else { 0 }
+        let s = 94 + bonus
+        return if s > 99 { 99 } else { s }
+    }
+
+    // 2. Token-by-token overlap + fuzzy Levenshtein match
+    let best_token_score: i32 = 0
+    let matched_tokens: i32 = 0
+    let meaningful_tokens: i32 = 0
+
+    let cs = c_start
+    let c_end = c_start + c_len
+    while cs < c_end {
+        while cs < c_end && !is_alnum(blob[cs]) { cs += 1 }
+        if cs >= c_end { break }
+        let ce = cs
+        while ce < c_end && is_alnum(blob[ce]) { ce += 1 }
+        let cl = ce - cs
+        cs = ce
+
+        if cl < 3 || is_stop_word(blob, ce - cl, cl) {
+            continue
+        }
+        meaningful_tokens += 1
+
+        // Exact token match inside text
+        if contains_phrase_blob_ci(text, blob, ce - cl, cl) {
+            matched_tokens += 1
+            if best_token_score < 85 {
+                best_token_score = 85
+            }
+            continue
+        }
+
+        // Fuzzy match against each word in text
+        let max_d: i32 = if cl >= 6 { 2 } else if cl >= 4 { 1 } else { 0 }
+        if max_d == 0 {
+            continue
+        }
+        let ts: u64 = 0
+        let tn = text.len()
+        while ts < tn {
+            while ts < tn && !is_alnum(text[ts]) { ts += 1 }
+            if ts >= tn { break }
+            let te = ts
+            while te < tn && is_alnum(text[te]) { te += 1 }
+            let tl = te - ts
+            ts = te
+            if tl < 3 || is_stop_word(text, te - tl, tl) {
+                continue
+            }
+            let diff = if tl > cl { tl - cl } else { cl - tl }
+            if diff.to_i32() > max_d {
+                continue
+            }
+            let d = edit_distance_slice(text, te - tl, tl, blob, ce - cl, cl)
+            if d <= max_d {
+                let sc = if d == 1 { 72 } else { 62 }
+                if sc > best_token_score {
+                    best_token_score = sc
+                    matched_tokens += 1
+                }
+                break
+            }
+        }
+    }
+
+    if matched_tokens > 1 && meaningful_tokens > 1 {
+        let boosted = best_token_score + 6
+        return if boosted > 92 { 92 } else { boosted }
+    }
+    best_token_score
+}
+
+@export("sa_match_candidate")
+pub fn sa_match_candidate(
+    text: [u8],
+    candidates_blob: [u8],
+    mut out_score: [u8],
+) -> i32 {
+    if out_score.len() < 4 {
+        return -2
+    }
+    if text.len() == 0 || candidates_blob.len() == 0 {
+        write_i32_le(mut out_score, 0, 0)
+        return -1
+    }
+
+    let best_idx: i32 = -1
+    let best_score: i32 = 0
+    let best_len: u64 = 0
+    let cand_idx: i32 = 0
+    let start: u64 = 0
+    let blob_len = candidates_blob.len()
+
+    let i: u64 = 0
+    while i <= blob_len {
+        let at_end = i == blob_len
+        let is_sep = !at_end && candidates_blob[i] == 10 // '\n'
+        if at_end || is_sep {
+            let seg_len = i - start
+            if seg_len > 0 {
+                let clean_len = if candidates_blob[start + seg_len - 1] == 13 {
+                    seg_len - 1
+                } else {
+                    seg_len
+                }
+                if clean_len > 0 {
+                    let s = score_candidate_against_text(text, candidates_blob, start, clean_len)
+                    if s > best_score || (s == best_score && s > 0 && clean_len > best_len) {
+                        best_score = s
+                        best_idx = cand_idx
+                        best_len = clean_len
+                    }
+                }
+            }
+            cand_idx += 1
+            start = i + 1
+        }
+        i += 1
+    }
+
+    write_i32_le(mut out_score, 0, best_score)
+    best_idx
+}
+
+// ── 6. Split Hint Detection ──────────────────────────────────────────────────
+
+fn detect_split_hint(text: [u8]) -> u8 {
+    if contains_word_ci(text, "split") {
+        return 1
+    }
+    // Count distinct currency/number tokens that look like amounts (at least 3 for "total, a, b", or 2 with "and"/comma)
+    let has_and_or_comma = contains_word_ci(text, "and")
+    if !has_and_or_comma {
+        for k in 0..text.len() {
+            if text[k] == 44 { // ','
+                has_and_or_comma = true
+                break
+            }
+        }
+    }
+    if !has_and_or_comma {
+        return 0
+    }
+    let amt_count: i32 = 0
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        if is_digit(text[i]) {
+            let start = i
+            while i < n && (is_digit(text[i]) || text[i] == 46 || text[i] == 44) {
+                i += 1
+            }
+            let curr = is_currency_before(text, start)
+            if curr || (!is_non_amount_unit_after(text, i) && !is_month_before(text, start)) {
+                amt_count += 1
+            }
+        } else {
+            i += 1
+        }
+    }
+    if amt_count >= 3 { 1 } else { 0 }
+}
+
+// ── 7. Combined Transaction Parser ───────────────────────────────────────────
+
+@export("sa_parse_transaction")
+pub fn sa_parse_transaction(
+    text: [u8],
+    categories_blob: [u8],
+    accounts_blob: [u8],
+    mut out: [u8],
+) -> i32 {
+    if out.len() < SA_RESULT_SIZE {
+        return -1
+    }
+    for k in 0..SA_RESULT_SIZE {
+        out[k] = 0
+    }
+
+    let amount_paise = sa_extract_amount_paise(text)
+    let tx_type = sa_detect_type(text)
+    let group = sa_suggest_category_group(text)
+    let split_hint = detect_split_hint(text)
+
+    let date_buf: Vec<u8> = Vec.filled(4, 0)
+    let date_mode = extract_date(text, mut date_buf[0..date_buf.len()])
+    let date_val = (date_buf[0].to_u32()
+        | (date_buf[1].to_u32() << 8)
+        | (date_buf[2].to_u32() << 16)
+        | (date_buf[3].to_u32() << 24)).to_i32()
+
+    let cat_score_buf: Vec<u8> = Vec.filled(4, 0)
+    let cat_idx = sa_match_candidate(text, categories_blob, mut cat_score_buf[0..cat_score_buf.len()])
+    let cat_score = (cat_score_buf[0].to_u32()
+        | (cat_score_buf[1].to_u32() << 8)
+        | (cat_score_buf[2].to_u32() << 16)
+        | (cat_score_buf[3].to_u32() << 24)).to_i32()
+
+    let acc_score_buf: Vec<u8> = Vec.filled(4, 0)
+    let acc_idx = sa_match_candidate(text, accounts_blob, mut acc_score_buf[0..acc_score_buf.len()])
+    let acc_score = (acc_score_buf[0].to_u32()
+        | (acc_score_buf[1].to_u32() << 8)
+        | (acc_score_buf[2].to_u32() << 16)
+        | (acc_score_buf[3].to_u32() << 24)).to_i32()
+
+    // Confidence scoring (0..100)
+    let conf: i32 = 0
+    if amount_paise > 0 { conf += 45 }
+    if cat_idx >= 0 {
+        conf += 25
+    } else if group != GROUP_NONE {
+        conf += 18
+    }
+    if acc_idx >= 0 { conf += 15 }
+    if date_mode != DATE_NONE { conf += 10 }
+    if tx_type != TX_EXPENSE { conf += 5 }
+    if conf > 100 { conf = 100 }
+
+    write_i64_le(mut out, 0, amount_paise)
+    write_i32_le(mut out, 8, date_val)
+    write_i32_le(mut out, 12, cat_idx)
+    write_i32_le(mut out, 16, acc_idx)
+    out[20] = tx_type
+    out[21] = conf.to_u8()
+    out[22] = date_mode
+    out[23] = group
+    write_i32_le(mut out, 24, cat_score)
+    write_i32_le(mut out, 28, acc_score)
+    write_i32_le(mut out, 32, -1)
+    out[36] = split_hint
+    0
+}
+
+// ── Blood Unit Tests ─────────────────────────────────────────────────────────
+
+test "extracts INR amounts and skips grocery quantities" {
+    let s1 = std.bytes.of_str("Spent 450 at Zepto on 1L milk, 12 eggs, and 1kg onion")
+    assert sa_extract_amount_paise(s1.view_of()) == 45000
+
+    let s2 = std.bytes.of_str("Paid Rs. 1,250.50 for electricity bill via HDFC")
+    assert sa_extract_amount_paise(s2.view_of()) == 125050
+
+    let s3 = std.bytes.of_str("Got salary 1.5k bonus yesterday")
+    assert sa_extract_amount_paise(s3.view_of()) == 150000
+
+    let s4 = std.bytes.of_str("500 total, 200 food, 300 fuel")
+    assert sa_extract_amount_paise(s4.view_of()) == 50000
+
+    let s5 = std.bytes.of_str("Bought ₹890 dinner on 12 Dec")
+    assert sa_extract_amount_paise(s5.view_of()) == 89000
+}
+
+test "detects transaction types accurately" {
+    let s1 = std.bytes.of_str("Spent 450 on groceries")
+    assert sa_detect_type(s1.view_of()) == TX_EXPENSE
+
+    let s2 = std.bytes.of_str("Received salary 50000 yesterday")
+    assert sa_detect_type(s2.view_of()) == TX_INCOME
+
+    let s3 = std.bytes.of_str("Transferred 5000 to savings")
+    assert sa_detect_type(s3.view_of()) == TX_TRANSFER
+
+    let s4 = std.bytes.of_str("Invested 10000 in mutual fund SIP")
+    assert sa_detect_type(s4.view_of()) == TX_INVESTMENT
+
+    let s5 = std.bytes.of_str("Paid home loan EMI 25000")
+    assert sa_detect_type(s5.view_of()) == TX_DEBT
+}
+
+test "parses relative, numeric, and named dates" {
+    let db: Vec<u8> = Vec.filled(4, 0)
+
+    let s1 = std.bytes.of_str("Spent 200 on coffee yesterday")
+    assert extract_date(s1.view_of(), mut db[0..db.len()]) == DATE_OFFSET
+    assert db[0] == 255 // -1 LE
+
+    let s2 = std.bytes.of_str("Paid 900 on 2026-12-25 for dinner")
+    assert extract_date(s2.view_of(), mut db[0..db.len()]) == DATE_ABSOLUTE
+    let ymd = (db[0].to_u32() | (db[1].to_u32() << 8) | (db[2].to_u32() << 16) | (db[3].to_u32() << 24)).to_i32()
+    assert ymd == 20261225
+
+    let s3 = std.bytes.of_str("Paid 350 for cab on 12 Dec")
+    assert extract_date(s3.view_of(), mut db[0..db.len()]) == DATE_MONTH_DAY
+    let md = (db[0].to_u32() | (db[1].to_u32() << 8) | (db[2].to_u32() << 16) | (db[3].to_u32() << 24)).to_i32()
+    assert md == 1212
+}
+
+test "fuzzy matches user categories and accounts" {
+    let cats = std.bytes.of_str("Food & Dining\nGroceries\nTransport\nUtilities\n")
+    let accs = std.bytes.of_str("HDFC Savings\nICICI Credit Card\nCash Wallet\n")
+    let sc: Vec<u8> = Vec.filled(4, 0)
+
+    let s1 = std.bytes.of_str("Spent 450 on grocries via hdfc")
+    assert sa_match_candidate(s1.view_of(), cats.view_of(), mut sc[0..sc.len()]) == 1
+    assert sa_match_candidate(s1.view_of(), accs.view_of(), mut sc[0..sc.len()]) == 0
+
+    let s2 = std.bytes.of_str("Paid 2000 via icici card")
+    assert sa_match_candidate(s2.view_of(), accs.view_of(), mut sc[0..sc.len()]) == 1
+}
+
+test "built-in keyword category group hints" {
+    let s1 = std.bytes.of_str("Spent 450 at Zepto on milk")
+    assert sa_suggest_category_group(s1.view_of()) == GROUP_GROCERIES
+
+    let s2 = std.bytes.of_str("Ordered biryani on Swiggy 380")
+    assert sa_suggest_category_group(s2.view_of()) == GROUP_FOOD
+
+    let s3 = std.bytes.of_str("Uber ride 220 yesterday")
+    assert sa_suggest_category_group(s3.view_of()) == GROUP_TRANSPORT
+}

@@ -1,0 +1,6 @@
+Package {
+    name: "smart_add"
+    ffi: Ffi {
+        symbols: ["sa_*"]
+    }
+}
