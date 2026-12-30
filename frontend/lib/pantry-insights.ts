@@ -223,6 +223,9 @@ export function formatShoppingListText(items: ShoppingListItem[]): string {
 // ─────────────────────────────────────────────────────────────────────────────
 
 export interface PricePoint {
+  ledgerId: string;
+  transactionId?: string;
+  source?: string;
   date: string;
   label: string;
   normalizedPrice: number; // ₹ per kg / ₹ per L / ₹ per pc / ₹ per pack
@@ -307,6 +310,9 @@ export function computeItemPriceHistory(
     if (rawUnitPrice !== undefined) {
       const normalized = normalizeUnitPrice(rawUnitPrice, effectiveBaseUnit);
       points.push({
+        ledgerId: entry.id,
+        transactionId: entry.transactionId,
+        source: entry.source,
         date: entry.date,
         label: shortDateLabel(entry.date),
         normalizedPrice: normalized.value,
@@ -317,6 +323,9 @@ export function computeItemPriceHistory(
       });
     } else if (entry.totalPrice && entry.totalPrice > 0) {
       points.push({
+        ledgerId: entry.id,
+        transactionId: entry.transactionId,
+        source: entry.source,
         date: entry.date,
         label: shortDateLabel(entry.date),
         normalizedPrice: round2(entry.totalPrice),

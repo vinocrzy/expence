@@ -155,6 +155,25 @@ export function usePantry(transactions: Transaction[], categories: Category[]) {
     return pantryService.updateSettings(householdId, patch);
   }, []);
 
+  const linkTransactionToItem = useCallback(
+    async (input: {
+      pantryItemId: string;
+      transaction: Transaction;
+      price: number;
+      quantity?: number;
+      baseUnit?: PantryItem['baseUnit'];
+      rawQuantity?: string;
+    }) => {
+      const householdId = await getHouseholdId();
+      return pantryService.linkTransactionToItem(householdId, input);
+    },
+    [],
+  );
+
+  const unlinkLedgerEntry = useCallback(async (ledgerId: string) => {
+    return pantryService.unlinkLedgerEntry(ledgerId);
+  }, []);
+
   return {
     items,
     ledger,
@@ -175,6 +194,8 @@ export function usePantry(transactions: Transaction[], categories: Category[]) {
     ingestTransaction,
     applyBatchAutoIngest,
     skipTransaction,
+    linkTransactionToItem,
+    unlinkLedgerEntry,
     updateSettings,
   };
 }

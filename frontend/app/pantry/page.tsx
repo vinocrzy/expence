@@ -90,6 +90,8 @@ export default function PantryPage() {
     ingestTransaction,
     applyBatchAutoIngest,
     skipTransaction,
+    linkTransactionToItem,
+    unlinkLedgerEntry,
     updateSettings,
   } = usePantry(transactions, categories);
 
@@ -104,6 +106,10 @@ export default function PantryPage() {
   const [isShoppingOpen, setIsShoppingOpen] = useState(false);
   const [isInsightsOpen, setIsInsightsOpen] = useState(false);
   const [insightItem, setInsightItem] = useState<PantryItem | undefined>(undefined);
+  const activeInsightItem = useMemo(
+    () => (insightItem ? items.find((i) => i.id === insightItem.id) ?? insightItem : undefined),
+    [insightItem, items],
+  );
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
 
   const filteredItems = useMemo(() => {
@@ -717,10 +723,20 @@ export default function PantryPage() {
           setIsInsightsOpen(false);
           setInsightItem(undefined);
         }}
-        item={insightItem}
+        item={activeInsightItem}
         ledger={ledger}
         spendSummary={spendSummary}
+        transactions={transactions}
+        categories={categories}
         onSelectItem={(selected) => setInsightItem(selected)}
+        onLinkTransaction={async (input) => {
+          await linkTransactionToItem(input);
+          showToast('Transaction linked to price chart', 'success');
+        }}
+        onUnlinkLedgerEntry={async (ledgerId) => {
+          await unlinkLedgerEntry(ledgerId);
+          showToast('Removed entry from price history', 'info');
+        }}
       />
 
       <PantrySettingsModal

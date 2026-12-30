@@ -753,4 +753,121 @@ export const pantryService = {
       events.emit(EVENTS.PANTRY_CHANGED);
     }
   },
+
+  /**
+   * Manually links an existing recorded expense transaction (or a portion of it)
+   * to a specific pantry item so it feeds into the item's price chart & history.
+   *
+   * Allows mapping ONE transaction (e.g. a supermarket bill) to multiple
+   * different pantry items, while blocking duplicate links for the exact same
+   * (transactionId, pantryItemId) pair.
+   */
+  async linkTransactionToItem(
+    householdId: string,
+    input: {
+      pantryItemId: string;
+      transaction: Transaction;
+      price: number;
+      quantity?: number;
+      baseUnit?: PantryBaseUnit;
+      rawQuantity?: string;
+    },
+  ): Promise<PantryLedgerEntry> {
+    const item = (await pantryDB.get(input.pantryItemId)) as unknown as PantryItem;
+    const itemLedger = await this.getLedger(householdId, input.pantryItemId);
+
+    const alreadyLinked = itemLedger.some(
+      (l) => l.transactionId === input.transaction.id && l.eventType === 'PURCHASE',
+    );
+    if (alreadyLinked) {
+      throw new Error('This transaction is already linked to this item.');
+    }
+
+    const now = new Date().toISOString();
+    const txDate = toDateOnly(input.transaction.date);
+    const effectiveUnit = input.baseUnit ?? item.baseUnit;
+    const cleanQty =
+      input.quantity !== undefined && Number.isFinite(input.quantity) && input.quantity > 0
+        ? roundQty(input.quantity)
+        : undefined;
+    const cleanPrice =
+      Number.isFinite(input.price) && input.price >= 0 ? roundQty(input.price) : 0;
+    const unitPrice =
+      cleanQty !== undefined && cleanQty > 0 && cleanPrice > 0
+        ? Math.round((cleanPrice / cleanQty) * 10000) / 10000
+        : undefined;
+
+    const ledgerId = `ledger_${uuidv4()}`;
+    const entry: PantryLedgerEntry = {
+      id: ledgerId,
+      _id: ledgerId,
+      docType: 'LEDGER',
+      householdId,
+      pantryItemId: item.id,
+      transactionId: input.transaction.id,
+      source: 'MANUAL',
+      eventType: 'PURCHASE',
+      quantityDelta: cleanQty,
+      baseUnit: effectiveUnit,
+      rawText: input.transaction.description || input.rawQuantity,
+      totalPrice: cleanPrice,
+      unitPrice,
+      date: txDate,
+      confidence: 1,
+      createdAt: now,
+    };
+
+    const allPurchaseDates = [
+      ...itemLedger.filter((l) => l.eventType === 'PURCHASE').map((l) => l.date),
+      txDate,
+    ];
+    const avgReorderDays = computeMedianReorderDays(allPurchaseDates);
+    const isNewerPurchase = !item.lastPurchasedDate || txDate >= item.lastPurchasedDate;
+
+    const updatedItem: PantryItem = {
+      ...item,
+      baseUnit: item.baseUnit ?? effectiveUnit,
+      lastPurchasedDate: isNewerPurchase ? txDate : item.lastPurchasedDate,
+      lastTotalPrice: isNewerPurchase ? cleanPrice : item.lastTotalPrice,
+      lastUnitPrice: isNewerPurchase && unitPrice !== undefined ? unitPrice : item.lastUnitPrice,
+      lastRawQuantity:
+        isNewerPurchase && input.rawQuantity ? input.rawQuantity : item.lastRawQuantity,
+      avgReorderDays: avgReorderDays ?? item.avgReorderDays,
+      updatedAt: now,
+    };
+
+    await pantryDB.bulkDocs([entry as any, updatedItem as any]);
+    events.emit(EVENTS.PANTRY_CHANGED);
+    return entry;
+  },
+
+  /**
+   * Removes a single ledger entry (e.g. an unlinked manual transaction) and
+   * recalculates the item's latest price metadata and reorder cadence.
+   */
+  async unlinkLedgerEntry(ledgerId: string): Promise<void> {
+    const entry = (await pantryDB.get(ledgerId)) as unknown as PantryLedgerEntry;
+    const item = (await pantryDB.get(entry.pantryItemId)) as unknown as PantryItem;
+
+    await pantryDB.remove(entry as any);
+
+    // Recompute purchase-derived stats from remaining purchase entries
+    const remainingLedger = (await this.getLedger(entry.householdId, entry.pantryItemId)).filter(
+      (l) => l.id !== ledgerId && l.eventType === 'PURCHASE',
+    );
+    const avgReorderDays = computeMedianReorderDays(remainingLedger.map((l) => l.date));
+    const latest = remainingLedger[0]; // getLedger returns sorted desc by date
+
+    const updatedItem: PantryItem = {
+      ...item,
+      lastPurchasedDate: latest?.date,
+      lastTotalPrice: latest?.totalPrice,
+      lastUnitPrice: latest?.unitPrice,
+      avgReorderDays,
+      updatedAt: new Date().toISOString(),
+    };
+
+    await pantryDB.put(updatedItem as any);
+    events.emit(EVENTS.PANTRY_CHANGED);
+  },
 };
