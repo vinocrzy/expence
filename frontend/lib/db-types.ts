@@ -485,6 +485,7 @@ export interface PantryItem {
   quantity?: number;
   baseUnit?: PantryBaseUnit;
   lastPurchasedDate?: string; // YYYY-MM-DD
+  lastCheckedDate?: string; // YYYY-MM-DD (last "Still have" check-in)
   lastUnitPrice?: number; // price per base unit (e.g. per g/ml/pcs) or per pack
   lastTotalPrice?: number;
   lastRawQuantity?: string; // e.g. "2 kg", "1 dozen"

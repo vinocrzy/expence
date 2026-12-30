@@ -3,6 +3,7 @@
 import { useState, useMemo } from 'react';
 import {
   Apple,
+  BarChart3,
   Carrot,
   Drumstick,
   Edit2,
@@ -14,8 +15,10 @@ import {
   Search,
   Settings2,
   ShoppingBasket,
+  ShoppingCart,
   Sparkles,
   Trash2,
+  TrendingUp,
   AlertTriangle,
   Clock,
   CheckCircle2,
@@ -24,9 +27,12 @@ import {
 import Navbar from '@/components/Navbar';
 import NativeHeader from '@/components/dashboard/NativeHeader';
 import AddPantryItemModal from '@/components/pantry/AddPantryItemModal';
+import FreshnessCheckInBanner from '@/components/pantry/FreshnessCheckInBanner';
+import ItemInsightsModal from '@/components/pantry/ItemInsightsModal';
 import PantrySettingsModal from '@/components/pantry/PantrySettingsModal';
 import ReceiptImportModal from '@/components/pantry/ReceiptImportModal';
 import ReviewTransactionsModal from '@/components/pantry/ReviewTransactionsModal';
+import ShoppingListModal from '@/components/pantry/ShoppingListModal';
 import { useAccounts, useCategories, useCreditCards, useTransactions } from '@/hooks/useLocalData';
 import { usePantry } from '@/hooks/usePantry';
 import { useToast } from '@/context/ToastContext';
@@ -67,13 +73,18 @@ export default function PantryPage() {
   const { showToast } = useToast();
   const {
     items,
+    ledger,
     settings,
     pendingScan,
     stats,
+    checkInItems,
+    shoppingList,
+    spendSummary,
     loading,
     addOrMergeManualItem,
     updateItem,
     updateStatus,
+    markStillHave,
     adjustQuantity,
     deleteItem,
     ingestTransaction,
@@ -90,6 +101,9 @@ export default function PantryPage() {
   const [editingItem, setEditingItem] = useState<PantryItem | undefined>(undefined);
   const [isReviewOpen, setIsReviewOpen] = useState(false);
   const [isImportOpen, setIsImportOpen] = useState(false);
+  const [isShoppingOpen, setIsShoppingOpen] = useState(false);
+  const [isInsightsOpen, setIsInsightsOpen] = useState(false);
+  const [insightItem, setInsightItem] = useState<PantryItem | undefined>(undefined);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
 
   const filteredItems = useMemo(() => {
@@ -215,6 +229,31 @@ export default function PantryPage() {
             </button>
 
             <button
+              onClick={() => setIsShoppingOpen(true)}
+              className="inline-flex items-center gap-2 px-3.5 py-2.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-gray-200 text-sm font-semibold transition-all"
+            >
+              <ShoppingCart className="w-4 h-4 text-amber-400" />
+              To Buy
+              {shoppingList.items.length > 0 && (
+                <span className="px-1.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/30 text-[11px] font-bold leading-none">
+                  {shoppingList.items.length}
+                </span>
+              )}
+            </button>
+
+            <button
+              onClick={() => {
+                setInsightItem(undefined);
+                setIsInsightsOpen(true);
+              }}
+              className="p-2.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-sky-300 hover:text-sky-200 transition-colors"
+              title="Price & spend insights"
+              aria-label="Price & spend insights"
+            >
+              <BarChart3 className="w-4 h-4" />
+            </button>
+
+            <button
               onClick={() => setIsImportOpen(true)}
               className="inline-flex items-center gap-2 px-3.5 py-2.5 rounded-xl bg-purple-500/15 hover:bg-purple-500/25 border border-purple-500/30 text-purple-200 text-sm font-semibold transition-all"
             >
@@ -282,6 +321,22 @@ export default function PantryPage() {
             </div>
           </div>
         )}
+
+        {/* Smart Freshness Check-In Nudges */}
+        <FreshnessCheckInBanner
+          candidates={checkInItems}
+          onStillHave={async (id) => {
+            await markStillHave(id);
+            showToast('Got it — we will check back later', 'info');
+          }}
+          onUpdateStatus={async (id, status) => {
+            await updateStatus(id, status);
+            showToast(
+              status === 'OUT' ? 'Added to your To Buy list' : 'Marked as running low',
+              status === 'OUT' ? 'warning' : 'info',
+            );
+          }}
+        />
 
         {/* Summary KPI Row */}
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
@@ -478,6 +533,17 @@ export default function PantryPage() {
                     <div className="flex items-center gap-1 shrink-0">
                       <button
                         onClick={() => {
+                          setInsightItem(item);
+                          setIsInsightsOpen(true);
+                        }}
+                        className="p-1.5 rounded-lg text-gray-500 hover:text-sky-400 hover:bg-sky-500/10 transition-colors"
+                        title="Price trend & purchase history"
+                        aria-label={`Insights for ${item.canonicalName}`}
+                      >
+                        <TrendingUp className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        onClick={() => {
                           setEditingItem(item);
                           setIsAddOpen(true);
                         }}
@@ -626,6 +692,35 @@ export default function PantryPage() {
             'success',
           );
         }}
+      />
+
+      <ShoppingListModal
+        isOpen={isShoppingOpen}
+        onClose={() => setIsShoppingOpen(false)}
+        shoppingList={shoppingList}
+        categories={categories}
+        accounts={accounts}
+        creditCards={creditCards}
+        onCompleted={({ itemCount, loggedExpense }) => {
+          showToast(
+            loggedExpense
+              ? `Restocked ${itemCount} items & logged expense`
+              : `Restocked ${itemCount} items`,
+            'success',
+          );
+        }}
+      />
+
+      <ItemInsightsModal
+        isOpen={isInsightsOpen}
+        onClose={() => {
+          setIsInsightsOpen(false);
+          setInsightItem(undefined);
+        }}
+        item={insightItem}
+        ledger={ledger}
+        spendSummary={spendSummary}
+        onSelectItem={(selected) => setInsightItem(selected)}
       />
 
       <PantrySettingsModal

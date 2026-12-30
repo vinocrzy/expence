@@ -4,6 +4,11 @@ import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { getHouseholdId } from '@/lib/localdb-services';
 import { pantryService, type IngestItemInput, type PendingScanResult } from '@/lib/pantry-service';
 import { DEFAULT_PANTRY_SETTINGS, getFreshnessState } from '@/lib/pantry-parser';
+import {
+  buildShoppingList,
+  computePantrySpendSummary,
+  getCheckInCandidates,
+} from '@/lib/pantry-insights';
 import { events, EVENTS } from '@/lib/events';
 import type {
   Category,
@@ -102,6 +107,17 @@ export function usePantry(transactions: Transaction[], categories: Category[]) {
     [],
   );
 
+  const checkInItems = useMemo(() => getCheckInCandidates(items), [items]);
+  const shoppingList = useMemo(() => buildShoppingList(items), [items]);
+  const spendSummary = useMemo(
+    () => computePantrySpendSummary(items, ledger, 90),
+    [items, ledger],
+  );
+
+  const markStillHave = useCallback(async (itemId: string) => {
+    return pantryService.markStillHave(itemId);
+  }, []);
+
   const updateStatus = useCallback(async (itemId: string, status: PantryStatus) => {
     return pantryService.updateStatus(itemId, status);
   }, []);
@@ -145,11 +161,15 @@ export function usePantry(transactions: Transaction[], categories: Category[]) {
     settings,
     pendingScan,
     stats,
+    checkInItems,
+    shoppingList,
+    spendSummary,
     loading,
     refresh: loadAll,
     addOrMergeManualItem,
     updateItem,
     updateStatus,
+    markStillHave,
     adjustQuantity,
     deleteItem,
     ingestTransaction,

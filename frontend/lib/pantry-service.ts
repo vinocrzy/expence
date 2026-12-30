@@ -282,6 +282,7 @@ export const pantryService = {
         | 'notes'
         | 'lastTotalPrice'
         | 'lastPurchasedDate'
+        | 'lastCheckedDate'
       >
     >,
   ): Promise<PantryItem> {
@@ -321,6 +322,20 @@ export const pantryService = {
       createdAt: now,
     };
     await pantryDB.put(ledgerEntry as any);
+    events.emit(EVENTS.PANTRY_CHANGED);
+    return updated;
+  },
+
+  async markStillHave(itemId: string): Promise<PantryItem> {
+    const doc = (await pantryDB.get(itemId)) as unknown as PantryItem;
+    const now = new Date().toISOString();
+    const updated: PantryItem = {
+      ...doc,
+      status: 'IN_STOCK',
+      lastCheckedDate: toDateOnly(now),
+      updatedAt: now,
+    };
+    await pantryDB.put(updated as any);
     events.emit(EVENTS.PANTRY_CHANGED);
     return updated;
   },
