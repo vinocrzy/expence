@@ -44,6 +44,7 @@ import CashFlowChart from '../../components/dashboard/CashFlowChart';
 import RecentActivity from '../../components/dashboard/RecentActivity';
 import TopCategories from '../../components/dashboard/TopCategories';
 import BudgetWidget from '../../components/dashboard/BudgetWidget';
+import PantryWidget from '../../components/dashboard/PantryWidget';
 import TransactionModal from '../../components/TransactionModal';
 import PiggyBankCard from '../../components/piggy/PiggyBankCard';
 
@@ -448,6 +449,11 @@ export default function DashboardPage() {
             {/* Monthly Budget Pulse */}
             <motion.div variants={fadeInUp}>
               <BudgetWidget />
+            </motion.div>
+
+            {/* Virtual Pantry Quick Peek */}
+            <motion.div variants={fadeInUp}>
+              <PantryWidget transactions={transactions} categories={categories} />
             </motion.div>
 
             {/* Top Spending (30D) */}
