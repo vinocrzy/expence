@@ -1,81 +1,34 @@
 'use client';
 
-import { useState } from 'react';
-import { exportReport, ReportType, ReportFormat, ReportFilters } from '@/lib/reports';
+import { useState, useCallback } from 'react';
+import {
+  buildReportFilename,
+  exportReport,
+  generateReportBlob,
+  type ReportFilters,
+  type ReportFormat,
+  type ReportResult,
+  type ReportType,
+} from '@/lib/reports';
 
 interface UseReportExportReturn {
   exportReport: (type: ReportType, format: ReportFormat, filters: ReportFilters) => Promise<void>;
+  exportPreparedReport: (
+    report: ReportResult,
+    format: ReportFormat,
+    options?: { tableId?: string }
+  ) => Promise<void>;
+  sharePreparedReport: (
+    report: ReportResult,
+    format: ReportFormat,
+    options?: { tableId?: string }
+  ) => Promise<void>;
+  shareReport: (blob: Blob, filename: string) => Promise<void>;
   isLoading: boolean;
   error: string | null;
-  shareReport: (blob: Blob, filename: string) => Promise<void>;
+  clearError: () => void;
 }
 
-export function useReportExport(): UseReportExportReturn {
-  const [isLoading, setIsLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  const handleExport = async (
-    type: ReportType,
-    format: ReportFormat,
-    filters: ReportFilters
-  ): Promise<void> => {
-    setIsLoading(true);
-    setError(null);
-
-    try {
-      // Generate the report locally
-      const blob = await exportReport(type, format, filters);
-      
-      const filename = `${type.toLowerCase()}-report.${format === 'EXCEL' ? 'xlsx' : 'pdf'}`;
-      
-      // Download the file
-      downloadBlob(blob, filename);
-      
-    } catch (err: any) {
-      console.error('Export error:', err);
-      setError(err.message || 'Failed to export report');
-      throw err;
-    } finally {
-      setIsLoading(false);
-    }
-  };
-
-  const shareReport = async (blob: Blob, filename: string): Promise<void> => {
-    try {
-      // Convert blob to File
-      const file = new File([blob], filename, { type: blob.type });
-
-      // Check if Web Share API is supported and can share files
-      if (navigator.share && navigator.canShare && navigator.canShare({ files: [file] })) {
-        await navigator.share({
-          files: [file],
-          title: 'Financial Report',
-          text: 'Here is your financial report'
-        });
-      } else {
-        // Fallback to download
-        downloadBlob(blob, filename);
-      }
-    } catch (err: any) {
-      if (err.name !== 'AbortError') {
-        console.error('Share error:', err);
-        // Fallback to download
-        downloadBlob(blob, filename);
-      }
-    }
-  };
-
-  return {
-    exportReport: handleExport,
-    isLoading,
-    error,
-    shareReport
-  };
-}
-
-/**
- * Helper function to download a blob as a file
- */
 function downloadBlob(blob: Blob, filename: string) {
   const url = window.URL.createObjectURL(blob);
   const link = document.createElement('a');
@@ -84,9 +37,135 @@ function downloadBlob(blob: Blob, filename: string) {
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);
-  
-  // Clean up the URL object
   setTimeout(() => {
     window.URL.revokeObjectURL(url);
-  }, 100);
+  }, 150);
+}
+
+export function useReportExport(): UseReportExportReturn {
+  const [isLoading, setIsLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const clearError = useCallback(() => setError(null), []);
+
+  const handleExport = useCallback(
+    async (type: ReportType, format: ReportFormat, filters: ReportFilters): Promise<void> => {
+      setIsLoading(true);
+      setError(null);
+      try {
+        const { blob, report } = await exportReport(type, format, filters);
+        const filename = buildReportFilename(
+          type,
+          format,
+          report.meta.startDate,
+          report.meta.endDate,
+          report.meta.usesDateRange
+        );
+        downloadBlob(blob, filename);
+      } catch (err: unknown) {
+        const message = err instanceof Error ? err.message : 'Failed to export report';
+        console.error('Report export error:', err);
+        setError(message);
+        throw err;
+      } finally {
+        setIsLoading(false);
+      }
+    },
+    []
+  );
+
+  const handleExportPrepared = useCallback(
+    async (
+      report: ReportResult,
+      format: ReportFormat,
+      options?: { tableId?: string }
+    ): Promise<void> => {
+      setIsLoading(true);
+      setError(null);
+      try {
+        const blob = await generateReportBlob(report, format, options);
+        const filename = buildReportFilename(
+          report.meta.type,
+          format,
+          report.meta.startDate,
+          report.meta.endDate,
+          report.meta.usesDateRange
+        );
+        downloadBlob(blob, filename);
+      } catch (err: unknown) {
+        const message = err instanceof Error ? err.message : 'Failed to export report';
+        console.error('Report export error:', err);
+        setError(message);
+        throw err;
+      } finally {
+        setIsLoading(false);
+      }
+    },
+    []
+  );
+
+  const shareReport = useCallback(async (blob: Blob, filename: string): Promise<void> => {
+    try {
+      const file = new File([blob], filename, { type: blob.type });
+      if (
+        typeof navigator !== 'undefined' &&
+        navigator.share &&
+        navigator.canShare &&
+        navigator.canShare({ files: [file] })
+      ) {
+        await navigator.share({
+          files: [file],
+          title: 'PocketTogether Financial Report',
+          text: filename,
+        });
+      } else {
+        downloadBlob(blob, filename);
+      }
+    } catch (err: unknown) {
+      if (!(err instanceof DOMException && err.name === 'AbortError')) {
+        console.error('Report share error:', err);
+        downloadBlob(blob, filename);
+      }
+    }
+  }, []);
+
+  const handleSharePrepared = useCallback(
+    async (
+      report: ReportResult,
+      format: ReportFormat,
+      options?: { tableId?: string }
+    ): Promise<void> => {
+      setIsLoading(true);
+      setError(null);
+      try {
+        const blob = await generateReportBlob(report, format, options);
+        const filename = buildReportFilename(
+          report.meta.type,
+          format,
+          report.meta.startDate,
+          report.meta.endDate,
+          report.meta.usesDateRange
+        );
+        await shareReport(blob, filename);
+      } catch (err: unknown) {
+        const message = err instanceof Error ? err.message : 'Failed to share report';
+        console.error('Report share error:', err);
+        setError(message);
+        throw err;
+      } finally {
+        setIsLoading(false);
+      }
+    },
+    [shareReport]
+  );
+
+  return {
+    exportReport: handleExport,
+    exportPreparedReport: handleExportPrepared,
+    sharePreparedReport: handleSharePrepared,
+    shareReport,
+    isLoading,
+    error,
+    clearError,
+  };
 }

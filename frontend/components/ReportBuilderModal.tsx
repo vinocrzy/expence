@@ -1,501 +1,430 @@
 'use client';
 
 import { useState, useEffect } from 'react';
-import { X, FileDown, FileSpreadsheet, FileText, Calendar, Check, ChevronDown, Filter, TrendingUp, Tag } from 'lucide-react';
+import {
+  X,
+  FileDown,
+  FileSpreadsheet,
+  FileText,
+  Check,
+  Filter,
+  Tag,
+  Sheet,
+  Loader2,
+} from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
-
-import { Category, Account } from '@/lib/db-types';
-
-type ReportType = 
-  | 'CONSOLIDATED'
-  | 'EXPENSE' 
-  | 'INCOME' 
-  | 'ACCOUNT_SUMMARY' 
-  | 'LOAN' 
-  | 'CREDIT_CARD' 
-  | 'BUDGET_VS_ACTUAL' 
-  | 'TRIP_EVENT' 
-  | 'YEARLY_SUMMARY';
-
-type ReportFormat = 'EXCEL' | 'PDF';
-
-interface ReportFilters {
-  startDate: string;
-  endDate: string;
-  accountIds: string[];
-  categoryIds: string[];
-  tags: string[];
-}
+import clsx from 'clsx';
+import {
+  REPORT_DEFINITIONS,
+  REPORT_DEFINITION_MAP,
+  getPresetDateRange,
+  type DatePreset,
+  type ReportFilters,
+  type ReportFormat,
+  type ReportType,
+} from '@/lib/reports';
+import type { Account, Category } from '@/lib/db-types';
 
 interface ReportBuilderModalProps {
   isOpen: boolean;
   onClose: () => void;
   onExport: (type: ReportType, format: ReportFormat, filters: ReportFilters) => Promise<void>;
+  initialType?: ReportType;
 }
 
-const reportTypes = [
-  { value: 'CONSOLIDATED', label: 'Consolidated', description: 'Full analysis', icon: FileSpreadsheet },
-  { value: 'EXPENSE', label: 'Expenses', description: 'Category breakdown', icon: FileText },
-  { value: 'INCOME', label: 'Income', description: 'Source analysis', icon: FileSpreadsheet },
-  { value: 'INVESTMENT', label: 'Investments', description: 'Portfolio tracking', icon: TrendingUp },
-  { value: 'DEBT', label: 'Debt Log', description: 'Transaction history', icon: FileText },
-  { value: 'ACCOUNT_SUMMARY', label: 'Accounts', description: 'Balance & flows', icon: FileText },
-  { value: 'YEARLY_SUMMARY', label: 'Yearly', description: 'Annual trends', icon: Calendar },
-  { value: 'LOAN', label: 'Loans', description: 'EMI details', icon: FileText },
-  { value: 'CREDIT_CARD', label: 'Credit Cards', description: 'Statements', icon: FileText },
-  { value: 'BUDGET_VS_ACTUAL', label: 'Budget', description: 'Plan vs Actual', icon: FileSpreadsheet },
-  { value: 'TRIP_EVENT', label: 'Trips/Events', description: 'Tag grouping', icon: Calendar },
+const DATE_PRESETS: Array<{ label: string; value: DatePreset }> = [
+  { label: 'This Month', value: 'THIS_MONTH' },
+  { label: 'Last Month', value: 'LAST_MONTH' },
+  { label: 'Quarter', value: 'THIS_QUARTER' },
+  { label: '6 Months', value: 'LAST_6_MONTHS' },
+  { label: 'This Year', value: 'THIS_YEAR' },
+  { label: 'This FY', value: 'THIS_FY' },
+  { label: 'Custom', value: 'CUSTOM' },
 ];
 
-const datePresets = [
-  { label: 'This Month', value: 'this_month' },
-  { label: 'Last Month', value: 'last_month' },
-  { label: 'Last 3 Months', value: 'last_3_months' },
-  { label: 'This Year', value: 'this_year' },
-  { label: 'Custom', value: 'custom' },
-];
-
-export default function ReportBuilderModal({ isOpen, onClose, onExport }: ReportBuilderModalProps) {
-  const [reportType, setReportType] = useState<ReportType>('EXPENSE');
+export default function ReportBuilderModal({
+  isOpen,
+  onClose,
+  onExport,
+  initialType = 'EXPENSE',
+}: ReportBuilderModalProps) {
+  const [reportType, setReportType] = useState<ReportType>(initialType);
   const [format, setFormat] = useState<ReportFormat>('EXCEL');
-  const [datePreset, setDatePreset] = useState('this_month');
+  const [datePreset, setDatePreset] = useState<DatePreset>('THIS_MONTH');
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
   const [selectedAccounts, setSelectedAccounts] = useState<string[]>([]);
   const [selectedCategories, setSelectedCategories] = useState<string[]>([]);
   const [selectedTags, setSelectedTags] = useState<string[]>([]);
-  
-  const [accounts, setAccounts] = useState<Account[]>([]);
+  const [includeUnaccountable, setIncludeUnaccountable] = useState(false);
+
+  const [accounts, setAccounts] = useState<Array<{ id: string; name: string }>>([]);
   const [categories, setCategories] = useState<Category[]>([]);
   const [availableTags, setAvailableTags] = useState<string[]>([]);
-  
+
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // Fetch metadata on mount
-  useEffect(() => {
-    if (isOpen) {
-      fetchMetadata();
-      loadSavedPreferences();
-      updateDatesFromPreset('this_month');
-    }
-  }, [isOpen]);
+  const activeDef = REPORT_DEFINITION_MAP[reportType];
 
-  // Update dates when preset changes
   useEffect(() => {
-    if (datePreset !== 'custom') {
-      updateDatesFromPreset(datePreset);
+    if (!isOpen) return;
+    setError(null);
+    const range = getPresetDateRange('THIS_MONTH');
+    setStartDate(range.startDate);
+    setEndDate(range.endDate);
+    setDatePreset('THIS_MONTH');
+    setReportType(initialType);
+    fetchMetadata();
+  }, [isOpen, initialType]);
+
+  useEffect(() => {
+    if (datePreset !== 'CUSTOM') {
+      const range = getPresetDateRange(datePreset);
+      setStartDate(range.startDate);
+      setEndDate(range.endDate);
     }
   }, [datePreset]);
 
   const fetchMetadata = async () => {
     try {
-      const { accountService, categoryService, creditCardService, getHouseholdId, getIncognitoFilterContext } = await import('@/lib/localdb-services');
+      const {
+        accountService,
+        categoryService,
+        creditCardService,
+        transactionService,
+        getHouseholdId,
+        getIncognitoFilterContext,
+      } = await import('@/lib/localdb-services');
       const { filterVisibleAccounts, filterVisibleCreditCards } = await import('@/lib/incognito');
-      
+
       const householdId = await getHouseholdId();
       if (!householdId) return;
-      
-      const [{ incognitoMode }, accountsData, categoriesData, creditCardsData] = await Promise.all([
-        getIncognitoFilterContext(householdId),
-        accountService.getAll(householdId),
-        categoryService.getAll(householdId),
-        creditCardService.getAll(householdId)
-      ]);
-      
-      // Merge visible accounts and credit cards for the filter list
-      const allAccounts = [
-          ...filterVisibleAccounts(accountsData || [], incognitoMode),
-          ...filterVisibleCreditCards(creditCardsData || [], incognitoMode).map(cc => ({ ...cc, type: 'Credit Card', currency: 'INR' })) // Normalize type
-      ] as any[]; // Type assertion for UI
-      
-      setAccounts(allAccounts);
+
+      const [{ incognitoMode }, accountsData, categoriesData, creditCardsData, allTags] =
+        await Promise.all([
+          getIncognitoFilterContext(householdId),
+          accountService.getAll(householdId),
+          categoryService.getAll(householdId),
+          creditCardService.getAll(householdId),
+          transactionService.getAllTags(householdId).catch(() => []),
+        ]);
+
+      const merged = [
+        ...filterVisibleAccounts(accountsData || [], incognitoMode).map((a: Account) => ({
+          id: a.id,
+          name: a.name,
+        })),
+        ...filterVisibleCreditCards(creditCardsData || [], incognitoMode).map((c) => ({
+          id: c.id,
+          name: `${c.name} (Card)`,
+        })),
+      ];
+      setAccounts(merged);
       setCategories(categoriesData || []);
-
-      // Populate available tags from transaction data
-      try {
-        const { transactionService } = await import('@/lib/localdb-services');
-        const allTags = await transactionService.getAllTags(householdId);
-        setAvailableTags(allTags);
-      } catch (tagErr) {
-        console.error('Failed to fetch tags:', tagErr);
-        setAvailableTags([]);
-      }
+      setAvailableTags(allTags);
     } catch (err) {
-      console.error('Failed to fetch metadata:', err);
+      console.error('Failed to load report metadata:', err);
     }
   };
 
-  const updateDatesFromPreset = (preset: string) => {
-    const now = new Date();
-    let start = new Date();
-    let end = new Date();
-
-    switch (preset) {
-      case 'this_month':
-        start = new Date(now.getFullYear(), now.getMonth(), 1);
-        end = new Date(now.getFullYear(), now.getMonth() + 1, 0);
-        break;
-      case 'last_month':
-        start = new Date(now.getFullYear(), now.getMonth() - 1, 1);
-        end = new Date(now.getFullYear(), now.getMonth(), 0);
-        break;
-      case 'last_3_months':
-        start = new Date(now.getFullYear(), now.getMonth() - 3, 1);
-        end = new Date(now.getFullYear(), now.getMonth() + 1, 0);
-        break;
-      case 'last_6_months':
-        start = new Date(now.getFullYear(), now.getMonth() - 6, 1);
-        end = new Date(now.getFullYear(), now.getMonth() + 1, 0);
-        break;
-      case 'this_year':
-        start = new Date(now.getFullYear(), 0, 1);
-        end = new Date(now.getFullYear(), 11, 31);
-        break;
-      case 'last_year':
-        start = new Date(now.getFullYear() - 1, 0, 1);
-        end = new Date(now.getFullYear() - 1, 11, 31);
-        break;
-    }
-
-    setStartDate(start.toISOString().split('T')[0]);
-    setEndDate(end.toISOString().split('T')[0]);
-  };
-
-  const loadSavedPreferences = () => {
-    try {
-      const saved = localStorage.getItem('report_preferences');
-      if (saved) {
-        const prefs = JSON.parse(saved);
-        if (prefs.reportType) setReportType(prefs.reportType);
-        if (prefs.format) setFormat(prefs.format);
-      }
-    } catch (err) {
-      console.error('Failed to load preferences:', err);
-    }
-  };
-
-  const savePreferences = () => {
-    const prefs = {
-      reportType,
-      format,
-      datePreset,
-      selectedAccounts,
-      selectedCategories,
-      selectedTags
-    };
-    localStorage.setItem('report_preferences', JSON.stringify(prefs));
+  const toggle = (list: string[], id: string, setter: (next: string[]) => void) => {
+    setter(list.includes(id) ? list.filter((x) => x !== id) : [...list, id]);
   };
 
   const handleExport = async () => {
     setError(null);
     setIsLoading(true);
-
     try {
-      const filters: ReportFilters = {
+      await onExport(reportType, format, {
         startDate,
         endDate,
         accountIds: selectedAccounts,
         categoryIds: selectedCategories,
-        tags: selectedTags
-      };
-
-      savePreferences();
-      await onExport(reportType, format, filters);
+        tags: selectedTags,
+        includeUnaccountable,
+      });
       onClose();
-    } catch (err: any) {
-      setError(err.message || 'Failed to export report');
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Failed to generate report');
     } finally {
       setIsLoading(false);
     }
-  };
-
-  const toggleAccount = (accountId: string) => {
-    setSelectedAccounts(prev => 
-      prev.includes(accountId) 
-        ? prev.filter(id => id !== accountId)
-        : [...prev, accountId]
-    );
-  };
-
-  const toggleCategory = (categoryId: string) => {
-    setSelectedCategories(prev => 
-      prev.includes(categoryId) 
-        ? prev.filter(id => id !== categoryId)
-        : [...prev, categoryId]
-    );
-  };
-
-  const toggleTag = (tag: string) => {
-    setSelectedTags(prev => 
-      prev.includes(tag) 
-        ? prev.filter(t => t !== tag)
-        : [...prev, tag]
-    );
   };
 
   return (
     <AnimatePresence>
       {isOpen && (
         <>
-          {/* Backdrop */}
           <motion.div
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
-            className="fixed inset-0 bg-black/80 backdrop-blur-md z-50 transition-opacity"
+            className="fixed inset-0 bg-black/80 backdrop-blur-md z-50"
             onClick={onClose}
           />
-
-          {/* Modal Container */}
           <motion.div
-            initial={{ y: "100%" }}
+            initial={{ y: '100%' }}
             animate={{ y: 0 }}
-            exit={{ y: "100%" }}
-            transition={{ type: "spring", damping: 25, stiffness: 200 }}
+            exit={{ y: '100%' }}
+            transition={{ type: 'spring', damping: 28, stiffness: 260 }}
             className="fixed inset-x-0 bottom-0 z-50 flex justify-center pointer-events-none"
           >
-            {/* Modal Content */}
-            <div className="w-full max-w-2xl bg-[#1c1c1e] rounded-t-[2rem] sm:rounded-[2rem] border-t sm:border border-white/10 shadow-[0_-10px_40px_-15px_rgba(0,0,0,0.8)] overflow-hidden pointer-events-auto sm:mb-8 max-h-[90vh] flex flex-col">
-              
+            <div className="w-full max-w-2xl bg-[#1c1c1e]/95 backdrop-blur-xl rounded-t-3xl sm:rounded-3xl border-t sm:border border-white/10 shadow-2xl overflow-hidden pointer-events-auto sm:mb-6 max-h-[90vh] flex flex-col">
               {/* Header */}
-              <div className="px-6 pt-6 pb-4 flex items-center justify-between shrink-0">
+              <div className="px-6 pt-5 pb-4 flex items-center justify-between border-b border-white/5 shrink-0">
                 <div>
-                    <h2 className="text-2xl font-bold text-white flex items-center gap-2">
-                        Create Report
-                    </h2>
-                    <p className="text-sm text-gray-400">Export your data</p>
+                  <h2 className="text-xl font-bold text-white">Custom Report Builder</h2>
+                  <p className="text-xs text-gray-400 mt-0.5">
+                    Generate PDF, multi-sheet Excel, or CSV locally
+                  </p>
                 </div>
                 <button
-                    onClick={onClose}
-                    className="w-10 h-10 rounded-full bg-gray-800 flex items-center justify-center text-gray-400 hover:text-white hover:bg-gray-700 transition-colors"
+                  onClick={onClose}
+                  className="w-9 h-9 rounded-full bg-white/5 hover:bg-white/10 flex items-center justify-center text-gray-400 hover:text-white transition-colors"
                 >
-                    <X className="w-5 h-5" />
+                  <X className="w-4 h-4" />
                 </button>
               </div>
 
-              {/* Scrollable Content */}
-              <div className="flex-1 overflow-y-auto px-6 space-y-8 pb-6 custom-scrollbar">
-                
+              {/* Body */}
+              <div className="flex-1 overflow-y-auto px-6 py-5 space-y-6">
                 {error && (
-                    <div className="bg-red-500/10 border border-red-500/20 rounded-xl p-4 text-red-400 text-sm flex items-center gap-2">
-                        <div className="w-1.5 h-1.5 rounded-full bg-red-500 animate-pulse"></div>
-                        {error}
-                    </div>
+                  <div className="bg-rose-500/10 border border-rose-500/20 rounded-2xl p-3.5 text-rose-300 text-xs">
+                    {error}
+                  </div>
                 )}
 
-                {/* Section: Report Type */}
-                <div className="space-y-3">
-                    <label className="text-xs font-bold text-gray-500 uppercase tracking-wider ml-1">Report Type</label>
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                        {reportTypes.map((type) => {
-                            const isSelected = reportType === type.value;
-                            const Icon = type.icon;
-                            return (
-                                <button
-                                    key={type.value}
-                                    onClick={() => setReportType(type.value as ReportType)}
-                                    className={`relative p-3 rounded-2xl border transition-all duration-200 text-left group overflow-hidden ${
-                                        isSelected 
-                                            ? 'bg-blue-600 border-blue-500 shadow-lg shadow-blue-900/20' 
-                                            : 'bg-white/5 border-white/5 hover:bg-white/10'
-                                    }`}
-                                >
-                                    <Icon className={`w-5 h-5 mb-2 ${isSelected ? 'text-white' : 'text-gray-400 group-hover:text-white'}`} />
-                                    <div className={`text-xs font-bold mb-0.5 ${isSelected ? 'text-white' : 'text-gray-300'}`}>{type.label}</div>
-                                    <div className={`text-[10px] leading-tight ${isSelected ? 'text-blue-100' : 'text-gray-500'}`}>{type.description}</div>
-                                </button>
-                            );
-                        })}
-                    </div>
-                </div>
-
-                {/* Section: Date Range */}
-                <div className="space-y-3">
-                    <label className="text-xs font-bold text-gray-500 uppercase tracking-wider ml-1">Period</label>
-                    
-                    {/* Pills */}
-                    <div className="flex flex-wrap gap-2">
-                        {datePresets.map((preset) => (
-                            <button
-                                key={preset.value}
-                                onClick={() => setDatePreset(preset.value)}
-                                className={`px-4 py-2 rounded-full text-xs font-bold transition-all border ${
-                                    datePreset === preset.value
-                                        ? 'bg-white text-black border-white'
-                                        : 'bg-transparent text-gray-400 border-gray-700 hover:border-gray-500'
-                                }`}
-                            >
-                                {preset.label}
-                            </button>
-                        ))}
-                    </div>
-
-                    {/* Custom Date Inputs */}
-                    <AnimatePresence>
-                        {datePreset === 'custom' && (
-                            <motion.div 
-                                initial={{ height: 0, opacity: 0 }}
-                                animate={{ height: 'auto', opacity: 1 }}
-                                exit={{ height: 0, opacity: 0 }}
-                                className="grid grid-cols-2 gap-4 overflow-hidden"
-                            >
-                                <div className="space-y-1">
-                                    <label className="text-[10px] text-gray-500 pl-1">Start Date</label>
-                                    <input
-                                        type="date"
-                                        value={startDate}
-                                        onChange={(e) => setStartDate(e.target.value)}
-                                        className="w-full bg-[#2c2c2e] border border-white/10 rounded-xl px-4 py-3 text-white text-sm focus:outline-none focus:border-blue-500 transition-colors"
-                                    />
-                                </div>
-                                <div className="space-y-1">
-                                    <label className="text-[10px] text-gray-500 pl-1">End Date</label>
-                                    <input
-                                        type="date"
-                                        value={endDate}
-                                        onChange={(e) => setEndDate(e.target.value)}
-                                        className="w-full bg-[#2c2c2e] border border-white/10 rounded-xl px-4 py-3 text-white text-sm focus:outline-none focus:border-blue-500 transition-colors"
-                                    />
-                                </div>
-                            </motion.div>
-                        )}
-                    </AnimatePresence>
-                </div>
-
-                {/* Section: Format */}
-                <div className="space-y-3">
-                    <label className="text-xs font-bold text-gray-500 uppercase tracking-wider ml-1">Format</label>
-                    <div className="flex p-1 bg-white/5 rounded-xl border border-white/5">
+                {/* Report Type */}
+                <div className="space-y-2.5">
+                  <label className="text-[11px] font-bold text-gray-500 uppercase tracking-wider">
+                    Report Type ({REPORT_DEFINITIONS.length})
+                  </label>
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                    {REPORT_DEFINITIONS.map((def) => {
+                      const active = reportType === def.type;
+                      return (
                         <button
-                            onClick={() => setFormat('EXCEL')}
-                            className={`flex-1 flex items-center justify-center gap-2 py-2.5 rounded-lg text-sm font-bold transition-all ${
-                                format === 'EXCEL' ? 'bg-[#2c2c2e] text-white shadow-sm' : 'text-gray-500 hover:text-gray-300'
-                            }`}
+                          key={def.type}
+                          onClick={() => setReportType(def.type)}
+                          className={clsx(
+                            'p-3 rounded-2xl border text-left transition-all',
+                            active
+                              ? 'bg-gradient-to-br from-blue-500/25 to-purple-600/25 border-blue-500/50 text-white'
+                              : 'bg-white/5 border-white/5 text-gray-300 hover:bg-white/10'
+                          )}
                         >
-                            <FileSpreadsheet className="w-4 h-4" /> Excel
+                          <div className="text-xs font-bold truncate">{def.shortName}</div>
+                          <div className="text-[10px] text-gray-400 line-clamp-1 mt-0.5">
+                            {def.description}
+                          </div>
                         </button>
-                        <button
-                            onClick={() => setFormat('PDF')}
-                            className={`flex-1 flex items-center justify-center gap-2 py-2.5 rounded-lg text-sm font-bold transition-all ${
-                                format === 'PDF' ? 'bg-[#2c2c2e] text-white shadow-sm' : 'text-gray-500 hover:text-gray-300'
-                            }`}
-                        >
-                            <FileText className="w-4 h-4" /> PDF
-                        </button>
-                    </div>
+                      );
+                    })}
+                  </div>
                 </div>
+
+                {/* Format */}
+                <div className="space-y-2.5">
+                  <label className="text-[11px] font-bold text-gray-500 uppercase tracking-wider">
+                    Export Format
+                  </label>
+                  <div className="grid grid-cols-3 gap-2 p-1 bg-black/40 rounded-2xl border border-white/5">
+                    {(
+                      [
+                        { id: 'EXCEL', label: 'Excel (.xlsx)', icon: FileSpreadsheet },
+                        { id: 'PDF', label: 'PDF (.pdf)', icon: FileText },
+                        { id: 'CSV', label: 'CSV (.csv)', icon: Sheet },
+                      ] as const
+                    ).map((f) => {
+                      const Icon = f.icon;
+                      return (
+                        <button
+                          key={f.id}
+                          onClick={() => setFormat(f.id)}
+                          className={clsx(
+                            'flex items-center justify-center gap-1.5 py-2.5 rounded-xl text-xs font-bold transition-all',
+                            format === f.id
+                              ? 'bg-gradient-to-r from-blue-500 to-purple-600 text-white shadow-sm'
+                              : 'text-gray-400 hover:text-white'
+                          )}
+                        >
+                          <Icon className="w-3.5 h-3.5" />
+                          {f.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Date Range */}
+                {activeDef.usesDateRange && (
+                  <div className="space-y-2.5">
+                    <label className="text-[11px] font-bold text-gray-500 uppercase tracking-wider">
+                      Period
+                    </label>
+                    <div className="flex flex-wrap gap-1.5">
+                      {DATE_PRESETS.map((p) => (
+                        <button
+                          key={p.value}
+                          onClick={() => setDatePreset(p.value)}
+                          className={clsx(
+                            'px-3 py-1.5 rounded-full text-[11px] font-bold border transition-all',
+                            datePreset === p.value
+                              ? 'bg-white text-black border-white'
+                              : 'bg-white/5 text-gray-400 border-white/10 hover:text-white'
+                          )}
+                        >
+                          {p.label}
+                        </button>
+                      ))}
+                    </div>
+                    {datePreset === 'CUSTOM' && (
+                      <div className="grid grid-cols-2 gap-3 pt-1">
+                        <div>
+                          <label className="text-[10px] text-gray-500 mb-1 block">Start Date</label>
+                          <input
+                            type="date"
+                            value={startDate}
+                            onChange={(e) => setStartDate(e.target.value)}
+                            className="w-full bg-white/5 border border-white/10 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-blue-500"
+                          />
+                        </div>
+                        <div>
+                          <label className="text-[10px] text-gray-500 mb-1 block">End Date</label>
+                          <input
+                            type="date"
+                            value={endDate}
+                            onChange={(e) => setEndDate(e.target.value)}
+                            className="w-full bg-white/5 border border-white/10 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-blue-500"
+                          />
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 {/* Optional Filters */}
-                <div className="space-y-4 pt-2 border-t border-white/5">
-                    <div 
-                        className="flex items-center gap-2 text-sm text-gray-400 cursor-pointer hover:text-white transition-colors"
-                        onClick={() => { /* Ensure this is clearly optional */ }}
-                    >
-                        <Filter className="w-4 h-4" /> 
-                         <span className="font-medium">Optional Filters</span>
+                {(activeDef.supportsAccountFilter ||
+                  activeDef.supportsCategoryFilter ||
+                  activeDef.supportsTagFilter ||
+                  activeDef.supportsUnaccountableToggle) && (
+                  <div className="space-y-4 pt-3 border-t border-white/5">
+                    <div className="flex items-center gap-1.5 text-xs font-bold text-gray-400">
+                      <Filter className="w-3.5 h-3.5" /> Optional Filters
                     </div>
 
-                    {/* Accounts */}
-                    <div>
-                         <div className="text-xs text-gray-500 mb-2 pl-1">Accounts</div>
-                         <div className="flex flex-wrap gap-2">
-                            {accounts.map(account => {
-                                const isSelected = selectedAccounts.includes(account.id);
-                                return (
-                                    <button
-                                        key={account.id}
-                                        onClick={() => toggleAccount(account.id)}
-                                        className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-all flex items-center gap-1.5 ${
-                                            isSelected 
-                                                ? 'bg-blue-500/20 border-blue-500/50 text-blue-300' 
-                                                : 'bg-white/5 border-transparent text-gray-400 hover:bg-white/10'
-                                        }`}
-                                    >
-                                        {isSelected && <Check className="w-3 h-3" />}
-                                        {account.name}
-                                    </button>
-                                );
-                            })}
-                         </div>
-                    </div>
-
-                    {/* Categories */}
-                    <div>
-                         <div className="text-xs text-gray-500 mb-2 pl-1">Categories</div>
-                         <div className="flex flex-wrap gap-2">
-                            {categories.map(category => {
-                                const isSelected = selectedCategories.includes(category.id);
-                                return (
-                                    <button
-                                        key={category.id}
-                                        onClick={() => toggleCategory(category.id)}
-                                        className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-all flex items-center gap-1.5 ${
-                                            isSelected 
-                                                ? 'text-white border-white/20'
-                                                : 'bg-white/5 border-transparent text-gray-400 hover:bg-white/10'
-                                        }`}
-                                        style={{ backgroundColor: isSelected ? category.color : undefined }}
-                                    >
-                                        {isSelected && <Check className="w-3 h-3" />}
-                                        {category.name}
-                                    </button>
-                                );
-                            })}
-                         </div>
-                    </div>
-
-                    {/* Tags */}
-                    {availableTags.length > 0 && (
-                        <div>
-                             <div className="text-xs text-gray-500 mb-2 pl-1">Tags</div>
-                             <div className="flex flex-wrap gap-2">
-                                {availableTags.map(tag => {
-                                    const isSelected = selectedTags.includes(tag);
-                                    return (
-                                        <button
-                                            key={tag}
-                                            onClick={() => toggleTag(tag)}
-                                            className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-all flex items-center gap-1.5 ${
-                                                isSelected 
-                                                    ? 'bg-teal-500/20 border-teal-500/50 text-teal-300' 
-                                                    : 'bg-white/5 border-transparent text-gray-400 hover:bg-white/10'
-                                            }`}
-                                        >
-                                            {isSelected && <Check className="w-3 h-3" />}
-                                            <Tag className="w-3 h-3" />
-                                            {tag}
-                                        </button>
-                                    );
-                                })}
-                             </div>
-                        </div>
+                    {activeDef.supportsUnaccountableToggle && (
+                      <label className="flex items-center justify-between gap-3 p-3 rounded-2xl bg-white/5 border border-white/5 cursor-pointer">
+                        <span className="text-xs text-gray-200">Include unaccountable categories</span>
+                        <input
+                          type="checkbox"
+                          checked={includeUnaccountable}
+                          onChange={(e) => setIncludeUnaccountable(e.target.checked)}
+                          className="accent-blue-500 w-4 h-4"
+                        />
+                      </label>
                     )}
-                </div>
 
+                    {activeDef.supportsAccountFilter && accounts.length > 0 && (
+                      <div>
+                        <div className="text-[11px] text-gray-500 mb-1.5">Accounts & Cards</div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {accounts.map((acc) => {
+                            const selected = selectedAccounts.includes(acc.id);
+                            return (
+                              <button
+                                key={acc.id}
+                                onClick={() => toggle(selectedAccounts, acc.id, setSelectedAccounts)}
+                                className={clsx(
+                                  'px-2.5 py-1 rounded-xl text-[11px] font-medium border flex items-center gap-1 transition-all',
+                                  selected
+                                    ? 'bg-blue-500/20 border-blue-500/40 text-blue-200'
+                                    : 'bg-white/5 border-white/5 text-gray-400 hover:bg-white/10'
+                                )}
+                              >
+                                {selected && <Check className="w-3 h-3" />}
+                                {acc.name}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
+                    {activeDef.supportsCategoryFilter && categories.length > 0 && (
+                      <div>
+                        <div className="text-[11px] text-gray-500 mb-1.5">Categories</div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {categories.map((cat) => {
+                            const selected = selectedCategories.includes(cat.id);
+                            return (
+                              <button
+                                key={cat.id}
+                                onClick={() => toggle(selectedCategories, cat.id, setSelectedCategories)}
+                                className={clsx(
+                                  'px-2.5 py-1 rounded-xl text-[11px] font-medium border flex items-center gap-1 transition-all',
+                                  selected
+                                    ? 'bg-purple-500/25 border-purple-500/40 text-purple-100'
+                                    : 'bg-white/5 border-white/5 text-gray-400 hover:bg-white/10'
+                                )}
+                              >
+                                {selected && <Check className="w-3 h-3" />}
+                                {cat.name}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
+                    {activeDef.supportsTagFilter && availableTags.length > 0 && (
+                      <div>
+                        <div className="text-[11px] text-gray-500 mb-1.5">Tags</div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {availableTags.map((tag) => {
+                            const selected = selectedTags.includes(tag);
+                            return (
+                              <button
+                                key={tag}
+                                onClick={() => toggle(selectedTags, tag, setSelectedTags)}
+                                className={clsx(
+                                  'px-2.5 py-1 rounded-xl text-[11px] font-medium border flex items-center gap-1 transition-all',
+                                  selected
+                                    ? 'bg-teal-500/20 border-teal-500/40 text-teal-200'
+                                    : 'bg-white/5 border-white/5 text-gray-400 hover:bg-white/10'
+                                )}
+                              >
+                                <Tag className="w-3 h-3" />
+                                {tag}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
 
               {/* Footer */}
-              <div className="p-6 pt-4 border-t border-white/10 bg-[#1c1c1e] z-10 shrink-0">
-                  <button
-                    onClick={handleExport}
-                    disabled={isLoading}
-                    className="w-full py-4 bg-white text-black rounded-2xl font-bold text-lg hover:bg-gray-200 active:scale-[0.98] transition-all disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2 shadow-xl shadow-white/5"
-                  >
-                    {isLoading ? (
-                        <>
-                            <div className="w-5 h-5 border-2 border-black/30 border-t-black rounded-full animate-spin"></div>
-                            Processing...
-                        </>
-                    ) : (
-                        <>
-                            <FileDown className="w-5 h-5" />
-                            Generate Report
-                        </>
-                    )}
-                  </button>
+              <div className="p-5 border-t border-white/5 bg-[#1c1c1e] shrink-0">
+                <button
+                  onClick={handleExport}
+                  disabled={isLoading}
+                  className="w-full py-3.5 rounded-2xl bg-gradient-to-r from-blue-500 to-purple-600 text-white font-bold text-sm hover:opacity-95 active:scale-[0.99] transition-all disabled:opacity-50 flex items-center justify-center gap-2 shadow-lg shadow-purple-900/25"
+                >
+                  {isLoading ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" /> Generating…
+                    </>
+                  ) : (
+                    <>
+                      <FileDown className="w-4 h-4" /> Export {activeDef.shortName} ({format})
+                    </>
+                  )}
+                </button>
               </div>
-
             </div>
           </motion.div>
         </>
