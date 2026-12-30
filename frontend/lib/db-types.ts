@@ -439,10 +439,108 @@ export interface HouseholdSettings {
   incognitoMode?: boolean;
   /** Future: additional income sources beyond the primary salary */
   incomeSourceRules?: IncomeSourceRule[];
+  /** Virtual Pantry / Smart Grocery Inventory preferences */
+  pantry?: PantrySettings;
   createdAt?: string;
   updatedAt?: string;
   _rev?: string;
   _id?: string;
+}
+
+// ── Virtual Pantry / Smart Grocery Inventory ─────────────────────────────────
+
+export type PantryCategory =
+  | 'GROCERIES'
+  | 'VEGETABLES'
+  | 'FRUITS'
+  | 'NON_VEG'
+  | 'DAIRY'
+  | 'ESSENTIALS';
+
+export type PantryStatus = 'IN_STOCK' | 'LOW' | 'OUT';
+
+export type PantryBaseUnit = 'g' | 'ml' | 'pcs' | 'pack';
+
+export type PantryLedgerSource =
+  | 'AUTO_TX'
+  | 'AI_RECEIPT'
+  | 'MANUAL'
+  | 'CONSUMED'
+  | 'ADJUSTMENT';
+
+export type PantryLedgerEventType =
+  | 'PURCHASE'
+  | 'CONSUME'
+  | 'EXPIRE'
+  | 'SET_STATUS';
+
+export interface PantryItem {
+  id: string;
+  docType: 'ITEM';
+  householdId: string;
+  canonicalName: string;
+  aliases: string[];
+  pantryCategory: PantryCategory;
+  status: PantryStatus;
+  quantity?: number;
+  baseUnit?: PantryBaseUnit;
+  lastPurchasedDate?: string; // YYYY-MM-DD
+  lastUnitPrice?: number; // price per base unit (e.g. per g/ml/pcs) or per pack
+  lastTotalPrice?: number;
+  lastRawQuantity?: string; // e.g. "2 kg", "1 dozen"
+  defaultShelfLifeDays?: number;
+  avgReorderDays?: number;
+  isStaple: boolean;
+  autoTracked?: boolean;
+  notes?: string;
+  createdAt: string;
+  updatedAt: string;
+  _id?: string;
+  _rev?: string;
+}
+
+export interface PantryLedgerEntry {
+  id: string;
+  docType: 'LEDGER';
+  householdId: string;
+  pantryItemId: string;
+  transactionId?: string;
+  splitId?: string;
+  source: PantryLedgerSource;
+  eventType: PantryLedgerEventType;
+  quantityDelta?: number;
+  baseUnit?: PantryBaseUnit;
+  rawText?: string;
+  unitPrice?: number;
+  totalPrice?: number;
+  date: string; // YYYY-MM-DD
+  confidence?: number;
+  createdAt: string;
+  _id?: string;
+  _rev?: string;
+}
+
+export interface PantryTransactionReview {
+  id: string;
+  docType: 'REVIEW';
+  householdId: string;
+  transactionId: string;
+  outcome: 'INGESTED' | 'SKIPPED';
+  note?: string;
+  reviewedAt: string;
+  _id?: string;
+  _rev?: string;
+}
+
+export interface PantrySettings {
+  /** User-selected EXPENSE category IDs that feed the virtual pantry */
+  trackedCategoryIds: string[];
+  /** Optional sub-category IDs for finer filtering (e.g. Groceries > Fruits) */
+  trackedSubCategoryIds: string[];
+  /** Automatically ingest high-confidence grocery transactions during scans */
+  autoIngestEnabled: boolean;
+  /** Default scan window in days when reviewing past transactions */
+  lookbackDays: number;
 }
 
 export interface RecurringTransaction {

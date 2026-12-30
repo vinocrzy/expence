@@ -39,6 +39,7 @@ export const recurringDB = createDB('recurring'); // New Recurring DB
 export const sharedDB = createDB('shared'); // New Shared DB
 export const portfolioDB = createDB('portfolio'); // Stock Portfolio DB
 export const settingsDB = createDB('settings'); // Household settings (salary cycle, etc.)
+export const pantryDB = createDB('pantry'); // Virtual Pantry / Smart Grocery Inventory
 
 // Map for easier access if needed
 export const collections = {
@@ -52,6 +53,7 @@ export const collections = {
   shared: sharedDB,
   portfolio: portfolioDB,
   settings: settingsDB,
+  pantry: pantryDB,
 };
 
 let initialized = false;
@@ -143,6 +145,17 @@ export const initDB = async () => {
     // Household Settings
     await settingsDB.createIndex({
       index: { fields: ['householdId'] }
+    });
+
+    // Virtual Pantry
+    await pantryDB.createIndex({
+      index: { fields: ['householdId', 'docType'] }
+    });
+    await pantryDB.createIndex({
+      index: { fields: ['householdId', 'transactionId'] }
+    });
+    await pantryDB.createIndex({
+      index: { fields: ['householdId', 'pantryItemId'] }
     });
     console.log('PouchDB indexes initialized.');
     initialized = true;

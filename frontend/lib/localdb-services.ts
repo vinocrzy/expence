@@ -31,6 +31,7 @@ import type {
   EnvelopeState,
   HouseholdSettings,
   SalaryCycleSettings,
+  PantrySettings,
 } from './db-types';
 import { applyRollover, calculateEnvelopeState, getBudgetPeriodWindow } from './budget-engine';
 import { getSplitPreviewLabel, normalizeSplits, validateSplitPayload } from './split-utils';
@@ -1602,7 +1603,7 @@ export const householdSettingsService = {
 
   async upsert(
     householdId: string,
-    patch: Partial<SalaryCycleSettings> & { incognitoMode?: boolean },
+    patch: Partial<SalaryCycleSettings> & { incognitoMode?: boolean; pantry?: PantrySettings },
   ): Promise<HouseholdSettings> {
     const docId = this._docId(householdId);
     const now = new Date().toISOString();
@@ -1623,6 +1624,7 @@ export const householdSettingsService = {
       },
       incognitoMode: patch.incognitoMode ?? existing?.incognitoMode ?? false,
       incomeSourceRules: existing?.incomeSourceRules ?? [],
+      ...(patch.pantry || existing?.pantry ? { pantry: patch.pantry ?? existing?.pantry } : {}),
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,
       _id: docId,
