@@ -1,7 +1,7 @@
 'use client';
 
 import { useState, useEffect } from 'react';
-import { X } from 'lucide-react';
+import { X, EyeOff } from 'lucide-react';
 
 interface AccountModalProps {
   isOpen: boolean;
@@ -15,6 +15,7 @@ export default function AccountModal({ isOpen, onClose, onSubmit, initialData }:
   const [type, setType] = useState('BANK');
   const [balance, setBalance] = useState('');
   const [currency, setCurrency] = useState('USD');
+  const [isIncognito, setIsIncognito] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
 
@@ -24,11 +25,13 @@ export default function AccountModal({ isOpen, onClose, onSubmit, initialData }:
       setType(initialData.type);
       setBalance(initialData.balance.toString());
       setCurrency(initialData.currency);
+      setIsIncognito(Boolean(initialData.isIncognito));
     } else {
       setName('');
       setType('BANK');
       setBalance('');
       setCurrency('INR');
+      setIsIncognito(false);
       setError('');
     }
   }, [initialData, isOpen]);
@@ -46,7 +49,8 @@ export default function AccountModal({ isOpen, onClose, onSubmit, initialData }:
         name,
         type,
         balance: balance ? parseFloat(balance) : 0,
-        currency
+        currency,
+        isIncognito,
       });
       onClose();
     } catch (err: any) {
@@ -132,6 +136,24 @@ export default function AccountModal({ isOpen, onClose, onSubmit, initialData }:
                 </select>
             </div>
           </div>
+
+          <label className="flex items-center justify-between gap-3 p-3.5 rounded-xl bg-white/5 border border-white/10 cursor-pointer hover:bg-white/10 transition-colors">
+            <div className="flex items-center gap-3 min-w-0">
+              <div className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${isIncognito ? 'bg-amber-500/20 text-amber-300' : 'bg-white/5 text-gray-400'}`}>
+                <EyeOff className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <div className="text-sm font-medium text-white">Incognito Account</div>
+                <div className="text-xs text-gray-400">Hidden unless Incognito Mode is enabled in Settings</div>
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              checked={isIncognito}
+              onChange={(e) => setIsIncognito(e.target.checked)}
+              className="w-4 h-4 accent-purple-500 shrink-0 cursor-pointer"
+            />
+          </label>
 
           <div className="flex justify-end pt-4 gap-3">
             <button

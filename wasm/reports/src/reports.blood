@@ -1,0 +1,463 @@
+namespace reports
+
+// Reports aggregation & CSV escaping kernel in Blood -> WebAssembly.
+// Flat fixed-point `i64` paise arithmetic (1 rupee = 100 paise).
+// `householdId` stays untouched on the TypeScript/PouchDB side.
+
+pub const TX_INCOME: u8 = 0
+pub const TX_EXPENSE: u8 = 1
+pub const TX_INVESTMENT: u8 = 2
+pub const TX_DEBT: u8 = 3
+pub const TX_TRANSFER: u8 = 4
+
+// ReportTxRow input stride: 24 bytes (little-endian)
+//   0..7   i64 amountPaise
+//   8..11  i32 monthIdx (year * 12 + monthIndex)
+//   12..15 i32 dayNumber
+//   16..19 i32 categoryIdx
+//   20     u8  txType (0..4)
+//   21     u8  isUnaccountable (0|1)
+//   22..23 u8[2] pad
+pub const TX_ROW_STRIDE: u64 = 24
+
+// ReportSummaryOut: 80 bytes (10 x i64)
+pub const SUMMARY_OUT_BYTES: u64 = 80
+
+// MonthBucketOut: 48 bytes
+//   0..3   i32 monthIdx
+//   4..7   i32 txCount
+//   8..15  i64 incomePaise
+//   16..23 i64 expensePaise
+//   24..31 i64 investmentPaise
+//   32..39 i64 debtPaise
+//   40..47 i64 savingsRateBps
+pub const MONTH_BUCKET_STRIDE: u64 = 48
+
+// CategoryBucketOut: 24 bytes
+//   0..3   i32 categoryIdx
+//   4..7   i32 txCount
+//   8..15  i64 amountPaise
+//   16..23 i64 shareBps (0..10000)
+pub const CAT_BUCKET_STRIDE: u64 = 24
+
+// ── Little-Endian Binary Helpers ─────────────────────────────────────────────
+
+fn read_u64_le(buf: [u8], off: u64) -> u64 {
+    buf[off].to_u64()
+        | (buf[off + 1].to_u64() << 8)
+        | (buf[off + 2].to_u64() << 16)
+        | (buf[off + 3].to_u64() << 24)
+        | (buf[off + 4].to_u64() << 32)
+        | (buf[off + 5].to_u64() << 40)
+        | (buf[off + 6].to_u64() << 48)
+        | (buf[off + 7].to_u64() << 56)
+}
+
+fn read_i64_le(buf: [u8], off: u64) -> i64 {
+    read_u64_le(buf, off).to_i64()
+}
+
+fn read_u32_le(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1].to_u32() << 8)
+        | (buf[off + 2].to_u32() << 16)
+        | (buf[off + 3].to_u32() << 24)
+}
+
+fn read_i32_le(buf: [u8], off: u64) -> i32 {
+    read_u32_le(buf, off).to_i32()
+}
+
+fn write_i64_le(mut buf: [u8], off: u64, value: i64) {
+    let u = value.to_u64()
+    buf[off] = (u & 0xff).to_u8()
+    buf[off + 1] = ((u >> 8) & 0xff).to_u8()
+    buf[off + 2] = ((u >> 16) & 0xff).to_u8()
+    buf[off + 3] = ((u >> 24) & 0xff).to_u8()
+    buf[off + 4] = ((u >> 32) & 0xff).to_u8()
+    buf[off + 5] = ((u >> 40) & 0xff).to_u8()
+    buf[off + 6] = ((u >> 48) & 0xff).to_u8()
+    buf[off + 7] = ((u >> 56) & 0xff).to_u8()
+}
+
+fn write_i32_le(mut buf: [u8], off: u64, value: i32) {
+    let u = value.to_u32()
+    buf[off] = (u & 0xff).to_u8()
+    buf[off + 1] = ((u >> 8) & 0xff).to_u8()
+    buf[off + 2] = ((u >> 16) & 0xff).to_u8()
+    buf[off + 3] = ((u >> 24) & 0xff).to_u8()
+}
+
+fn round_div_signed(num: i64, den: i64) -> i64 {
+    if den <= 0 {
+        return 0
+    }
+    if num >= 0 {
+        (num + den / 2) / den
+    } else {
+        (num - den / 2) / den
+    }
+}
+
+// ── Exports ──────────────────────────────────────────────────────────────────
+
+@export("rp_aggregate_summary")
+pub fn rp_aggregate_summary(rows: [u8], mut out_summary: [u8]) -> i32 {
+    if rows.len() % TX_ROW_STRIDE != 0 {
+        return -1
+    }
+    if out_summary.len() < SUMMARY_OUT_BYTES {
+        return -2
+    }
+
+    let count = rows.len() / TX_ROW_STRIDE
+    let inc: i64 = 0
+    let exp: i64 = 0
+    let inv: i64 = 0
+    let debt: i64 = 0
+    let included: i64 = 0
+    let excluded: i64 = 0
+    let exp_count: i64 = 0
+
+    for i in 0..count {
+        let base = i * TX_ROW_STRIDE
+        let amount = read_i64_le(rows, base)
+        let tx_type = rows[base + 20]
+        let unacc = rows[base + 21] == 1
+        if unacc || tx_type == TX_TRANSFER {
+            excluded += 1
+            continue
+        }
+        included += 1
+        if tx_type == TX_INCOME {
+            inc += amount
+        } else if tx_type == TX_EXPENSE {
+            exp += amount
+            exp_count += 1
+        } else if tx_type == TX_INVESTMENT {
+            inv += amount
+        } else if tx_type == TX_DEBT {
+            debt += amount
+        }
+    }
+
+    let net_cf = inc - exp
+    let net_after_alloc = inc - exp - inv - debt
+    let savings_bps = if inc > 0 {
+        round_div_signed(net_cf * 10000, inc)
+    } else {
+        0
+    }
+
+    write_i64_le(mut out_summary, 0, inc)
+    write_i64_le(mut out_summary, 8, exp)
+    write_i64_le(mut out_summary, 16, inv)
+    write_i64_le(mut out_summary, 24, debt)
+    write_i64_le(mut out_summary, 32, net_cf)
+    write_i64_le(mut out_summary, 40, net_after_alloc)
+    write_i64_le(mut out_summary, 48, savings_bps)
+    write_i64_le(mut out_summary, 56, included)
+    write_i64_le(mut out_summary, 64, excluded)
+    write_i64_le(mut out_summary, 72, exp_count)
+    0
+}
+
+@export("rp_group_by_month")
+pub fn rp_group_by_month(rows: [u8], mut out_months: [u8]) -> i32 {
+    if rows.len() % TX_ROW_STRIDE != 0 {
+        return -1
+    }
+    let count = rows.len() / TX_ROW_STRIDE
+    let cap = out_months.len() / MONTH_BUCKET_STRIDE
+
+    let m_keys: Vec<i32> = Vec.new()
+    let m_cnt: Vec<i32> = Vec.new()
+    let m_inc: Vec<i64> = Vec.new()
+    let m_exp: Vec<i64> = Vec.new()
+    let m_inv: Vec<i64> = Vec.new()
+    let m_debt: Vec<i64> = Vec.new()
+
+    for i in 0..count {
+        let base = i * TX_ROW_STRIDE
+        let tx_type = rows[base + 20]
+        if rows[base + 21] == 1 || tx_type == TX_TRANSFER {
+            continue
+        }
+        let amount = read_i64_le(rows, base)
+        let month_idx = read_i32_le(rows, base + 8)
+
+        let found: i64 = -1
+        for k in 0..m_keys.len() {
+            if m_keys[k] == month_idx {
+                found = k.to_i64()
+                break
+            }
+        }
+        let idx: u64 = if found >= 0 {
+            found.to_u64()
+        } else {
+            let new_i = m_keys.len()
+            m_keys.push(month_idx)
+            m_cnt.push(0)
+            m_inc.push(0)
+            m_exp.push(0)
+            m_inv.push(0)
+            m_debt.push(0)
+            new_i
+        }
+
+        m_cnt[idx] = m_cnt[idx] + 1
+        if tx_type == TX_INCOME {
+            m_inc[idx] = m_inc[idx] + amount
+        } else if tx_type == TX_EXPENSE {
+            m_exp[idx] = m_exp[idx] + amount
+        } else if tx_type == TX_INVESTMENT {
+            m_inv[idx] = m_inv[idx] + amount
+        } else if tx_type == TX_DEBT {
+            m_debt[idx] = m_debt[idx] + amount
+        }
+    }
+
+    // Sort ascending by monthIdx (insertion sort)
+    let n = m_keys.len()
+    for i in 1..n {
+        let k = m_keys[i]
+        let c = m_cnt[i]
+        let inc = m_inc[i]
+        let exp = m_exp[i]
+        let inv = m_inv[i]
+        let debt = m_debt[i]
+        let j = i
+        while j > 0 && m_keys[j - 1] > k {
+            m_keys[j] = m_keys[j - 1]
+            m_cnt[j] = m_cnt[j - 1]
+            m_inc[j] = m_inc[j - 1]
+            m_exp[j] = m_exp[j - 1]
+            m_inv[j] = m_inv[j - 1]
+            m_debt[j] = m_debt[j - 1]
+            j -= 1
+        }
+        m_keys[j] = k
+        m_cnt[j] = c
+        m_inc[j] = inc
+        m_exp[j] = exp
+        m_inv[j] = inv
+        m_debt[j] = debt
+    }
+
+    let out_n = if n < cap { n } else { cap }
+    for i in 0..out_n {
+        let obase = i * MONTH_BUCKET_STRIDE
+        let net = m_inc[i] - m_exp[i]
+        let sr_bps = if m_inc[i] > 0 { round_div_signed(net * 10000, m_inc[i]) } else { 0 }
+        write_i32_le(mut out_months, obase, m_keys[i])
+        write_i32_le(mut out_months, obase + 4, m_cnt[i])
+        write_i64_le(mut out_months, obase + 8, m_inc[i])
+        write_i64_le(mut out_months, obase + 16, m_exp[i])
+        write_i64_le(mut out_months, obase + 24, m_inv[i])
+        write_i64_le(mut out_months, obase + 32, m_debt[i])
+        write_i64_le(mut out_months, obase + 40, sr_bps)
+    }
+    out_n.to_i32()
+}
+
+@export("rp_group_by_category")
+pub fn rp_group_by_category(rows: [u8], filter_type: u8, mut out_cats: [u8]) -> i32 {
+    if rows.len() % TX_ROW_STRIDE != 0 {
+        return -1
+    }
+    let count = rows.len() / TX_ROW_STRIDE
+    let cap = out_cats.len() / CAT_BUCKET_STRIDE
+
+    let c_keys: Vec<i32> = Vec.new()
+    let c_cnt: Vec<i32> = Vec.new()
+    let c_amt: Vec<i64> = Vec.new()
+    let total: i64 = 0
+
+    for i in 0..count {
+        let base = i * TX_ROW_STRIDE
+        let tx_type = rows[base + 20]
+        if rows[base + 21] == 1 || tx_type != filter_type {
+            continue
+        }
+        let amount = read_i64_le(rows, base)
+        let cat_idx = read_i32_le(rows, base + 16)
+        total += amount
+
+        let found: i64 = -1
+        for k in 0..c_keys.len() {
+            if c_keys[k] == cat_idx {
+                found = k.to_i64()
+                break
+            }
+        }
+        if found >= 0 {
+            let idx = found.to_u64()
+            c_cnt[idx] = c_cnt[idx] + 1
+            c_amt[idx] = c_amt[idx] + amount
+        } else {
+            c_keys.push(cat_idx)
+            c_cnt.push(1)
+            c_amt.push(amount)
+        }
+    }
+
+    // Sort descending by amount
+    let n = c_keys.len()
+    for i in 1..n {
+        let k = c_keys[i]
+        let c = c_cnt[i]
+        let a = c_amt[i]
+        let j = i
+        while j > 0 && c_amt[j - 1] < a {
+            c_keys[j] = c_keys[j - 1]
+            c_cnt[j] = c_cnt[j - 1]
+            c_amt[j] = c_amt[j - 1]
+            j -= 1
+        }
+        c_keys[j] = k
+        c_cnt[j] = c
+        c_amt[j] = a
+    }
+
+    let out_n = if n < cap { n } else { cap }
+    for i in 0..out_n {
+        let obase = i * CAT_BUCKET_STRIDE
+        let share_bps = if total > 0 { round_div_signed(c_amt[i] * 10000, total) } else { 0 }
+        write_i32_le(mut out_cats, obase, c_keys[i])
+        write_i32_le(mut out_cats, obase + 4, c_cnt[i])
+        write_i64_le(mut out_cats, obase + 8, c_amt[i])
+        write_i64_le(mut out_cats, obase + 16, share_bps)
+    }
+    out_n.to_i32()
+}
+
+// RFC 4180 CSV cell escaper (doubles quotes, wraps if contains , " \n \r).
+// Returns bytes written, or -1 if `out` buffer is too small.
+@export("rp_escape_csv_cell")
+pub fn rp_escape_csv_cell(input: [u8], mut out: [u8]) -> i32 {
+    let n = input.len()
+    let needs_quote = false
+    for i in 0..n {
+        let b = input[i]
+        if b == 44 || b == 34 || b == 10 || b == 13 { // , " \n \r
+            needs_quote = true
+            break
+        }
+    }
+    if !needs_quote {
+        if out.len() < n {
+            return -1
+        }
+        for i in 0..n {
+            out[i] = input[i]
+        }
+        return n.to_i32()
+    }
+    let w: u64 = 0
+    if out.len() < n + 2 {
+        return -1
+    }
+    out[w] = 34 // '"'
+    w += 1
+    for i in 0..n {
+        let b = input[i]
+        if b == 34 {
+            if w + 2 > out.len() {
+                return -1
+            }
+            out[w] = 34
+            out[w + 1] = 34
+            w += 2
+        } else {
+            if w + 1 > out.len() {
+                return -1
+            }
+            out[w] = b
+            w += 1
+        }
+    }
+    if w + 1 > out.len() {
+        return -1
+    }
+    out[w] = 34
+    w += 1
+    w.to_i32()
+}
+
+// ── Tests & Invariants ───────────────────────────────────────────────────────
+
+test "summary aggregation excludes unaccountable and transfers" {
+    let rows: Vec<u8> = Vec.filled(TX_ROW_STRIDE * 4, 0)
+    // 0: Income Rs 100,000
+    write_i64_le(mut rows[0..rows.len()], 0, 10000000)
+    rows[20] = TX_INCOME
+    // 1: Expense Rs 25,000
+    let b1 = TX_ROW_STRIDE
+    write_i64_le(mut rows[0..rows.len()], b1, 2500000)
+    rows[b1 + 20] = TX_EXPENSE
+    // 2: Unaccountable Expense Rs 5,000 (excluded!)
+    let b2 = TX_ROW_STRIDE * 2
+    write_i64_le(mut rows[0..rows.len()], b2, 500000)
+    rows[b2 + 20] = TX_EXPENSE
+    rows[b2 + 21] = 1
+    // 3: Transfer Rs 10,000 (excluded!)
+    let b3 = TX_ROW_STRIDE * 3
+    write_i64_le(mut rows[0..rows.len()], b3, 1000000)
+    rows[b3 + 20] = TX_TRANSFER
+
+    let out: Vec<u8> = Vec.filled(SUMMARY_OUT_BYTES, 0)
+    assert rp_aggregate_summary(rows.view_of(), mut out[0..out.len()]) == 0
+    assert read_i64_le(out.view_of(), 0) == 10000000  // income
+    assert read_i64_le(out.view_of(), 8) == 2500000   // expense
+    assert read_i64_le(out.view_of(), 32) == 7500000  // net cashflow
+    assert read_i64_le(out.view_of(), 48) == 7500     // 75.00% savings rate
+    assert read_i64_le(out.view_of(), 56) == 2        // included
+    assert read_i64_le(out.view_of(), 64) == 2        // excluded
+}
+
+test "month and category grouping sort correctly" {
+    let rows: Vec<u8> = Vec.filled(TX_ROW_STRIDE * 3, 0)
+    // 0: 2027-01, cat 2, expense 300
+    write_i64_le(mut rows[0..rows.len()], 0, 30000)
+    write_i32_le(mut rows[0..rows.len()], 8, 2027 * 12 + 0)
+    write_i32_le(mut rows[0..rows.len()], 16, 2)
+    rows[20] = TX_EXPENSE
+    // 1: 2026-12, cat 1, expense 700
+    let b1 = TX_ROW_STRIDE
+    write_i64_le(mut rows[0..rows.len()], b1, 70000)
+    write_i32_le(mut rows[0..rows.len()], b1 + 8, 2026 * 12 + 11)
+    write_i32_le(mut rows[0..rows.len()], b1 + 16, 1)
+    rows[b1 + 20] = TX_EXPENSE
+    // 2: 2026-12, cat 1, income 1000
+    let b2 = TX_ROW_STRIDE * 2
+    write_i64_le(mut rows[0..rows.len()], b2, 100000)
+    write_i32_le(mut rows[0..rows.len()], b2 + 8, 2026 * 12 + 11)
+    write_i32_le(mut rows[0..rows.len()], b2 + 16, 1)
+    rows[b2 + 20] = TX_INCOME
+
+    let months: Vec<u8> = Vec.filled(MONTH_BUCKET_STRIDE * 4, 0)
+    assert rp_group_by_month(rows.view_of(), mut months[0..months.len()]) == 2
+    assert read_i32_le(months.view_of(), 0) == 2026 * 12 + 11
+    assert read_i32_le(months.view_of(), MONTH_BUCKET_STRIDE) == 2027 * 12 + 0
+
+    let cats: Vec<u8> = Vec.filled(CAT_BUCKET_STRIDE * 4, 0)
+    assert rp_group_by_category(rows.view_of(), TX_EXPENSE, mut cats[0..cats.len()]) == 2
+    assert read_i32_le(cats.view_of(), 0) == 1
+    assert read_i64_le(cats.view_of(), 16) == 7000 // 70.00%
+    assert read_i32_le(cats.view_of(), CAT_BUCKET_STRIDE) == 2
+    assert read_i64_le(cats.view_of(), CAT_BUCKET_STRIDE + 16) == 3000 // 30.00%
+}
+
+test "csv cell escaper follows RFC 4180" {
+    let plain = std.bytes.of_str("Groceries")
+    let out: Vec<u8> = Vec.filled(64, 0)
+    assert rp_escape_csv_cell(plain.view_of(), mut out[0..out.len()]) == 9
+
+    let tricky = std.bytes.of_str("Rice, \"Basmati\"")
+    let n = rp_escape_csv_cell(tricky.view_of(), mut out[0..out.len()])
+    // "Rice, ""Basmati""" = 19 bytes
+    assert n == 19
+    assert out[0] == 34
+    assert out[18] == 34
+}

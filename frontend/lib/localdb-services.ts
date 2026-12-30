@@ -22,17 +22,40 @@ import type {
   Transaction,
   CreditCard,
   Loan,
+  LoanPayment,
   Budget,
   Household,
   SharedTransaction,
   SharedAccountBalance,
-  EnvelopeConfig,
   EnvelopeTransfer,
   EnvelopeState,
   HouseholdSettings,
   SalaryCycleSettings,
+  PantrySettings,
 } from './db-types';
-import { buildInitialEnvelopeConfig, applyRollover, calculateEnvelopeState, getBudgetPeriodWindow } from './budget-engine';
+import { applyRollover, calculateEnvelopeState, getBudgetPeriodWindow } from './budget-engine';
+import { getSplitPreviewLabel, normalizeSplits, validateSplitPayload } from './split-utils';
+import {
+  getIncognitoIds,
+  filterVisibleAccounts,
+  filterVisibleCreditCards,
+  filterVisibleTransactions,
+  filterVisibleRecurring,
+  type IncognitoFilterContext,
+} from './incognito';
+import {
+  addMonths,
+  allocateEmiPayment,
+  allocateLedgerPayment,
+  calculateEmi,
+  calculateGoldValue,
+  calculateLtvPercent,
+  computeLedgerPosition,
+  isLedgerMode,
+  remainingEmiMonths,
+  round2,
+  toDayNumber,
+} from './loan-math';
 
 // Helper to generate IDs
 const generateId = () => uuidv4();
@@ -71,7 +94,7 @@ export const accountService = {
     return result.docs.filter((doc: any) => doc._id !== 'household_metadata') as unknown as Account[];
   },
 
-  async getAllActive(householdId: string): Promise<Account[]> {
+  async getAllActive(householdId: string, options?: { includeIncognito?: boolean }): Promise<Account[]> {
     const result = await accountsDB.find({
       selector: {
         householdId: { $eq: householdId },
@@ -79,7 +102,10 @@ export const accountService = {
       }
     });
     
-    return result.docs.filter((doc: any) => doc._id !== 'household_metadata') as unknown as Account[];
+    const active = result.docs.filter((doc: any) => doc._id !== 'household_metadata') as unknown as Account[];
+    if (options?.includeIncognito) return active;
+    const { incognitoMode } = await getIncognitoFilterContext(householdId);
+    return filterVisibleAccounts(active, incognitoMode);
   },
 
   async getById(id: string): Promise<Account | undefined> {
@@ -135,6 +161,21 @@ export const accountService = {
     return this.update(id, { isArchived: true });
   },
 
+  async getPiggyBank(householdId: string): Promise<Account | undefined> {
+    const accounts = await this.getAllActive(householdId, { includeIncognito: true });
+    return accounts.find(a => a.isPiggyBank);
+  },
+
+  /** Marks one account as the piggy bank (unmarking any other); pass null to clear. */
+  async setPiggyBank(id: string | null): Promise<void> {
+    const householdId = await getHouseholdId();
+    const accounts = await this.getAll(householdId);
+    for (const acc of accounts) {
+      const shouldBe = acc.id === id;
+      if (!!acc.isPiggyBank !== shouldBe) await this.update(acc.id, { isPiggyBank: shouldBe });
+    }
+  },
+
   async hasTransactions(id: string): Promise<boolean> {
     const result = await transactionsDB.find({
       selector: {
@@ -146,8 +187,8 @@ export const accountService = {
   },
 
 
-  async calculateTotalBalance(householdId: string): Promise<number> {
-    const accounts = await this.getAllActive(householdId);
+  async calculateTotalBalance(householdId: string, options?: { includeIncognito?: boolean }): Promise<number> {
+    const accounts = await this.getAllActive(householdId, options);
     return accounts.reduce((sum, acc) => sum + (acc.balance || 0), 0);
   },
 };
@@ -225,8 +266,28 @@ export const categoryService = {
 // TRANSACTION OPERATIONS
 // ============================================
 
+/**
+ * Applies a transfer's effect on its destination. `delta` is the money moved in
+ * (negative to revert). Bank accounts gain balance; credit cards (e.g. bill
+ * payments) have their outstanding reduced.
+ */
+async function applyTransferToDestination(destinationId: string, delta: number, now: string): Promise<void> {
+  try {
+    const accountDoc = await accountsDB.get(destinationId) as any;
+    await accountsDB.put({ ...accountDoc, balance: (accountDoc.balance || 0) + delta, updatedAt: now });
+  } catch (err: any) {
+    if (err.status !== 404) throw err;
+    const ccDoc = await creditcardsDB.get(destinationId) as any;
+    await creditcardsDB.put({
+      ...ccDoc,
+      currentOutstanding: Number(ccDoc.currentOutstanding || 0) - delta,
+      updatedAt: now,
+    });
+  }
+}
+
 export const transactionService = {
-  async getAll(householdId: string): Promise<Transaction[]> {
+  async getAll(householdId: string, options?: { includeIncognito?: boolean }): Promise<Transaction[]> {
     const result = await transactionsDB.find({
       selector: {
         householdId: { $eq: householdId },
@@ -234,15 +295,19 @@ export const transactionService = {
       },
       limit: 10000
     });
-    return (result.docs as unknown as Transaction[]).sort(
+    const sorted = (result.docs as unknown as Transaction[]).sort(
       (a, b) => new Date(b.date).getTime() - new Date(a.date).getTime()
     );
+    if (options?.includeIncognito) return sorted;
+    const { incognitoMode, incognitoIds } = await getIncognitoFilterContext(householdId);
+    return filterVisibleTransactions(sorted, incognitoIds, incognitoMode);
   },
 
   async getByDateRange(
     householdId: string,
     startDate: Date,
-    endDate: Date
+    endDate: Date,
+    options?: { includeIncognito?: boolean }
   ): Promise<Transaction[]> {
     const startStr = startDate.toISOString();
     const endStr = endDate.toISOString();
@@ -257,9 +322,12 @@ export const transactionService = {
       },
       limit: 10000
     });
-    return (result.docs as unknown as Transaction[]).sort(
+    const sorted = (result.docs as unknown as Transaction[]).sort(
       (a, b) => new Date(b.date).getTime() - new Date(a.date).getTime()
     );
+    if (options?.includeIncognito) return sorted;
+    const { incognitoMode, incognitoIds } = await getIncognitoFilterContext(householdId);
+    return filterVisibleTransactions(sorted, incognitoIds, incognitoMode);
   },
 
   async getByAccount(accountId: string): Promise<Transaction[]> {
@@ -282,11 +350,17 @@ export const transactionService = {
   async getByCategory(categoryId: string): Promise<Transaction[]> {
     const result = await transactionsDB.find({
       selector: {
-        categoryId: { $eq: categoryId }
+        date: { $gt: null }
       },
       limit: 10000
     });
-    return (result.docs as unknown as Transaction[]).sort((a,b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+    return (result.docs as unknown as Transaction[])
+      .filter(
+        t =>
+          t.categoryId === categoryId ||
+          (t.isSplit && t.splits?.some(s => s.categoryId === categoryId))
+      )
+      .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
   },
 
   async getById(id: string): Promise<Transaction | undefined> {
@@ -351,16 +425,7 @@ export const transactionService = {
     // Handle Transfer Destination Account
     if (data.type === 'TRANSFER' && data.transferAccountId) {
         try {
-            const transferAccountDoc = await accountsDB.get(data.transferAccountId) as any;
-            const currentBalance = transferAccountDoc.balance || 0;
-            // Transfer adds to the destination account
-            const newBalance = currentBalance + data.amount;
-            
-            await accountsDB.put({
-                ...transferAccountDoc,
-                balance: newBalance,
-                updatedAt: now
-            });
+            await applyTransferToDestination(data.transferAccountId, data.amount, now);
         } catch (err: any) {
             console.error('Failed to update transfer account balance', err);
         }
@@ -384,11 +449,18 @@ export const transactionService = {
   },
 
   async saveSplitTransaction(data: Omit<Transaction, 'id' | 'createdAt' | 'updatedAt' | 'householdId'>): Promise<Transaction> {
-    if (data.isSplit && data.splits && data.splits.length > 0) {
-        const totalSplits = data.splits.reduce((sum, split) => sum + split.amount, 0);
-        if (Math.abs(totalSplits - data.amount) > 0.01) {
-            throw new Error(`Split amount mismatch. Total: ${data.amount}, Splits: ${totalSplits}`);
+    if (data.isSplit) {
+        const cleanedSplits = normalizeSplits(data.splits || []);
+        const check = validateSplitPayload(data.amount, cleanedSplits, { minSplits: 2 });
+        if (!check.valid) {
+            throw new Error(check.error || 'Split transaction validation failed');
         }
+        return this.create({
+            ...data,
+            categoryId: undefined,
+            subCategoryId: undefined,
+            splits: cleanedSplits,
+        });
     }
     return this.create(data);
   },
@@ -397,6 +469,22 @@ export const transactionService = {
     const oldTxDoc = await transactionsDB.get(id) as any;
     const oldTx = oldTxDoc as Transaction;
     const now = new Date().toISOString();
+
+    let sanitizedData: Partial<Transaction> = data;
+    if (data.isSplit) {
+        const targetAmount = data.amount ?? oldTx.amount;
+        const targetSplits = normalizeSplits(data.splits ?? oldTx.splits ?? []);
+        const check = validateSplitPayload(targetAmount, targetSplits, { minSplits: 2 });
+        if (!check.valid) {
+            throw new Error(check.error || 'Split transaction validation failed');
+        }
+        sanitizedData = {
+            ...data,
+            categoryId: undefined,
+            subCategoryId: undefined,
+            splits: targetSplits,
+        };
+    }
 
     // Revert old transaction effect on account or credit card
     try {
@@ -462,17 +550,7 @@ export const transactionService = {
     // Revert old transfer effect on destination account
     if (oldTx.type === 'TRANSFER' && oldTx.transferAccountId) {
         try {
-            const oldTransferAccountDoc = await accountsDB.get(oldTx.transferAccountId) as any;
-            if (oldTransferAccountDoc) {
-                const balance = oldTransferAccountDoc.balance || 0;
-                // Revert: Transfer added to dest, so revert means subtract
-                const newBalance = balance - oldTx.amount;
-                await accountsDB.put({
-                    ...oldTransferAccountDoc,
-                    balance: newBalance,
-                    updatedAt: now
-                });
-            }
+            await applyTransferToDestination(oldTx.transferAccountId, -oldTx.amount, now);
         } catch (err) {
             console.error('Failed to revert old transfer account balance', err);
         }
@@ -485,17 +563,7 @@ export const transactionService = {
 
     if (newType === 'TRANSFER' && newTransferAccountId) {
          try {
-            const transferAccountDoc = await accountsDB.get(newTransferAccountId) as any;
-            if (transferAccountDoc) {
-                const balance = transferAccountDoc.balance || 0;
-                // Apply: Transfer adds to dest
-                const newBalance = balance + newAmount;
-                await accountsDB.put({
-                    ...transferAccountDoc,
-                    balance: newBalance,
-                    updatedAt: now
-                });
-            }
+            await applyTransferToDestination(newTransferAccountId, newAmount, now);
         } catch (err) {
             console.error('Failed to apply new transfer account balance', err);
         }
@@ -503,13 +571,32 @@ export const transactionService = {
 
     const updatedDoc = { 
       ...oldTxDoc, 
-      ...data, 
-      date: (data.date as any) instanceof Date ? (data.date as any).toISOString() : (data.date || oldTxDoc.date),
+      ...sanitizedData, 
+      date: (sanitizedData.date as any) instanceof Date ? (sanitizedData.date as any).toISOString() : (sanitizedData.date || oldTxDoc.date),
       updatedAt: now,
       _id: id,
       _rev: oldTxDoc._rev
     };
     const response = await transactionsDB.put(updatedDoc);
+
+    // Clear stale auto-ingested pantry entries if grocery-relevant fields changed
+    const pantryFieldsChanged =
+      data.description !== undefined ||
+      data.categoryId !== undefined ||
+      data.subCategoryId !== undefined ||
+      data.isSplit !== undefined ||
+      data.splits !== undefined ||
+      (data.type !== undefined && data.type !== oldTx.type);
+
+    if (pantryFieldsChanged && oldTx.type === 'EXPENSE' && oldTx.householdId) {
+      try {
+        const { pantryService } = await import('./pantry-service');
+        await pantryService.removeEntriesForTransaction(oldTx.householdId, id);
+      } catch (err) {
+        console.warn('Skipped pantry sync cleanup on transaction update:', err);
+      }
+    }
+
     return { ...updatedDoc, _rev: response.rev } as Transaction;
   },
 
@@ -579,23 +666,23 @@ export const transactionService = {
     // Revert transfer effect on destination account
     if (tx.type === 'TRANSFER' && tx.transferAccountId) {
         try {
-            const transferAccountDoc = await accountsDB.get(tx.transferAccountId) as any;
-            if (transferAccountDoc) {
-                const balance = transferAccountDoc.balance || 0;
-                // Revert: Transfer added to dest, so revert means subtract
-                const newBalance = balance - tx.amount;
-                await accountsDB.put({
-                    ...transferAccountDoc,
-                    balance: newBalance,
-                    updatedAt: new Date().toISOString()
-                });
-            }
+            await applyTransferToDestination(tx.transferAccountId, -tx.amount, new Date().toISOString());
         } catch (err) {
              console.error('Failed to revert transfer account balance on delete', err);
         }
     }
 
     await transactionsDB.remove(txDoc);
+
+    // Reverse any linked pantry ledger entries so deleted purchases don't leave ghost stock
+    if (tx.type === 'EXPENSE' && tx.householdId) {
+      try {
+        const { pantryService } = await import('./pantry-service');
+        await pantryService.removeEntriesForTransaction(tx.householdId, id);
+      } catch (err) {
+        console.warn('Skipped pantry cleanup on transaction delete:', err);
+      }
+    }
   },
 
   async getTotalIncome(householdId: string, startDate: Date, endDate: Date): Promise<number> {
@@ -650,14 +737,17 @@ export const creditCardService = {
     return result.docs as unknown as CreditCard[];
   },
 
-  async getAllActive(householdId: string): Promise<CreditCard[]> {
+  async getAllActive(householdId: string, options?: { includeIncognito?: boolean }): Promise<CreditCard[]> {
     const result = await creditcardsDB.find({
       selector: { 
         householdId: { $eq: householdId },
         isArchived: { $ne: true }
       }
     });
-    return result.docs as unknown as CreditCard[];
+    const active = result.docs as unknown as CreditCard[];
+    if (options?.includeIncognito) return active;
+    const { incognitoMode } = await getIncognitoFilterContext(householdId);
+    return filterVisibleCreditCards(active, incognitoMode);
   },
 
   async getById(id: string): Promise<CreditCard | undefined> {
@@ -696,6 +786,16 @@ export const creditCardService = {
 
   async archive(id: string): Promise<CreditCard> {
     return this.update(id, { isArchived: true });
+  },
+
+  async hasTransactions(id: string): Promise<boolean> {
+    const result = await transactionsDB.find({
+      selector: {
+        accountId: { $eq: id }
+      },
+      limit: 1
+    });
+    return result.docs.length > 0;
   },
 
   async generateStatement(creditCardId: string): Promise<void> {
@@ -822,20 +922,18 @@ export const loanService = {
     const now = new Date().toISOString();
     const id = generateId();
     
-    // Calculate EMI if not provided
-    let emiAmount = data.emiAmount;
-    if (!emiAmount && data.principal && data.interestRate && data.tenureMonths) {
-        // Simple EMI calculation
-        const p = data.principal;
-        const r = data.interestRate / 12 / 100;
-        const n = data.tenureMonths;
-        emiAmount = (p * r * Math.pow(1 + r, n)) / (Math.pow(1 + r, n) - 1);
-        emiAmount = Math.round(emiAmount * 100) / 100;
+    const repaymentMode = data.repaymentMode ?? 'EMI';
+    const ledgerMode = isLedgerMode(repaymentMode);
+
+    // Calculate EMI if not provided (EMI mode only)
+    let emiAmount = ledgerMode ? undefined : data.emiAmount;
+    if (!ledgerMode && !emiAmount && data.principal && data.tenureMonths) {
+        emiAmount = calculateEmi(data.principal, data.interestRate || 0, data.tenureMonths);
     }
 
     // Calculate outstanding principal if initial EMIs are paid
     let outstandingPrincipal = data.outstandingPrincipal ?? data.principal;
-    if (data.initialPaidEmis && data.initialPaidEmis > 0 && emiAmount) {
+    if (!ledgerMode && data.initialPaidEmis && data.initialPaidEmis > 0 && emiAmount) {
         let balance = data.principal;
         const r = data.interestRate / 12 / 100;
         
@@ -844,24 +942,31 @@ export const loanService = {
             const principalComponent = emiAmount - interest;
             balance -= principalComponent;
         }
-        outstandingPrincipal = Math.max(0, Math.round(balance * 100) / 100);
+        outstandingPrincipal = Math.max(0, round2(balance));
     }
+
+    const startDate = typeof data.startDate === 'string' ? data.startDate : (data.startDate as any) instanceof Date ? (data.startDate as any).toISOString() : undefined;
 
     const loan: Loan = {
        ...data,
        id,
        householdId,
-       outstandingPrincipal, // Use calculated or provided outstanding
+       repaymentMode,
+       outstandingPrincipal: ledgerMode ? data.principal : outstandingPrincipal,
        status: data.status ?? 'ACTIVE',
        emiAmount,
+       initialPaidEmis: ledgerMode ? 0 : data.initialPaidEmis,
+       maturityDate: ledgerMode && startDate ? addMonths(startDate, data.tenureMonths).toISOString() : data.maturityDate,
+       payments: data.payments ?? [],
        createdAt: now,
        updatedAt: now,
-       startDate: typeof data.startDate === 'string' ? data.startDate : (data.startDate as any) instanceof Date ? (data.startDate as any).toISOString() : undefined
-    } as Loan;
+       startDate: startDate as string,
+    };
     const docToSave = { ...loan, _id: id };
     const response = await loansDB.put(docToSave);
     return { ...loan, _rev: response.rev };
   },
+
 
   async update(id: string, data: Partial<Loan>): Promise<Loan> {
      const doc = await loansDB.get(id) as any;
@@ -884,27 +989,166 @@ export const loanService = {
   },
   
   calculateEMI(principal: number, annualRate: number, tenureMonths: number): number {
-    const monthlyRate = annualRate / 12 / 100;
-    if (monthlyRate === 0) return principal / tenureMonths;
-    const emi = principal * monthlyRate * Math.pow(1 + monthlyRate, tenureMonths) / 
-                (Math.pow(1 + monthlyRate, tenureMonths) - 1);
-    return Math.round(emi * 100) / 100;
+    return calculateEmi(principal, annualRate, tenureMonths);
   },
 
-  async recordPayment(id: string, amount: number): Promise<void> {
+  /** Appends a ledger entry and recomputes the loan balance/status from it. */
+  async _applyEntry(
+    loan: Loan,
+    entry: Omit<LoanPayment, 'id'>,
+    extra: Partial<Loan> = {}
+  ): Promise<Loan> {
+    const payments = [...(loan.payments || []), { ...entry, id: generateId() }];
+    const next: Loan = { ...loan, ...extra, payments };
+
+    let outstanding = round2(Math.max(0, loan.outstandingPrincipal - entry.principalPaid));
+    let closed = outstanding <= 0.005;
+    if (isLedgerMode(loan.repaymentMode)) {
+      const pos = computeLedgerPosition(next, entry.date);
+      outstanding = pos.principal;
+      closed = pos.principal <= 0.005 && pos.accruedInterest <= 0.005;
+    }
+
+    const patch: Partial<Loan> = {
+      ...extra,
+      payments,
+      outstandingPrincipal: closed ? 0 : outstanding,
+      status: closed ? 'CLOSED' : loan.status || 'ACTIVE',
+    };
+    if (closed && loan.goldDetails) {
+      patch.goldDetails = { ...(extra.goldDetails || loan.goldDetails), pledgeStatus: 'RELEASED' };
+    }
+    return this.update(loan.id, patch);
+  },
+
+  _assertNotBackdated(loan: Loan, date: string) {
+    const last = (loan.payments || []).reduce((max, p) => Math.max(max, toDayNumber(p.date)), toDayNumber(loan.startDate));
+    if (toDayNumber(date) < last) {
+      throw new Error('Date cannot be earlier than the last recorded entry for this loan');
+    }
+  },
+
+  /**
+   * Records a regular payment. EMI loans split it into interest + principal and count one EMI;
+   * ledger loans (bullet / yearly interest / overdraft) clear accrued interest first, then principal.
+   */
+  async recordPayment(
+    id: string,
+    amount: number,
+    options: { date?: string; note?: string } = {}
+  ): Promise<Loan> {
     const loan = await this.getById(id);
     if (!loan) throw new Error('Loan not found');
+    if (!(amount > 0)) throw new Error('Payment amount must be greater than zero');
 
-    const updatedOutstanding = (loan.outstandingPrincipal || 0) - amount;
-    // Check if fully paid? Optionally update status.
-    const newStatus = updatedOutstanding <= 0 ? 'CLOSED' : loan.status || 'ACTIVE';
-    
-    const normalizedPaidEmis = (loan.paidEmis || 0) + 1;
+    const date = options.date || new Date().toISOString();
+    this._assertNotBackdated(loan, date);
 
-    await this.update(id, {
-        outstandingPrincipal: Math.max(0, updatedOutstanding),
-        paidEmis: normalizedPaidEmis,
-        status: newStatus
+    if (isLedgerMode(loan.repaymentMode)) {
+      const alloc = allocateLedgerPayment(loan, amount, date);
+      if (alloc.applied <= 0) throw new Error('Nothing is due on this loan for the selected date');
+      return this._applyEntry(loan, {
+        date, kind: 'PAYMENT', amount: alloc.applied,
+        principalPaid: alloc.principal, interestPaid: alloc.interest, note: options.note,
+      });
+    }
+
+    const alloc = allocateEmiPayment(loan.outstandingPrincipal || 0, loan.interestRate, amount);
+    // Absorb sub-rupee rounding residue so the final EMI closes the loan
+    if (loan.outstandingPrincipal - alloc.principal < 1) alloc.principal = loan.outstandingPrincipal;
+    return this._applyEntry(
+      loan,
+      {
+        date, kind: 'EMI', amount: round2(alloc.interest + alloc.principal),
+        principalPaid: alloc.principal, interestPaid: alloc.interest, note: options.note,
+      },
+      { paidEmis: (loan.paidEmis || 0) + 1 }
+    );
+  },
+
+  /** Pays only principal. For EMI loans the strategy decides whether the tenure or the EMI shrinks. */
+  async prepay(
+    id: string,
+    amount: number,
+    options: { date?: string; strategy?: 'REDUCE_TENURE' | 'REDUCE_EMI' } = {}
+  ): Promise<Loan> {
+    const loan = await this.getById(id);
+    if (!loan) throw new Error('Loan not found');
+    if (isLedgerMode(loan.repaymentMode)) return this.recordPayment(id, amount, { date: options.date });
+
+    const date = options.date || new Date().toISOString();
+    this._assertNotBackdated(loan, date);
+    const principal = round2(Math.min(amount, loan.outstandingPrincipal));
+    if (!(principal > 0)) throw new Error('Prepayment amount must be greater than zero');
+
+    const remainingBalance = loan.outstandingPrincipal - principal;
+    const extra: Partial<Loan> = {};
+    if (options.strategy === 'REDUCE_EMI' && remainingBalance > 0) {
+      const months = remainingEmiMonths(loan);
+      if (months > 0) extra.emiAmount = calculateEmi(remainingBalance, loan.interestRate, months);
+    }
+    return this._applyEntry(
+      loan,
+      { date, kind: 'PREPAYMENT', amount: principal, principalPaid: principal, interestPaid: 0 },
+      extra
+    );
+  },
+
+  /** Overdraft gold loans: draw more cash against the sanctioned limit. */
+  async draw(id: string, amount: number, date: string = new Date().toISOString()): Promise<Loan> {
+    const loan = await this.getById(id);
+    if (!loan) throw new Error('Loan not found');
+    if (loan.repaymentMode !== 'OVERDRAFT') throw new Error('Only overdraft loans allow additional draws');
+    if (!(amount > 0)) throw new Error('Draw amount must be greater than zero');
+    this._assertNotBackdated(loan, date);
+
+    const limit = loan.goldDetails?.overdraftLimit ?? Infinity;
+    const pos = computeLedgerPosition(loan, date);
+    if (pos.principal + amount > limit) throw new Error('Draw exceeds the sanctioned overdraft limit');
+    if (loan.goldDetails) {
+      const goldValue = calculateGoldValue(loan.goldDetails.items, loan.goldDetails.ratePerGram24K);
+      if (calculateLtvPercent(pos.totalDue + amount, goldValue) > loan.goldDetails.ltvCapPercent) {
+        throw new Error('Draw would push the LTV above the lender cap for the gold currently pledged');
+      }
+    }
+
+    return this._applyEntry(loan, { date, kind: 'DRAW', amount, principalPaid: -amount, interestPaid: 0 });
+  },
+
+  /** Stores a new gold rate (INR/gram, 24K) and keeps the history. */
+  async updateGoldRate(id: string, ratePerGram24K: number, date: string = new Date().toISOString()): Promise<Loan> {
+    const loan = await this.getById(id);
+    if (!loan?.goldDetails) throw new Error('Gold loan not found');
+    if (!(ratePerGram24K > 0)) throw new Error('Gold rate must be greater than zero');
+    const gold = loan.goldDetails;
+    return this.update(id, {
+      goldDetails: {
+        ...gold,
+        ratePerGram24K,
+        rateUpdatedAt: date,
+        rateHistory: [...(gold.rateHistory || []), { date, ratePerGram24K }].slice(-60),
+      },
+    });
+  },
+
+  /** Returns pledged items to the borrower; blocked if the remaining gold would breach the LTV cap. */
+  async releaseItems(id: string, itemIds: string[]): Promise<Loan> {
+    const loan = await this.getById(id);
+    if (!loan?.goldDetails) throw new Error('Gold loan not found');
+    const gold = loan.goldDetails;
+    const items = gold.items.map(i => (itemIds.includes(i.id) ? { ...i, released: true } : i));
+
+    const remainingValue = calculateGoldValue(items, gold.ratePerGram24K);
+    const pos = isLedgerMode(loan.repaymentMode)
+      ? computeLedgerPosition(loan, new Date()).totalDue
+      : loan.outstandingPrincipal;
+    if (items.some(i => !i.released) && calculateLtvPercent(pos, remainingValue) > gold.ltvCapPercent) {
+      throw new Error('Releasing these items would push the LTV above the lender cap. Repay part of the loan first.');
+    }
+
+    const allReleased = items.every(i => i.released);
+    return this.update(id, {
+      goldDetails: { ...gold, items, pledgeStatus: allReleased ? 'RELEASED' : 'PART_RELEASED' },
     });
   },
 };
@@ -923,17 +1167,20 @@ export const recurringService = {
     return result.docs as unknown as RecurringTransaction[];
   },
 
-  async getAllActive(householdId: string): Promise<RecurringTransaction[]> {
+  async getAllActive(householdId: string, options?: { includeIncognito?: boolean }): Promise<RecurringTransaction[]> {
       const result = await recurringDB.find({
           selector: { 
               householdId: { $eq: householdId },
               status: { $eq: 'ACTIVE' }
           }
       });
-      return result.docs as unknown as RecurringTransaction[];
+      const active = result.docs as unknown as RecurringTransaction[];
+      if (options?.includeIncognito) return active;
+      const { incognitoMode, incognitoIds } = await getIncognitoFilterContext(householdId);
+      return filterVisibleRecurring(active, incognitoIds, incognitoMode);
   },
 
-  async getUpcoming(householdId: string, daysIdx: number = 30): Promise<RecurringTransaction[]> {
+  async getUpcoming(householdId: string, daysIdx: number = 30, options?: { includeIncognito?: boolean }): Promise<RecurringTransaction[]> {
       const result = await recurringDB.find({
           selector: { 
               householdId: { $eq: householdId },
@@ -943,7 +1190,11 @@ export const recurringService = {
               // Let's fetch all active and filter in memory for complex date math if index isn't perfect
           }
       });
-      const allActive = result.docs as unknown as RecurringTransaction[];
+      let allActive = result.docs as unknown as RecurringTransaction[];
+      if (!options?.includeIncognito) {
+          const { incognitoMode, incognitoIds } = await getIncognitoFilterContext(householdId);
+          allActive = filterVisibleRecurring(allActive, incognitoIds, incognitoMode);
+      }
       
       const now = new Date();
       const limitDate = new Date();
@@ -1079,57 +1330,7 @@ export const budgetService = {
       return result.docs as unknown as Budget[];
   },
 
-  async addPlanItem(budgetId: string, item: any): Promise<any> {
-    const doc = await budgetsDB.get(budgetId) as any;
-    const planItems = doc.planItems || [];
-    const newItem = { ...item, id: generateId() };
-    const updated = {
-        ...doc,
-        planItems: [...planItems, newItem],
-        updatedAt: new Date().toISOString(),
-        _rev: doc._rev
-    };
-    await budgetsDB.put(updated);
-    return newItem;
-  },
-
-  async removePlanItem(budgetId: string, itemId: string): Promise<void> {
-    const doc = await budgetsDB.get(budgetId) as any;
-    const planItems = (doc.planItems || []).filter((i: any) => i.id !== itemId);
-    const updated = {
-        ...doc,
-        planItems: planItems,
-        updatedAt: new Date().toISOString(),
-        _rev: doc._rev
-    };
-    await budgetsDB.put(updated);
-  },
-
-  async activate(budgetId: string): Promise<Budget> {
-      return this.update(budgetId, { status: 'ACTIVE' });
-  },
-
   // ── Envelope Strategy Methods ────────────────────────────────────────────
-
-  /**
-   * Turns on the envelope strategy for an existing budget.
-   * Mirrors the current budgetLimitConfig into envelopeConfig with safe defaults.
-   * Safe to call more than once – only overwrites if envelopeConfig is not yet set.
-   */
-  async enableEnvelopeStrategy(budgetId: string): Promise<Budget> {
-    const doc = await budgetsDB.get(budgetId) as any;
-    const existingEnvConfig: EnvelopeConfig[] = doc.envelopeConfig ?? [];
-    const envelopeConfig =
-      existingEnvConfig.length > 0
-        ? existingEnvConfig
-        : buildInitialEnvelopeConfig(doc.budgetLimitConfig ?? []);
-    return this.update(budgetId, { budgetStrategy: 'ENVELOPE', envelopeConfig });
-  },
-
-  /** Persists the full envelopeConfig array (replaces previous value). */
-  async updateEnvelopeConfig(budgetId: string, config: EnvelopeConfig[]): Promise<Budget> {
-    return this.update(budgetId, { envelopeConfig: config });
-  },
 
   /** Appends a new envelope-to-envelope transfer to the budget document. */
   async addEnvelopeTransfer(
@@ -1189,21 +1390,6 @@ export const budgetService = {
     const updatedConfig = applyRollover(budget.envelopeConfig, periodState);
     return this.update(budgetId, { envelopeConfig: updatedConfig });
   },
-};
-
-export const creditCardTransactionService = {
-    async getAll() { return []; },
-    async getUnpaid() { return []; },
-    async markAsPaid() { throw new Error('Not implemented yet'); }
-};
-
-export const loanPaymentService = {
-    async getAll() { return []; },
-    async create() { throw new Error('Not implemented yet'); }
-};
-
-export const budgetPlanItemService = {
-    async getAll() { return []; }
 };
 
 // ============================================
@@ -1356,12 +1542,15 @@ export const sharedDataService = {
 
         // Add Transactions
         transactions.forEach(t => {
+            const categoryName = t.isSplit && t.splits?.length
+                ? getSplitPreviewLabel(t.splits, categories, 2)
+                : catMap.get(t.categoryId || '') || 'Uncategorized';
             const sharedTx: SharedTransaction = {
                 id: t.id,
                 date: t.date,
                 amount: t.amount,
                 type: t.type,
-                categoryName: catMap.get(t.categoryId || '') || 'Uncategorized',
+                categoryName,
                 description: t.description || '',
                 accountName: accountMap.get(t.accountId) || 'Unknown Account',
                 user: 'Owner' // TODO: mapped user name
@@ -1443,7 +1632,7 @@ export const householdSettingsService = {
 
   async upsert(
     householdId: string,
-    patch: Partial<SalaryCycleSettings>,
+    patch: Partial<SalaryCycleSettings> & { incognitoMode?: boolean; pantry?: PantrySettings },
   ): Promise<HouseholdSettings> {
     const docId = this._docId(householdId);
     const now = new Date().toISOString();
@@ -1462,7 +1651,9 @@ export const householdSettingsService = {
       salaryCycle: {
         cycleType: patch.cycleType ?? existing?.salaryCycle?.cycleType ?? 'CALENDAR',
       },
+      incognitoMode: patch.incognitoMode ?? existing?.incognitoMode ?? false,
       incomeSourceRules: existing?.incomeSourceRules ?? [],
+      ...(patch.pantry || existing?.pantry ? { pantry: patch.pantry ?? existing?.pantry } : {}),
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,
       _id: docId,
@@ -1473,4 +1664,26 @@ export const householdSettingsService = {
     return updated;
   },
 };
+
+/**
+ * Loads the current incognito visibility context for a household.
+ * When Incognito Mode is enabled, returns an empty ID set to skip filtering.
+ */
+export async function getIncognitoFilterContext(
+  householdId: string,
+): Promise<IncognitoFilterContext> {
+  const settings = await householdSettingsService.get(householdId);
+  const incognitoMode = Boolean(settings?.incognitoMode);
+  if (incognitoMode) {
+    return { incognitoMode: true, incognitoIds: new Set<string>() };
+  }
+  const [accounts, creditCards] = await Promise.all([
+    accountService.getAll(householdId),
+    creditCardService.getAll(householdId),
+  ]);
+  return {
+    incognitoMode: false,
+    incognitoIds: getIncognitoIds(accounts, creditCards),
+  };
+}
 

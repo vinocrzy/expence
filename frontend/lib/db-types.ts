@@ -5,6 +5,12 @@ export interface Account {
   balance?: number;
   currency: string;
   isArchived?: boolean;
+  /** When true, excluded from the app unless Incognito Mode is enabled in Settings. */
+  isIncognito?: boolean;
+  /** The one account the user treats as their savings "piggy bank". */
+  isPiggyBank?: boolean;
+  /** Monthly savings goal for the piggy bank account. */
+  piggyMonthlyGoal?: number;
   householdId: string;
   userId?: string; // ID of the user who owns/created this account
   createdByName?: string; // Name of the creator
@@ -12,6 +18,14 @@ export interface Account {
   updatedAt?: string;
   _rev?: string; // PouchDB revision
   _id?: string;  // PouchDB ID (same as id usually)
+}
+
+export interface TransactionSplit {
+  id: string;
+  amount: number;
+  categoryId: string;
+  subCategoryId?: string;
+  note?: string;
 }
 
 export interface Transaction {
@@ -31,7 +45,7 @@ export interface Transaction {
   updatedAt?: string;
   _rev?: string;
   isSplit?: boolean;
-  splits?: { id: string; amount: number; categoryId: string; note?: string }[];
+  splits?: TransactionSplit[];
   transferAccountId?: string; // ID of the destination account for transfers
   tags?: string[]; // Free-form tags for occasion/event tracking (e.g. "Valentine's Day", "Goa Trip")
 }
@@ -44,6 +58,8 @@ export interface Category {
   color?: string;
   subCategories?: { id: string; name: string }[]; // New: Sub-categories
   isActive?: boolean; // Default true
+  /** When true, excluded from expense calculations in Category Expenses, Top Spending, and Analytics. */
+  isUnaccountable?: boolean;
   householdId: string;
   createdAt?: string;
   updatedAt?: string;
@@ -74,10 +90,71 @@ export interface CreditCard {
   apr?: number;
   statements?: CreditCardStatement[];
   isArchived?: boolean;
+  /** When true, excluded from the app unless Incognito Mode is enabled in Settings. */
+  isIncognito?: boolean;
   householdId: string;
   createdAt?: string;
   updatedAt?: string;
   _rev?: string;
+}
+
+/**
+ * EMI: reducing-balance monthly instalments.
+ * BULLET: principal + interest paid at maturity.
+ * YEARLY_INTEREST: interest paid every year, principal at maturity.
+ * OVERDRAFT: revolving limit against gold; interest only on the drawn balance.
+ */
+export type LoanRepaymentMode = 'EMI' | 'BULLET' | 'YEARLY_INTEREST' | 'OVERDRAFT';
+
+export type LoanPaymentKind = 'EMI' | 'PAYMENT' | 'PREPAYMENT' | 'DRAW' | 'CLOSURE';
+
+/** A single ledger entry stored on the Loan document. */
+export interface LoanPayment {
+  id: string;
+  date: string;
+  kind: LoanPaymentKind;
+  /** Cash amount moved (for DRAW this is the amount drawn). */
+  amount: number;
+  /** Portion that reduced the principal (negative for DRAW). */
+  principalPaid: number;
+  interestPaid: number;
+  note?: string;
+}
+
+export interface GoldItem {
+  id: string;
+  description: string;
+  grossWeightGrams?: number;
+  netWeightGrams: number;
+  karat: number;
+  /** True once the item has been returned to the borrower (part-release). */
+  released?: boolean;
+}
+
+export interface GoldRateEntry {
+  date: string;
+  /** INR per gram of 24K gold */
+  ratePerGram24K: number;
+}
+
+export interface GoldLoanDetails {
+  items: GoldItem[];
+  /** Latest INR/gram (24K) rate used for valuation */
+  ratePerGram24K: number;
+  rateUpdatedAt: string;
+  rateHistory?: GoldRateEntry[];
+  /** Maximum LTV (%) the lender allows; breaching it risks auction */
+  ltvCapPercent: number;
+  /** Sanctioned limit for OVERDRAFT mode */
+  overdraftLimit?: number;
+  pledgeStatus?: 'PLEDGED' | 'PART_RELEASED' | 'RELEASED' | 'AUCTIONED';
+  branch?: string;
+}
+
+export interface LoanFees {
+  processingFee?: number;
+  gst?: number;
+  otherCharges?: number;
 }
 
 export interface Loan {
@@ -94,6 +171,11 @@ export interface Loan {
   emiAmount?: number;
   outstandingPrincipal: number;
   status?: 'ACTIVE' | 'CLOSED';
+  repaymentMode?: LoanRepaymentMode;
+  maturityDate?: string;
+  fees?: LoanFees;
+  payments?: LoanPayment[];
+  goldDetails?: GoldLoanDetails;
   linkedAccountId?: string;
   isArchived?: boolean;
   householdId: string;
@@ -169,6 +251,72 @@ export interface EnvelopeState {
   isOverBudget: boolean;
 }
 
+// ── Smart Budget Engine ──────────────────────────────────────────────────────
+
+export type SmartIncomeFrequency = 'MONTHLY' | 'BI_MONTHLY' | 'QUARTERLY' | 'HALF_YEARLY' | 'YEARLY';
+
+export interface SmartIncomeSource {
+  id: string;
+  /** Human label, e.g. "Full-Time Salary", "Freelance Projects" */
+  name: string;
+  /** Expected amount per occurrence */
+  expectedAmount: number;
+  /** Optional min/max for variable income sources */
+  minAmount?: number;
+  maxAmount?: number;
+  /** true = predictable base income (salary); false = variable/bonus (freelance) */
+  isGuaranteed: boolean;
+  frequency: SmartIncomeFrequency;
+  /** Optional day of month income typically lands (1-31) */
+  creditDay?: number;
+  /** Optional linked INCOME category for auto-tracking actual credits */
+  categoryId?: string;
+  /** Optional case-insensitive keywords matched against transaction descriptions */
+  matchKeywords?: string[];
+}
+
+export type SmartItemBucket = 'FIXED' | 'VARIABLE' | 'SINKING';
+export type SmartAmountMode = 'EXACT' | 'RANGE';
+export type SmartRangeStrategy = 'CONSERVATIVE' | 'AVERAGE' | 'MINIMUM';
+export type SmartCadenceMonths = 1 | 2 | 3 | 6 | 12;
+
+export interface SmartBudgetItem {
+  id: string;
+  name: string;
+  bucket: SmartItemBucket;
+  amountMode: SmartAmountMode;
+  /** Used when amountMode === 'EXACT' (or as fallback target) */
+  amount: number;
+  /** Used when amountMode === 'RANGE' (e.g. EB bill ₹3,000 – ₹5,000) */
+  minAmount?: number;
+  maxAmount?: number;
+  /** How a range is converted into a monthly plan target (default CONSERVATIVE) */
+  rangeStrategy?: SmartRangeStrategy;
+  /** Months between bills: 1=monthly, 2=bi-monthly, 3=quarterly, 6=half-yearly, 12=yearly */
+  cadenceMonths: SmartCadenceMonths;
+  /** Next month (YYYY-MM) when a periodic bill actually falls due */
+  nextDueMonth?: string;
+  /** Optional day of month bill is due (1-31) */
+  dueDay?: number;
+  /** Optional linked EXPENSE category ID */
+  categoryId?: string;
+  /** Optional linked sub-category ID (e.g. Groceries > Fruits) */
+  subCategoryId?: string;
+  /** Optional keywords for smart offline description matching (e.g. ['eb', 'tneb']) */
+  matchKeywords?: string[];
+  /** Already saved reserve balance when setting up mid-cycle */
+  reserveBalanceOffset?: number;
+  isEssential?: boolean;
+  notes?: string;
+}
+
+export interface SmartBudgetSettings {
+  /** Target monthly savings percentage (e.g. 20 = 20% of income) */
+  savingsTargetPercent?: number;
+  /** Show base-salary-only safety check by default */
+  stressTestGuaranteedOnly?: boolean;
+}
+
 // ── Budget ────────────────────────────────────────────────────────────────────
 
 export interface Budget {
@@ -190,13 +338,18 @@ export interface Budget {
   planItems?: BudgetPlanItem[];
   _rev?: string;
 
-  // ── Envelope addon fields (only present when budgetStrategy === 'ENVELOPE') ──
-  /** 'STANDARD' (default / legacy) or 'ENVELOPE' */
-  budgetStrategy?: 'STANDARD' | 'ENVELOPE';
-  /** Per-envelope allocation + rollover settings */
+  // ── Strategy selector ───────────────────────────────────────────────────────
+  /** 'STANDARD' (default / legacy), 'ENVELOPE', or 'SMART' */
+  budgetStrategy?: 'STANDARD' | 'ENVELOPE' | 'SMART';
+  /** Per-envelope allocation + rollover settings (when budgetStrategy === 'ENVELOPE') */
   envelopeConfig?: EnvelopeConfig[];
   /** Fund transfers between envelopes – stored on the budget doc for offline safety */
   envelopeTransfers?: EnvelopeTransfer[];
+
+  // ── Smart Budget Engine addon fields (when budgetStrategy === 'SMART') ──────
+  smartIncomeSources?: SmartIncomeSource[];
+  smartItems?: SmartBudgetItem[];
+  smartSettings?: SmartBudgetSettings;
 }
 
 export interface Household {
@@ -282,12 +435,113 @@ export interface HouseholdSettings {
   id: string;
   householdId: string;
   salaryCycle: SalaryCycleSettings;
+  /** When true, incognito accounts/cards and their transactions are included across the app. Defaults to false. */
+  incognitoMode?: boolean;
   /** Future: additional income sources beyond the primary salary */
   incomeSourceRules?: IncomeSourceRule[];
+  /** Virtual Pantry / Smart Grocery Inventory preferences */
+  pantry?: PantrySettings;
   createdAt?: string;
   updatedAt?: string;
   _rev?: string;
   _id?: string;
+}
+
+// ── Virtual Pantry / Smart Grocery Inventory ─────────────────────────────────
+
+export type PantryCategory =
+  | 'GROCERIES'
+  | 'VEGETABLES'
+  | 'FRUITS'
+  | 'NON_VEG'
+  | 'DAIRY'
+  | 'ESSENTIALS';
+
+export type PantryStatus = 'IN_STOCK' | 'LOW' | 'OUT';
+
+export type PantryBaseUnit = 'g' | 'ml' | 'pcs' | 'pack';
+
+export type PantryLedgerSource =
+  | 'AUTO_TX'
+  | 'AI_RECEIPT'
+  | 'MANUAL'
+  | 'CONSUMED'
+  | 'ADJUSTMENT';
+
+export type PantryLedgerEventType =
+  | 'PURCHASE'
+  | 'CONSUME'
+  | 'EXPIRE'
+  | 'SET_STATUS';
+
+export interface PantryItem {
+  id: string;
+  docType: 'ITEM';
+  householdId: string;
+  canonicalName: string;
+  aliases: string[];
+  pantryCategory: PantryCategory;
+  status: PantryStatus;
+  quantity?: number;
+  baseUnit?: PantryBaseUnit;
+  lastPurchasedDate?: string; // YYYY-MM-DD
+  lastCheckedDate?: string; // YYYY-MM-DD (last "Still have" check-in)
+  lastUnitPrice?: number; // price per base unit (e.g. per g/ml/pcs) or per pack
+  lastTotalPrice?: number;
+  lastRawQuantity?: string; // e.g. "2 kg", "1 dozen"
+  defaultShelfLifeDays?: number;
+  avgReorderDays?: number;
+  isStaple: boolean;
+  autoTracked?: boolean;
+  notes?: string;
+  createdAt: string;
+  updatedAt: string;
+  _id?: string;
+  _rev?: string;
+}
+
+export interface PantryLedgerEntry {
+  id: string;
+  docType: 'LEDGER';
+  householdId: string;
+  pantryItemId: string;
+  transactionId?: string;
+  splitId?: string;
+  source: PantryLedgerSource;
+  eventType: PantryLedgerEventType;
+  quantityDelta?: number;
+  baseUnit?: PantryBaseUnit;
+  rawText?: string;
+  unitPrice?: number;
+  totalPrice?: number;
+  date: string; // YYYY-MM-DD
+  confidence?: number;
+  createdAt: string;
+  _id?: string;
+  _rev?: string;
+}
+
+export interface PantryTransactionReview {
+  id: string;
+  docType: 'REVIEW';
+  householdId: string;
+  transactionId: string;
+  outcome: 'INGESTED' | 'SKIPPED';
+  note?: string;
+  reviewedAt: string;
+  _id?: string;
+  _rev?: string;
+}
+
+export interface PantrySettings {
+  /** User-selected EXPENSE category IDs that feed the virtual pantry */
+  trackedCategoryIds: string[];
+  /** Optional sub-category IDs for finer filtering (e.g. Groceries > Fruits) */
+  trackedSubCategoryIds: string[];
+  /** Automatically ingest high-confidence grocery transactions during scans */
+  autoIngestEnabled: boolean;
+  /** Default scan window in days when reviewing past transactions */
+  lookbackDays: number;
 }
 
 export interface RecurringTransaction {

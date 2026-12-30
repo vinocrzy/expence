@@ -13,6 +13,7 @@
  */
 
 import type { Budget, Transaction, Category, EnvelopeConfig, EnvelopeState, HouseholdSettings, BudgetCategoryLimit } from './db-types';
+import { getSplitCategoryAmount, getSplitPieces, transactionMatchesCategories } from './split-utils';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // DATE HELPERS
@@ -160,14 +161,16 @@ export function getBudgetExpenses(
     if (t.type !== 'EXPENSE') return false;
     const d = new Date(t.date);
     if (d < start || d > end) return false;
-    if (trackedCategoryIds && !trackedCategoryIds.has(t.categoryId ?? '')) return false;
+    if (trackedCategoryIds && !transactionMatchesCategories(t, Array.from(trackedCategoryIds))) {
+      return false;
+    }
     return true;
   });
 }
 
 /**
  * Total amount spent for a budget in the given period.
- * Drop-in replacement for the inline logic duplicated across pages.
+ * For split transactions, counts only the portions belonging to tracked categories.
  */
 export function calculateBudgetSpent(
   budget: Budget,
@@ -175,8 +178,17 @@ export function calculateBudgetSpent(
   start: Date,
   end: Date,
 ): number {
+  const trackedCategoryIds =
+    budget.budgetLimitConfig && budget.budgetLimitConfig.length > 0
+      ? new Set(
+          filterActiveCategories(budget.budgetLimitConfig, start).map(
+            (c) => c.categoryId,
+          ),
+        )
+      : null;
+
   return getBudgetExpenses(budget, transactions, start, end).reduce(
-    (sum, t) => sum + t.amount,
+    (sum, t) => sum + getSplitCategoryAmount(t, trackedCategoryIds),
     0,
   );
 }
@@ -239,25 +251,27 @@ export function calculateEnvelopeState(
   });
 
   for (const t of inPeriodExpenses) {
-    const catId = t.categoryId ?? 'uncategorized';
-    if (!stateMap.has(catId)) {
-      // "Unplanned" spending – category not in envelopeConfig
-      const cat = catMap.get(catId);
-      stateMap.set(catId, {
-        categoryId: catId,
-        categoryName: cat?.name ?? 'Uncategorized',
-        categoryColor: cat?.color ?? '#94a3b8',
-        categoryIcon: cat?.icon,
-        allocated: 0,
-        spent: 0,
-        netTransfer: 0,
-        rollover: 0,
-        available: 0,
-        rolloverEnabled: false,
-        isOverBudget: false,
-      });
+    for (const piece of getSplitPieces(t)) {
+      const catId = piece.categoryId || 'uncategorized';
+      if (!stateMap.has(catId)) {
+        // "Unplanned" spending – category not in envelopeConfig
+        const cat = catMap.get(catId);
+        stateMap.set(catId, {
+          categoryId: catId,
+          categoryName: cat?.name ?? 'Uncategorized',
+          categoryColor: cat?.color ?? '#94a3b8',
+          categoryIcon: cat?.icon,
+          allocated: 0,
+          spent: 0,
+          netTransfer: 0,
+          rollover: 0,
+          available: 0,
+          rolloverEnabled: false,
+          isOverBudget: false,
+        });
+      }
+      stateMap.get(catId)!.spent += piece.amount;
     }
-    stateMap.get(catId)!.spent += t.amount;
   }
 
   // ── Step 3: apply envelope-to-envelope transfers ──────────────────────────
@@ -318,19 +332,4 @@ export function applyRollover(
     const carryOver = Math.max(0, state.available);
     return { ...cfg, rolloverAmount: carryOver };
   });
-}
-
-/**
- * Builds the initial EnvelopeConfig array when a user first enables envelope
- * strategy on an existing budget (mirrors budgetLimitConfig with defaults).
- */
-export function buildInitialEnvelopeConfig(
-  budgetLimitConfig: Budget['budgetLimitConfig'] = [],
-): EnvelopeConfig[] {
-  return (budgetLimitConfig ?? []).map((limit) => ({
-    categoryId: limit.categoryId,
-    allocated: limit.amount,
-    rolloverEnabled: false,
-    rolloverAmount: 0,
-  }));
 }

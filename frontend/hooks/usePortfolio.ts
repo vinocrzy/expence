@@ -1,15 +1,15 @@
 /**
  * Portfolio React Hook
- * 
- * Provides portfolio data, holdings, analytics, and dashboard data
- * Auto-refreshes on data changes using event system
- * Memoized for performance
+ *
+ * Uses the exact same FIFO calculation engine server-side (with live NSE/Yahoo quotes)
+ * and client-side (offline PouchDB fallback) so metrics never drift between modes.
  */
 
 'use client';
 
 import { useState, useEffect, useCallback, useMemo } from 'react';
 import type {
+  ClosedPosition,
   Holding,
   PortfolioSummary,
   PortfolioAnalytics,
@@ -27,7 +27,10 @@ import {
   deleteStockTransaction as deleteStockTransactionRepo,
   upsertMarketQuotes,
 } from '@/lib/portfolio/repository';
-import { calculateHoldings } from '@/lib/portfolio/holdings-calculator';
+import {
+  calculateHoldings,
+  getPortfolioTodayIST,
+} from '@/lib/portfolio/holdings-calculator';
 import {
   calculatePortfolioAnalytics,
   calculatePortfolioAnalyticsSimple,
@@ -39,26 +42,25 @@ import {
   type MarketSyncStatus,
 } from '@/lib/portfolio/market-sync-service';
 import { events, EVENTS } from '@/lib/events';
-import type { SimpleHolding } from '@/app/api/portfolio/calculate/route';
-
-// ─── Server calculate helper ───────────────────────────────────────────────────
 
 interface ServerCalcResult {
   holdings: Holding[];
+  closedPositions: ClosedPosition[];
   summary: PortfolioSummary;
   analytics: PortfolioAnalytics;
   quotes: Record<string, MarketQuote>;
   pricesLastUpdated: string | null;
   isStale: boolean;
+  isMarketOpen?: boolean;
 }
 
-async function serverCalculate(simpleHoldings: SimpleHolding[]): Promise<ServerCalcResult | null> {
+async function serverCalculate(transactions: StockTransaction[]): Promise<ServerCalcResult | null> {
   try {
     const res = await fetch('/api/portfolio/calculate', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ holdings: simpleHoldings }),
-      signal: AbortSignal.timeout(20_000),
+      body: JSON.stringify({ transactions }),
+      signal: AbortSignal.timeout(25_000),
     });
     if (!res.ok) return null;
     return res.json() as Promise<ServerCalcResult>;
@@ -67,9 +69,6 @@ async function serverCalculate(simpleHoldings: SimpleHolding[]): Promise<ServerC
   }
 }
 
-/**
- * Get household ID (reuse existing pattern)
- */
 const getHouseholdId = (): string | undefined => {
   if (typeof window !== 'undefined') {
     return localStorage.getItem('household_id') || undefined;
@@ -77,47 +76,16 @@ const getHouseholdId = (): string | undefined => {
   return undefined;
 };
 
-/**
- * Get today's date in YYYY-MM-DD format (IST)
- */
-function getTodayIST(): string {
-  const now = new Date();
-  const istOffset = 5.5 * 60 * 60 * 1000;
-  const istTime = new Date(now.getTime() + istOffset);
-  return istTime.toISOString().split('T')[0];
-}
-
-/**
- * Main Portfolio Hook
- * 
- * Returns:
- * - holdings: Array of current holdings
- * - summary: Portfolio summary (total investment, P&L, etc.)
- * - analytics: Advanced metrics (today P&L, top gainer/loser, etc.)
- * - dashboardData: Optimized data for dashboard widget
- * - insights: Generated insights for Insights engine
- * - transactions: Raw stock transactions
- * - loading: Loading state
- * - error: Error state
- * - actions: CRUD operations and sync
- */
 export function usePortfolio() {
   const [transactions, setTransactions] = useState<StockTransaction[]>([]);
   const [quotes, setQuotes] = useState<Record<string, MarketQuote>>({});
   const [todayOpenSnapshots, setTodayOpenSnapshots] = useState<Record<string, MarketSnapshot>>({});
-  const [todayCloseSnapshots, setTodayCloseSnapshots] = useState<Record<string, MarketSnapshot>>({});
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [syncStatus, setSyncStatus] = useState<MarketSyncStatus | null>(null);
-
-  // Server-calculated data (preferred over local calculation when available)
   const [serverResult, setServerResult] = useState<ServerCalcResult | null>(null);
   const [pricesLastUpdated, setPricesLastUpdated] = useState<string | null>(null);
 
-  /**
-   * Load all portfolio data
-   * @param silent - if true, skip the loading spinner (for background refreshes after mutations)
-   */
   const loadPortfolioData = useCallback(async (silent = false) => {
     try {
       if (!silent) setLoading(true);
@@ -129,50 +97,36 @@ export function usePortfolio() {
       const txns = await getStockTransactionsByHousehold({ householdId });
       setTransactions(txns);
 
-      // 2. Try server-side path first (enriches with live NSE prices + full analytics)
+      // 2. Try server-side FIFO calculation with live NSE/Yahoo quotes
       if (txns.length > 0) {
-        // Build SimpleHolding[] from local transactions (no prices needed)
-        const localRaw = calculateHoldings({ transactions: txns, quotes: {} });
-        const simpleHoldings: SimpleHolding[] = localRaw.holdings.map((h) => ({
-          symbol: h.symbol,
-          exchange: h.exchange,
-          totalUnits: h.totalUnits,
-          avgBuyPrice: h.avgBuyPrice,
-          investedValue: h.investedValue,
-          firstBuyDate: h.firstBuyDate,
-          lastTransactionDate: h.lastTransactionDate,
-        }));
-
-        const result = await serverCalculate(simpleHoldings);
+        const result = await serverCalculate(txns);
         if (result) {
           setServerResult(result);
           setPricesLastUpdated(result.pricesLastUpdated);
 
-          // Push server-returned quotes into PouchDB so the offline path stays warm
+          // Persist fresh quotes (with full metadata!) for offline fallback
           if (result.quotes && Object.keys(result.quotes).length > 0) {
             try {
               await upsertMarketQuotes(Object.values(result.quotes));
             } catch {
-              // Non-critical — ignore PouchDB write errors
+              // Non-critical
             }
           }
         } else {
           setServerResult(null);
         }
+      } else {
+        setServerResult(null);
       }
 
-      // 3. Always load local quotes + snapshots for the offline fallback
-      const [latestQuotes, openSnaps, closeSnaps] = await Promise.all([
+      // 3. Always load local quotes + snapshots (offline fallback & latest persisted metadata)
+      const [latestQuotes, openSnaps, status] = await Promise.all([
         getLatestQuotes(),
-        getMarketSnapshots(getTodayIST(), 'OPEN'),
-        getMarketSnapshots(getTodayIST(), 'CLOSE'),
+        getMarketSnapshots(getPortfolioTodayIST(), 'OPEN'),
+        getMarketSyncStatus(),
       ]);
       setQuotes(latestQuotes);
       setTodayOpenSnapshots(openSnaps);
-      setTodayCloseSnapshots(closeSnaps);
-
-      // 4. Sync status
-      const status = await getMarketSyncStatus();
       setSyncStatus(status);
     } catch (err) {
       console.error('Failed to load portfolio data:', err);
@@ -182,76 +136,55 @@ export function usePortfolio() {
     }
   }, []);
 
-  /**
-   * Initial load and event subscriptions
-   */
   useEffect(() => {
     loadPortfolioData();
-
-    // Subscribe to portfolio events
-    const unsubscribe = events.on(EVENTS.PORTFOLIO_CHANGED, loadPortfolioData);
-    
+    const unsubscribe = events.on(EVENTS.PORTFOLIO_CHANGED, () => {
+      void loadPortfolioData(true);
+    });
     return unsubscribe;
   }, [loadPortfolioData]);
 
-  /**
-   * Calculate holdings — prefer server result, fall back to local when offline
-   */
-  const { holdings, summary } = useMemo(() => {
-    // Server result takes priority (has live NSE prices)
-    if (serverResult) {
-      return { holdings: serverResult.holdings, summary: serverResult.summary };
-    }
+  // Merge server quotes over local quotes so StockCard always sees the freshest metadata
+  const mergedQuotes = useMemo(() => {
+    if (!serverResult?.quotes) return quotes;
+    return { ...quotes, ...serverResult.quotes };
+  }, [quotes, serverResult]);
 
-    if (transactions.length === 0) {
+  // Holdings, Closed Positions & Summary (server preferred, identical local FIFO fallback)
+  const { holdings, closedPositions, summary } = useMemo(() => {
+    if (serverResult) {
       return {
-        holdings: [],
-        summary: {
-          totalInvestment: 0,
-          totalCurrentValue: 0,
-          totalUnrealisedPnL: 0,
-          totalUnrealisedPnLPercent: 0,
-          totalHoldings: 0,
-          lastUpdated: new Date().toISOString(),
-        },
+        holdings: serverResult.holdings,
+        closedPositions: serverResult.closedPositions ?? [],
+        summary: serverResult.summary,
       };
     }
 
-    // Offline fallback: local PouchDB quotes
-    return calculateHoldings({ transactions, quotes });
-  }, [serverResult, transactions, quotes]);
+    return calculateHoldings({ transactions, quotes: mergedQuotes });
+  }, [serverResult, transactions, mergedQuotes]);
 
-  /**
-   * Calculate analytics — prefer server result, fall back to local
-   */
+  // Analytics
   const analytics = useMemo((): PortfolioAnalytics | null => {
-    if (serverResult?.analytics) return serverResult.analytics;
-
     if (holdings.length === 0) return null;
+    if (serverResult?.analytics) return serverResult.analytics;
 
     if (Object.keys(todayOpenSnapshots).length > 0) {
       return calculatePortfolioAnalytics({
         holdings,
         todayOpenQuotes: todayOpenSnapshots,
-        todayCloseQuotes: quotes,
+        todayCloseQuotes: mergedQuotes,
         portfolioSummary: summary,
       });
     }
 
     return calculatePortfolioAnalyticsSimple(holdings, summary);
-  }, [serverResult, holdings, summary, todayOpenSnapshots, quotes]);
+  }, [serverResult, holdings, summary, todayOpenSnapshots, mergedQuotes]);
 
-  /**
-   * Generate insights (memoized)
-   */
   const insights = useMemo((): PortfolioInsight[] => {
     if (!analytics) return [];
     return generatePortfolioInsights(analytics, summary);
   }, [analytics, summary]);
 
-  /**
-   * Dashboard data (memoized)
-   */
   const dashboardData = useMemo((): PortfolioDashboardData => {
     const lastUpdated = pricesLastUpdated ?? syncStatus?.lastSyncTime ?? summary.lastUpdated;
     const isStale = serverResult ? serverResult.isStale : (syncStatus?.isStale ?? false);
@@ -261,8 +194,11 @@ export function usePortfolio() {
       totalValue: summary.totalCurrentValue,
       totalPnL: summary.totalUnrealisedPnL,
       totalPnLPercent: summary.totalUnrealisedPnLPercent,
-      todayPnL: analytics?.todayPnL ?? 0,
-      todayPnLPercent: analytics?.todayPnLPercent ?? 0,
+      todayPnL: analytics?.todayPnL ?? summary.totalDayPnL,
+      todayPnLPercent: analytics?.todayPnLPercent ?? summary.totalDayPnLPercent,
+      realisedPnL: summary.totalRealisedPnLNet,
+      dividends: summary.totalDividends,
+      portfolioXirr: summary.portfolioXirr,
       topGainer: analytics?.topGainer ?? null,
       topLoser: analytics?.topLoser ?? null,
       lastUpdatedTime: lastUpdated,
@@ -271,100 +207,84 @@ export function usePortfolio() {
     };
   }, [summary, analytics, syncStatus, pricesLastUpdated, serverResult]);
 
-  /**
-   * Actions
-   */
+  // ─── Actions ────────────────────────────────────────────────────────────────
 
-  const addTransaction = useCallback(async (
-    data: Omit<StockTransaction, '_id' | 'createdAt' | 'householdId'>
-  ) => {
-    try {
+  const addTransaction = useCallback(
+    async (data: Omit<StockTransaction, '_id' | 'createdAt' | 'householdId'>) => {
       const householdId = getHouseholdId();
       const transaction = await addStockTransactionRepo({
         ...data,
         householdId,
       });
-      
       events.emit(EVENTS.PORTFOLIO_CHANGED);
       return transaction;
-    } catch (err) {
-      console.error('Failed to add transaction:', err);
-      throw err;
-    }
-  }, []);
+    },
+    []
+  );
 
   const updateTransaction = useCallback(async (transaction: StockTransaction) => {
-    try {
-      const updated = await updateStockTransactionRepo(transaction);
-      events.emit(EVENTS.PORTFOLIO_CHANGED);
-      return updated;
-    } catch (err) {
-      console.error('Failed to update transaction:', err);
-      throw err;
-    }
+    const updated = await updateStockTransactionRepo(transaction);
+    events.emit(EVENTS.PORTFOLIO_CHANGED);
+    return updated;
   }, []);
 
   const deleteTransaction = useCallback(async (id: string) => {
-    try {
-      await deleteStockTransactionRepo(id);
-      events.emit(EVENTS.PORTFOLIO_CHANGED);
-    } catch (err) {
-      console.error('Failed to delete transaction:', err);
-      throw err;
-    }
+    await deleteStockTransactionRepo(id);
+    events.emit(EVENTS.PORTFOLIO_CHANGED);
   }, []);
 
   /**
-   * Trigger a full NSE price refresh, then re-run the portfolio calculation.
-   * force=true is kept for interface compatibility.
+   * Force-refresh live prices for all held symbols (NSE primary -> Yahoo Finance fallback),
+   * then re-run portfolio calculation.
    */
-  const syncPrices = useCallback(async (_force: boolean = false) => {
-    try {
-      // Trigger a full cache refresh on the server
+  const syncPrices = useCallback(
+    async (force: boolean = true) => {
+      const symbols = Array.from(
+        new Map(
+          transactions
+            .filter((t) => t.symbol)
+            .map((t) => [
+              `${t.exchange}_${t.symbol.toUpperCase()}`,
+              { symbol: t.symbol.toUpperCase(), exchange: t.exchange },
+            ])
+        ).values()
+      );
+
       const res = await fetch('/api/portfolio/prices', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          symbols: symbols.length > 0 ? symbols : undefined,
+          force,
+        }),
       });
       const data = await res.json();
 
-      // Reload all portfolio data with fresh prices
-      await loadPortfolioData();
-
+      await loadPortfolioData(true);
       return { success: res.ok, data };
-    } catch (err) {
-      console.error('Failed to sync prices:', err);
-      throw err;
-    }
-  }, [loadPortfolioData]);
+    },
+    [transactions, loadPortfolioData]
+  );
 
   const refreshSyncStatus = useCallback(async () => {
-    try {
-      const status = await getMarketSyncStatus();
-      setSyncStatus(status);
-      return status;
-    } catch (err) {
-      console.error('Failed to refresh sync status:', err);
-      return null;
-    }
+    const status = await getMarketSyncStatus();
+    setSyncStatus(status);
+    return status;
   }, []);
 
   return {
-    // Data
     holdings,
+    closedPositions,
     summary,
     analytics,
     dashboardData,
     insights,
     transactions,
-    quotes,
+    quotes: mergedQuotes,
     syncStatus,
     pricesLastUpdated,
-    
-    // State
     loading,
     error,
-    
-    // Actions
     addTransaction,
     updateTransaction,
     deleteTransaction,
@@ -374,57 +294,17 @@ export function usePortfolio() {
   };
 }
 
-/**
- * Lightweight hook for dashboard widget (only data, no actions)
- */
 export function usePortfolioDashboard() {
-  const {
-    dashboardData,
-    loading,
-    error,
-    syncStatus,
-  } = usePortfolio();
-
-  return {
-    data: dashboardData,
-    loading,
-    error,
-    syncStatus,
-  };
+  const { dashboardData, loading, error, syncStatus } = usePortfolio();
+  return { data: dashboardData, loading, error, syncStatus };
 }
 
-/**
- * Hook for holdings list (no analytics)
- */
 export function useHoldings() {
-  const {
-    holdings,
-    summary,
-    loading,
-    error,
-  } = usePortfolio();
-
-  return {
-    holdings,
-    summary,
-    loading,
-    error,
-  };
+  const { holdings, summary, loading, error } = usePortfolio();
+  return { holdings, summary, loading, error };
 }
 
-/**
- * Hook for portfolio insights only
- */
 export function usePortfolioInsights() {
-  const {
-    insights,
-    analytics,
-    loading,
-  } = usePortfolio();
-
-  return {
-    insights,
-    analytics,
-    loading,
-  };
+  const { insights, analytics, loading } = usePortfolio();
+  return { insights, analytics, loading };
 }

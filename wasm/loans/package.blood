@@ -1,0 +1,6 @@
+Package {
+    name: "loans"
+    ffi: Ffi {
+        symbols: ["ln_*"]
+    }
+}

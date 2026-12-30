@@ -1,0 +1,836 @@
+namespace smart_budget
+
+// Fixed-point Smart Budget computation kernel in Blood -> WebAssembly.
+// Money is represented as signed i64 paise (1 rupee = 100 paise).
+// Year-month is represented as i32 month index: year * 12 + (month - 1).
+//
+// `householdId` stays on the TypeScript/PouchDB side untouched; only pure
+// numeric plan fields cross the Wasm linear-memory boundary.
+
+// ── Constants matching frontend/lib/wasm/smart-budget-codec.ts ───────────────
+
+pub const INCOME_INPUT_STRIDE: u64 = 32
+pub const ITEM_INPUT_STRIDE: u64 = 48
+pub const SUMMARY_OUT_BYTES: u64 = 80
+pub const MONTH_FORECAST_STRIDE: u64 = 48
+pub const ITEM_SNAPSHOT_STRIDE: u64 = 32
+
+pub const BUCKET_FIXED: u8 = 0
+pub const BUCKET_VARIABLE: u8 = 1
+pub const BUCKET_SINKING: u8 = 2
+
+pub const MODE_EXACT: u8 = 0
+pub const MODE_RANGE: u8 = 1
+
+pub const STRATEGY_CONSERVATIVE: u8 = 0
+pub const STRATEGY_AVERAGE: u8 = 1
+pub const STRATEGY_MINIMUM: u8 = 2
+
+pub const UNSET_MONTH_IDX: i32 = -1
+pub const NO_STRATEGY_OVERRIDE: i32 = -1
+
+// ── Rounding & Modulo Helpers ────────────────────────────────────────────────
+
+fn round_div_nonneg(num: i64, den: i64) -> i64 {
+    if den <= 0 || num <= 0 {
+        return 0
+    }
+    (num + den / 2) / den
+}
+
+fn round_paise_to_rupee_paise(paise: i64) -> i64 {
+    if paise >= 0 {
+        ((paise + 50) / 100) * 100
+    } else {
+        ((paise - 49) / 100) * 100
+    }
+}
+
+fn floor_mod(a: i32, m: i32) -> i32 {
+    let r = a % m
+    if r < 0 { r + m } else { r }
+}
+
+// ── Little-Endian Binary Helpers (Zero Unsafe!) ──────────────────────────────
+
+fn read_u64_le(buf: [u8], off: u64) -> u64 {
+    buf[off].to_u64()
+        | (buf[off + 1].to_u64() << 8)
+        | (buf[off + 2].to_u64() << 16)
+        | (buf[off + 3].to_u64() << 24)
+        | (buf[off + 4].to_u64() << 32)
+        | (buf[off + 5].to_u64() << 40)
+        | (buf[off + 6].to_u64() << 48)
+        | (buf[off + 7].to_u64() << 56)
+}
+
+fn read_i64_le(buf: [u8], off: u64) -> i64 {
+    read_u64_le(buf, off).to_i64()
+}
+
+fn read_u32_le(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1].to_u32() << 8)
+        | (buf[off + 2].to_u32() << 16)
+        | (buf[off + 3].to_u32() << 24)
+}
+
+fn read_i32_le(buf: [u8], off: u64) -> i32 {
+    read_u32_le(buf, off).to_i32()
+}
+
+fn write_i64_le(mut buf: [u8], off: u64, value: i64) {
+    let u = value.to_u64()
+    buf[off] = (u & 0xff).to_u8()
+    buf[off + 1] = ((u >> 8) & 0xff).to_u8()
+    buf[off + 2] = ((u >> 16) & 0xff).to_u8()
+    buf[off + 3] = ((u >> 24) & 0xff).to_u8()
+    buf[off + 4] = ((u >> 32) & 0xff).to_u8()
+    buf[off + 5] = ((u >> 40) & 0xff).to_u8()
+    buf[off + 6] = ((u >> 48) & 0xff).to_u8()
+    buf[off + 7] = ((u >> 56) & 0xff).to_u8()
+}
+
+fn write_i32_le(mut buf: [u8], off: u64, value: i32) {
+    let u = value.to_u32()
+    buf[off] = (u & 0xff).to_u8()
+    buf[off + 1] = ((u >> 8) & 0xff).to_u8()
+    buf[off + 2] = ((u >> 16) & 0xff).to_u8()
+    buf[off + 3] = ((u >> 24) & 0xff).to_u8()
+}
+
+// ── Pure Core Functions ──────────────────────────────────────────────────────
+
+pub fn income_monthly_equiv(expected_paise: i64, freq_months: u8) -> i64 {
+    let clamped = if expected_paise > 0 { expected_paise } else { 0 }
+    let months = if freq_months > 0 { freq_months.to_i64() } else { 1 }
+    // Match TS roundRupee(expected / months) on paise -> whole rupee multiple of 100
+    round_paise_to_rupee_paise(round_div_nonneg(clamped, months))
+}
+
+pub fn effective_occurrence(
+    amount_mode: u8,
+    amount_paise: i64,
+    min_paise: i64,
+    max_paise: i64,
+    strategy: u8,
+) -> i64 {
+    if amount_mode != MODE_RANGE {
+        let exact = if amount_paise > 0 { amount_paise } else { 0 }
+        return round_paise_to_rupee_paise(exact)
+    }
+    let lo = if min_paise > 0 { min_paise } else { 0 }
+    let hi = if max_paise >= lo { max_paise } else { lo }
+    let picked = if strategy == STRATEGY_MINIMUM {
+        lo
+    } else if strategy == STRATEGY_AVERAGE {
+        round_div_nonneg(lo + hi, 2)
+    } else {
+        hi
+    }
+    round_paise_to_rupee_paise(picked)
+}
+
+pub fn monthly_reserve(
+    amount_mode: u8,
+    amount_paise: i64,
+    min_paise: i64,
+    max_paise: i64,
+    strategy: u8,
+    cadence_months: u8,
+) -> i64 {
+    let cadence = if cadence_months > 0 { cadence_months.to_i64() } else { 1 }
+    let occ = effective_occurrence(amount_mode, amount_paise, min_paise, max_paise, strategy)
+    round_paise_to_rupee_paise(round_div_nonneg(occ, cadence))
+}
+
+pub fn months_until_due(cur_month_idx: i32, next_due_month_idx: i32, cadence_months: u8) -> i32 {
+    let cadence = if cadence_months > 0 { cadence_months.to_i32() } else { 1 }
+    if cadence == 1 {
+        return 0
+    }
+    let due_idx = if next_due_month_idx == UNSET_MONTH_IDX { cur_month_idx } else { next_due_month_idx }
+    floor_mod(due_idx - cur_month_idx, cadence)
+}
+
+pub fn is_due_in_month(target_month_idx: i32, next_due_month_idx: i32, cadence_months: u8, anchor_fallback_idx: i32) -> u8 {
+    let cadence = if cadence_months > 0 { cadence_months.to_i32() } else { 1 }
+    if cadence == 1 {
+        return 1
+    }
+    let due_idx = if next_due_month_idx == UNSET_MONTH_IDX { anchor_fallback_idx } else { next_due_month_idx }
+    if floor_mod(target_month_idx - due_idx, cadence) == 0 { 1 } else { 0 }
+}
+
+pub fn expected_reserve_saved(
+    amount_mode: u8,
+    amount_paise: i64,
+    min_paise: i64,
+    max_paise: i64,
+    strategy: u8,
+    cadence_months: u8,
+    cur_month_idx: i32,
+    next_due_month_idx: i32,
+) -> i64 {
+    let cadence = if cadence_months > 0 { cadence_months.to_i32() } else { 1 }
+    let target = effective_occurrence(amount_mode, amount_paise, min_paise, max_paise, strategy)
+    if cadence == 1 {
+        return target
+    }
+    let away = months_until_due(cur_month_idx, next_due_month_idx, cadence_months)
+    let slices = (cadence - away).to_i64()
+    round_paise_to_rupee_paise(round_div_nonneg(target * slices, cadence.to_i64()))
+}
+
+// ── Wasm Exports (Scalar Warm-up API) ────────────────────────────────────────
+
+@export("sb_income_monthly_equiv")
+pub fn sb_income_monthly_equiv(expected_paise: i64, freq_months: u8) -> i64 {
+    income_monthly_equiv(expected_paise, freq_months)
+}
+
+@export("sb_effective_occurrence")
+pub fn sb_effective_occurrence(
+    amount_mode: u8,
+    amount_paise: i64,
+    min_paise: i64,
+    max_paise: i64,
+    strategy: u8,
+) -> i64 {
+    effective_occurrence(amount_mode, amount_paise, min_paise, max_paise, strategy)
+}
+
+@export("sb_monthly_reserve")
+pub fn sb_monthly_reserve(
+    amount_mode: u8,
+    amount_paise: i64,
+    min_paise: i64,
+    max_paise: i64,
+    strategy: u8,
+    cadence_months: u8,
+) -> i64 {
+    monthly_reserve(amount_mode, amount_paise, min_paise, max_paise, strategy, cadence_months)
+}
+
+@export("sb_months_until_due")
+pub fn sb_months_until_due(cur_month_idx: i32, next_due_month_idx: i32, cadence_months: u8) -> i32 {
+    months_until_due(cur_month_idx, next_due_month_idx, cadence_months)
+}
+
+@export("sb_is_due_in_month")
+pub fn sb_is_due_in_month(target_month_idx: i32, next_due_month_idx: i32, cadence_months: u8, anchor_fallback_idx: i32) -> u8 {
+    is_due_in_month(target_month_idx, next_due_month_idx, cadence_months, anchor_fallback_idx)
+}
+
+@export("sb_expected_reserve_saved")
+pub fn sb_expected_reserve_saved(
+    amount_mode: u8,
+    amount_paise: i64,
+    min_paise: i64,
+    max_paise: i64,
+    strategy: u8,
+    cadence_months: u8,
+    cur_month_idx: i32,
+    next_due_month_idx: i32,
+) -> i64 {
+    expected_reserve_saved(amount_mode, amount_paise, min_paise, max_paise, strategy, cadence_months, cur_month_idx, next_due_month_idx)
+}
+
+// ── Wasm Export (Packed Buffer Snapshot + Horizon Forecast) ──────────────────
+// Returns 0 on success, negative error code on invalid buffer sizes.
+
+@export("sb_compute_forecast")
+pub fn sb_compute_forecast(
+    incomes: [u8],
+    items: [u8],
+    ref_month_idx: i32,
+    horizon_months: i32,
+    strategy_override: i32,
+    mut summary_out: [u8],
+    mut items_out: [u8],
+    mut forecast_out: [u8],
+) -> i32 {
+    if incomes.len() % INCOME_INPUT_STRIDE != 0 {
+        return -1
+    }
+    if items.len() % ITEM_INPUT_STRIDE != 0 {
+        return -2
+    }
+    if horizon_months < 0 {
+        return -3
+    }
+    if summary_out.len() < SUMMARY_OUT_BYTES {
+        return -4
+    }
+
+    let income_count = incomes.len() / INCOME_INPUT_STRIDE
+    let item_count = items.len() / ITEM_INPUT_STRIDE
+    let horizon = horizon_months.to_u64()
+
+    if items_out.len() < item_count * ITEM_SNAPSHOT_STRIDE {
+        return -5
+    }
+    if forecast_out.len() < horizon * MONTH_FORECAST_STRIDE {
+        return -6
+    }
+
+    // 1. Income totals
+    let guaranteed_income: i64 = 0
+    let variable_income: i64 = 0
+    for i in 0..income_count {
+        let base = i * INCOME_INPUT_STRIDE
+        let expected_paise = read_i64_le(incomes, base)
+        let freq = incomes[base + 24]
+        let is_guaranteed = incomes[base + 25] == 1
+        let monthly = income_monthly_equiv(expected_paise, freq)
+        if is_guaranteed {
+            guaranteed_income += monthly
+        } else {
+            variable_income += monthly
+        }
+    }
+    let expected_income_total = guaranteed_income + variable_income
+
+    // 2. Item snapshots & bucket totals
+    let fixed_total: i64 = 0
+    let variable_total: i64 = 0
+    let sinking_reserve_total: i64 = 0
+    let running_reserve: i64 = 0
+
+    for i in 0..item_count {
+        let base = i * ITEM_INPUT_STRIDE
+        let amount_paise = read_i64_le(items, base)
+        let min_paise = read_i64_le(items, base + 8)
+        let max_paise = read_i64_le(items, base + 16)
+        let offset_paise = read_i64_le(items, base + 24)
+        let next_due_idx = read_i32_le(items, base + 32)
+        let bucket = items[base + 36]
+        let amount_mode = items[base + 37]
+        let item_strategy = items[base + 38]
+        let cadence = items[base + 39]
+
+        let eff_strategy = if strategy_override >= 0 { strategy_override.to_u8() } else { item_strategy }
+        let occ = effective_occurrence(amount_mode, amount_paise, min_paise, max_paise, eff_strategy)
+        let reserve = monthly_reserve(amount_mode, amount_paise, min_paise, max_paise, eff_strategy, cadence)
+        let saved = expected_reserve_saved(amount_mode, amount_paise, min_paise, max_paise, eff_strategy, cadence, ref_month_idx, next_due_idx)
+        let away = months_until_due(ref_month_idx, next_due_idx, cadence)
+        let due_now = is_due_in_month(ref_month_idx, next_due_idx, cadence, ref_month_idx)
+
+        if bucket == BUCKET_FIXED {
+            fixed_total += reserve
+        } else if bucket == BUCKET_VARIABLE {
+            variable_total += reserve
+        } else if bucket == BUCKET_SINKING {
+            sinking_reserve_total += reserve
+            // Seed opening reserve pool with mid-cycle offset + prior accrued slices
+            let cadence_i32 = if cadence > 0 { cadence.to_i32() } else { 1 }
+            if cadence_i32 > 1 {
+                let prior_slices = (cadence_i32 - away - 1).to_i64()
+                let prior_saved = if prior_slices > 0 {
+                    round_div_nonneg(occ * prior_slices, cadence_i32.to_i64())
+                } else {
+                    0
+                }
+                running_reserve += prior_saved + offset_paise
+            } else {
+                running_reserve += offset_paise
+            }
+        }
+
+        let obase = i * ITEM_SNAPSHOT_STRIDE
+        write_i64_le(mut items_out, obase, occ)
+        write_i64_le(mut items_out, obase + 8, reserve)
+        write_i64_le(mut items_out, obase + 16, saved)
+        write_i32_le(mut items_out, obase + 24, away)
+        items_out[obase + 28] = due_now
+        items_out[obase + 29] = 0
+        items_out[obase + 30] = 0
+        items_out[obase + 31] = 0
+    }
+
+    let monthly_planned_outflow = fixed_total + variable_total + sinking_reserve_total
+    let surplus_full = expected_income_total - monthly_planned_outflow
+    let surplus_base = guaranteed_income - monthly_planned_outflow
+    // Basis points (e.g. 63.00% -> 6300)
+    let fixed_to_guaranteed_bps = if guaranteed_income > 0 {
+        round_div_nonneg(fixed_total * 10000, guaranteed_income)
+    } else {
+        0
+    }
+
+    write_i64_le(mut summary_out, 0, expected_income_total)
+    write_i64_le(mut summary_out, 8, guaranteed_income)
+    write_i64_le(mut summary_out, 16, variable_income)
+    write_i64_le(mut summary_out, 24, fixed_total)
+    write_i64_le(mut summary_out, 32, variable_total)
+    write_i64_le(mut summary_out, 40, sinking_reserve_total)
+    write_i64_le(mut summary_out, 48, monthly_planned_outflow)
+    write_i64_le(mut summary_out, 56, surplus_full)
+    write_i64_le(mut summary_out, 64, surplus_base)
+    write_i64_le(mut summary_out, 72, fixed_to_guaranteed_bps)
+
+    // 3. Horizon forecast loop (e.g. 12 months, or 60/120 for long-range sims)
+    for m in 0..horizon {
+        let m_idx = ref_month_idx + m.to_i32()
+        let due_count: i32 = 0
+        let fixed_m: i64 = 0
+        let var_m: i64 = 0
+        let periodic_due: i64 = 0
+        let sinking_contrib: i64 = 0
+
+        for i in 0..item_count {
+            let base = i * ITEM_INPUT_STRIDE
+            let amount_paise = read_i64_le(items, base)
+            let min_paise = read_i64_le(items, base + 8)
+            let max_paise = read_i64_le(items, base + 16)
+            let next_due_idx = read_i32_le(items, base + 32)
+            let bucket = items[base + 36]
+            let amount_mode = items[base + 37]
+            let item_strategy = items[base + 38]
+            let cadence = items[base + 39]
+
+            let eff_strategy = if strategy_override >= 0 { strategy_override.to_u8() } else { item_strategy }
+            let occ = effective_occurrence(amount_mode, amount_paise, min_paise, max_paise, eff_strategy)
+            let cadence_i64 = if cadence > 0 { cadence.to_i64() } else { 1 }
+            let due = is_due_in_month(m_idx, next_due_idx, cadence, ref_month_idx) == 1
+
+            if bucket == BUCKET_FIXED {
+                if due {
+                    fixed_m += occ
+                }
+            } else if bucket == BUCKET_VARIABLE {
+                if due {
+                    var_m += occ
+                }
+            } else if bucket == BUCKET_SINKING {
+                sinking_contrib += round_div_nonneg(occ, cadence_i64)
+                if due {
+                    periodic_due += occ
+                    due_count += 1
+                }
+            }
+        }
+
+        running_reserve = running_reserve + sinking_contrib - periodic_due
+
+        let fbase = m * MONTH_FORECAST_STRIDE
+        write_i32_le(mut forecast_out, fbase, m_idx)
+        write_i32_le(mut forecast_out, fbase + 4, due_count)
+        write_i64_le(mut forecast_out, fbase + 8, expected_income_total)
+        write_i64_le(mut forecast_out, fbase + 16, round_paise_to_rupee_paise(fixed_m))
+        write_i64_le(mut forecast_out, fbase + 24, round_paise_to_rupee_paise(var_m))
+        write_i64_le(mut forecast_out, fbase + 32, round_paise_to_rupee_paise(periodic_due))
+        write_i64_le(mut forecast_out, fbase + 40, round_paise_to_rupee_paise(running_reserve))
+    }
+
+    0
+}
+
+// ── Wasm Export: Sinking-Fund Minimum Monthly Optimizer ──────────────────────
+// Binary searches the minimum flat monthly sinking-fund contribution (paise)
+// so that the running reserve pool stays >= 0 across `horizon_months`.
+
+fn simulate_min_sinking_balance(
+    items: [u8],
+    ref_month_idx: i32,
+    horizon: u64,
+    strategy_override: i32,
+    opening_reserve: i64,
+    monthly_contrib: i64,
+) -> i64 {
+    let item_count = items.len() / ITEM_INPUT_STRIDE
+    let balance = opening_reserve
+    let min_balance = balance
+
+    for m in 0..horizon {
+        let m_idx = ref_month_idx + m.to_i32()
+        let periodic_due: i64 = 0
+        for i in 0..item_count {
+            let base = i * ITEM_INPUT_STRIDE
+            let bucket = items[base + 36]
+            if bucket == BUCKET_SINKING {
+                let amount_paise = read_i64_le(items, base)
+                let min_paise = read_i64_le(items, base + 8)
+                let max_paise = read_i64_le(items, base + 16)
+                let next_due_idx = read_i32_le(items, base + 32)
+                let amount_mode = items[base + 37]
+                let item_strategy = items[base + 38]
+                let cadence = items[base + 39]
+                if is_due_in_month(m_idx, next_due_idx, cadence, ref_month_idx) == 1 {
+                    let eff_strategy = if strategy_override >= 0 { strategy_override.to_u8() } else { item_strategy }
+                    periodic_due += effective_occurrence(amount_mode, amount_paise, min_paise, max_paise, eff_strategy)
+                }
+            }
+        }
+        balance = balance + monthly_contrib - periodic_due
+        if balance < min_balance {
+            min_balance = balance
+        }
+    }
+
+    min_balance
+}
+
+fn opening_sinking_reserve(items: [u8], ref_month_idx: i32, strategy_override: i32) -> i64 {
+    let item_count = items.len() / ITEM_INPUT_STRIDE
+    let total: i64 = 0
+    for i in 0..item_count {
+        let base = i * ITEM_INPUT_STRIDE
+        if items[base + 36] == BUCKET_SINKING {
+            let amount_paise = read_i64_le(items, base)
+            let min_paise = read_i64_le(items, base + 8)
+            let max_paise = read_i64_le(items, base + 16)
+            let offset_paise = read_i64_le(items, base + 24)
+            let next_due_idx = read_i32_le(items, base + 32)
+            let amount_mode = items[base + 37]
+            let item_strategy = items[base + 38]
+            let cadence = items[base + 39]
+
+            let eff_strategy = if strategy_override >= 0 { strategy_override.to_u8() } else { item_strategy }
+            let occ = effective_occurrence(amount_mode, amount_paise, min_paise, max_paise, eff_strategy)
+            let away = months_until_due(ref_month_idx, next_due_idx, cadence)
+            let cadence_i32 = if cadence > 0 { cadence.to_i32() } else { 1 }
+            if cadence_i32 > 1 {
+                let prior_slices = (cadence_i32 - away - 1).to_i64()
+                let prior_saved = if prior_slices > 0 {
+                    round_div_nonneg(occ * prior_slices, cadence_i32.to_i64())
+                } else {
+                    0
+                }
+                total += prior_saved + offset_paise
+            } else {
+                total += offset_paise
+            }
+        }
+    }
+    total
+}
+
+@export("sb_optimize_sinking_monthly")
+pub fn sb_optimize_sinking_monthly(
+    items: [u8],
+    ref_month_idx: i32,
+    horizon_months: i32,
+    strategy_override: i32,
+) -> i64 {
+    if items.len() % ITEM_INPUT_STRIDE != 0 || horizon_months <= 0 {
+        return -1
+    }
+    let item_count = items.len() / ITEM_INPUT_STRIDE
+    let horizon = horizon_months.to_u64()
+    let opening = opening_sinking_reserve(items, ref_month_idx, strategy_override)
+
+    // Upper bound: sum of every sinking occurrence paid every month (guaranteed sufficient)
+    let hi_rupees: i64 = 0
+    for i in 0..item_count {
+        let base = i * ITEM_INPUT_STRIDE
+        if items[base + 36] == BUCKET_SINKING {
+            let amount_paise = read_i64_le(items, base)
+            let min_paise = read_i64_le(items, base + 8)
+            let max_paise = read_i64_le(items, base + 16)
+            let amount_mode = items[base + 37]
+            let item_strategy = items[base + 38]
+            let eff_strategy = if strategy_override >= 0 { strategy_override.to_u8() } else { item_strategy }
+            let occ = effective_occurrence(amount_mode, amount_paise, min_paise, max_paise, eff_strategy)
+            hi_rupees += (occ + 99) / 100
+        }
+    }
+    if hi_rupees == 0 {
+        return 0
+    }
+
+    // Binary search in whole rupees (1 rupee = 100 paise)
+    let lo: i64 = 0
+    let hi: i64 = hi_rupees
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if simulate_min_sinking_balance(items, ref_month_idx, horizon, strategy_override, opening, mid * 100) >= 0 {
+            hi = mid
+        } else {
+            lo = mid + 1
+        }
+    }
+
+    lo * 100
+}
+
+// ── Wasm Export: Deterministic Monte Carlo Stress Test ───────────────────────
+// Runs `trials` scenarios sampling variable income & RANGE expenses uniformly.
+// Writes 32 bytes to `out`:
+//   0..7   i64 p10_monthly_surplus_paise
+//   8..15  i64 p50_monthly_surplus_paise
+//   16..23 i64 p90_monthly_surplus_paise
+//   24..31 i64 positive_rate_bps (0..10000)
+
+pub const MONTE_CARLO_OUT_BYTES: u64 = 32
+
+fn xorshift64(state: u64) -> u64 {
+    let x = if state == 0 { 0x9e3779b97f4a7c15 } else { state }
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    x
+}
+
+fn sample_range_i64(rng_state: u64, lo: i64, hi: i64) -> i64 {
+    if hi <= lo {
+        return lo
+    }
+    let span = (hi - lo + 1).to_u64()
+    lo + (rng_state % span).to_i64()
+}
+
+fn shell_sort_i64(mut xs: Vec<i64>) {
+    let n = xs.len()
+    let gap = n / 2
+    while gap > 0 {
+        for i in gap..n {
+            let tmp = xs[i]
+            let j = i
+            while j >= gap && xs[j - gap] > tmp {
+                xs[j] = xs[j - gap]
+                j -= gap
+            }
+            xs[j] = tmp
+        }
+        gap = gap / 2
+    }
+}
+
+@export("sb_monte_carlo_surplus")
+pub fn sb_monte_carlo_surplus(
+    incomes: [u8],
+    items: [u8],
+    trials: i32,
+    seed: u64,
+    mut out: [u8],
+) -> i32 {
+    if incomes.len() % INCOME_INPUT_STRIDE != 0 {
+        return -1
+    }
+    if items.len() % ITEM_INPUT_STRIDE != 0 {
+        return -2
+    }
+    if trials <= 0 {
+        return -3
+    }
+    if out.len() < MONTE_CARLO_OUT_BYTES {
+        return -4
+    }
+
+    let income_count = incomes.len() / INCOME_INPUT_STRIDE
+    let item_count = items.len() / ITEM_INPUT_STRIDE
+    let t_count = trials.to_u64()
+    let results: Vec<i64> = Vec.filled(t_count, 0)
+    let positive_count: i64 = 0
+    let rng = if seed == 0 { 0x243f6a8885a308d3 } else { seed }
+
+    for t in 0..t_count {
+        let income_sum: i64 = 0
+        for i in 0..income_count {
+            let base = i * INCOME_INPUT_STRIDE
+            let expected_paise = read_i64_le(incomes, base)
+            let min_paise = read_i64_le(incomes, base + 8)
+            let max_paise = read_i64_le(incomes, base + 16)
+            let freq = incomes[base + 24]
+            let is_guaranteed = incomes[base + 25] == 1
+            if is_guaranteed {
+                income_sum += income_monthly_equiv(expected_paise, freq)
+            } else {
+                rng = xorshift64(rng)
+                let lo_raw = if max_paise > 0 { min_paise } else { 0 }
+                let hi_raw = if max_paise >= lo_raw && max_paise > 0 { max_paise } else { expected_paise }
+                let sampled = sample_range_i64(rng, lo_raw, hi_raw)
+                income_sum += income_monthly_equiv(sampled, freq)
+            }
+        }
+
+        let outflow_sum: i64 = 0
+        for i in 0..item_count {
+            let base = i * ITEM_INPUT_STRIDE
+            let amount_paise = read_i64_le(items, base)
+            let min_paise = read_i64_le(items, base + 8)
+            let max_paise = read_i64_le(items, base + 16)
+            let amount_mode = items[base + 37]
+            let cadence = items[base + 39]
+            let cadence_i64 = if cadence > 0 { cadence.to_i64() } else { 1 }
+            let occ: i64 = if amount_mode == MODE_RANGE {
+                rng = xorshift64(rng)
+                let lo = if min_paise > 0 { min_paise } else { 0 }
+                let hi = if max_paise >= lo { max_paise } else { lo }
+                sample_range_i64(rng, lo, hi)
+            } else if amount_paise > 0 {
+                amount_paise
+            } else {
+                0
+            }
+            outflow_sum += round_div_nonneg(occ, cadence_i64)
+        }
+
+        let surplus = income_sum - outflow_sum
+        results[t] = surplus
+        if surplus >= 0 {
+            positive_count += 1
+        }
+    }
+
+    shell_sort_i64(mut results)
+    let p10_idx = (t_count * 10) / 100
+    let p50_idx = (t_count * 50) / 100
+    let raw_p90_idx = (t_count * 90) / 100
+    let p90_idx = if raw_p90_idx < t_count { raw_p90_idx } else { t_count - 1 }
+    let pos_bps = round_div_nonneg(positive_count * 10000, trials.to_i64())
+
+    write_i64_le(mut out, 0, round_paise_to_rupee_paise(results[p10_idx]))
+    write_i64_le(mut out, 8, round_paise_to_rupee_paise(results[p50_idx]))
+    write_i64_le(mut out, 16, round_paise_to_rupee_paise(results[p90_idx]))
+    write_i64_le(mut out, 24, pos_bps)
+
+    0
+}
+
+// ── Unit Tests & Financial Invariants ────────────────────────────────────────
+
+test "eb bill range strategies and monthly reserve" {
+    // Bi-monthly EB bill Rs 3,000 - Rs 5,000 (in paise)
+    assert effective_occurrence(MODE_RANGE, 0, 300000, 500000, STRATEGY_CONSERVATIVE) == 500000
+    assert effective_occurrence(MODE_RANGE, 0, 300000, 500000, STRATEGY_AVERAGE) == 400000
+    assert effective_occurrence(MODE_RANGE, 0, 300000, 500000, STRATEGY_MINIMUM) == 300000
+
+    assert monthly_reserve(MODE_RANGE, 0, 300000, 500000, STRATEGY_CONSERVATIVE, 2) == 250000
+    assert monthly_reserve(MODE_RANGE, 0, 300000, 500000, STRATEGY_AVERAGE, 2) == 200000
+    // Quarterly LIC Rs 11,000 -> Rs 3,667/mo
+    assert monthly_reserve(MODE_EXACT, 1100000, 0, 0, STRATEGY_CONSERVATIVE, 3) == 366700
+}
+
+test "income monthly equivalent and year-boundary cadence" {
+    assert income_monthly_equiv(10000000, 1) == 10000000
+    assert income_monthly_equiv(12000000, 12) == 1000000
+    // 2026-12 = 24323, 2027-02 = 24325
+    let dec2026: i32 = 2026 * 12 + 11
+    let feb2027: i32 = 2027 * 12 + 1
+    assert months_until_due(dec2026, feb2027, 3) == 2
+    assert is_due_in_month(feb2027, feb2027, 3, dec2026) == 1
+    assert is_due_in_month(dec2026, feb2027, 3, dec2026) == 0
+    // Quarterly LIC Rs 11,000 due Feb 2027 -> Dec 2026 has 1/3 slice ready = Rs 3,667
+    assert expected_reserve_saved(MODE_EXACT, 1100000, 0, 0, STRATEGY_CONSERVATIVE, 3, dec2026, feb2027) == 366700
+}
+
+test "invariant: conservative >= average >= minimum for ranges" {
+    let min_v = effective_occurrence(MODE_RANGE, 0, 300000, 500000, STRATEGY_MINIMUM)
+    let avg_v = effective_occurrence(MODE_RANGE, 0, 300000, 500000, STRATEGY_AVERAGE)
+    let max_v = effective_occurrence(MODE_RANGE, 0, 300000, 500000, STRATEGY_CONSERVATIVE)
+    assert max_v >= avg_v
+    assert avg_v >= min_v
+}
+
+test "packed buffer round-trip matches user scenario" {
+    let incomes: Vec<u8> = Vec.filled(INCOME_INPUT_STRIDE, 0)
+    // Salary Rs 1,00,000 monthly guaranteed
+    write_i64_le(mut incomes[0..incomes.len()], 0, 10000000)
+    incomes[24] = 1
+    incomes[25] = 1
+
+    let items: Vec<u8> = Vec.filled(ITEM_INPUT_STRIDE * 2, 0)
+    // Item 0: Rent Rs 30,000 fixed monthly
+    write_i64_le(mut items[0..items.len()], 0, 3000000)
+    write_i32_le(mut items[0..items.len()], 32, UNSET_MONTH_IDX)
+    items[36] = BUCKET_FIXED
+    items[37] = MODE_EXACT
+    items[38] = STRATEGY_CONSERVATIVE
+    items[39] = 1
+
+    // Item 1: Quarterly LIC Rs 11,000 sinking due Feb 2027
+    let b1 = ITEM_INPUT_STRIDE
+    write_i64_le(mut items[0..items.len()], b1, 1100000)
+    write_i32_le(mut items[0..items.len()], b1 + 32, 2027 * 12 + 1)
+    items[b1 + 36] = BUCKET_SINKING
+    items[b1 + 37] = MODE_EXACT
+    items[b1 + 38] = STRATEGY_CONSERVATIVE
+    items[b1 + 39] = 3
+
+    let summary: Vec<u8> = Vec.filled(SUMMARY_OUT_BYTES, 0)
+    let items_out: Vec<u8> = Vec.filled(ITEM_SNAPSHOT_STRIDE * 2, 0)
+    let forecast: Vec<u8> = Vec.filled(MONTH_FORECAST_STRIDE * 12, 0)
+
+    let rc = sb_compute_forecast(
+        incomes.view_of(),
+        items.view_of(),
+        2026 * 12 + 11,
+        12,
+        NO_STRATEGY_OVERRIDE,
+        mut summary[0..summary.len()],
+        mut items_out[0..items_out.len()],
+        mut forecast[0..forecast.len()],
+    )
+    assert rc == 0
+    assert read_i64_le(summary.view_of(), 0) == 10000000   // expected income
+    assert read_i64_le(summary.view_of(), 24) == 3000000   // fixed total
+    assert read_i64_le(summary.view_of(), 40) == 366700    // sinking reserve total
+    assert read_i64_le(summary.view_of(), 56) == 6633300   // surplus full
+    assert read_i64_le(items_out.view_of(), ITEM_SNAPSHOT_STRIDE + 16) == 366700
+}
+
+test "invariant: sinking-fund optimizer is exact minimum" {
+    let items: Vec<u8> = Vec.filled(ITEM_INPUT_STRIDE * 2, 0)
+    // Bi-monthly EB Rs 3k-5k due Jan 2027
+    write_i64_le(mut items[0..items.len()], 8, 300000)
+    write_i64_le(mut items[0..items.len()], 16, 500000)
+    write_i32_le(mut items[0..items.len()], 32, 2027 * 12 + 0)
+    items[36] = BUCKET_SINKING
+    items[37] = MODE_RANGE
+    items[38] = STRATEGY_CONSERVATIVE
+    items[39] = 2
+
+    // Quarterly LIC Rs 11k due Feb 2027
+    let b1 = ITEM_INPUT_STRIDE
+    write_i64_le(mut items[0..items.len()], b1, 1100000)
+    write_i32_le(mut items[0..items.len()], b1 + 32, 2027 * 12 + 1)
+    items[b1 + 36] = BUCKET_SINKING
+    items[b1 + 37] = MODE_EXACT
+    items[b1 + 38] = STRATEGY_CONSERVATIVE
+    items[b1 + 39] = 3
+
+    let ref_idx: i32 = 2026 * 12 + 11
+    let opt = sb_optimize_sinking_monthly(items.view_of(), ref_idx, 12, NO_STRATEGY_OVERRIDE)
+    let opening = opening_sinking_reserve(items.view_of(), ref_idx, NO_STRATEGY_OVERRIDE)
+    assert opt > 0
+    assert simulate_min_sinking_balance(items.view_of(), ref_idx, 12, NO_STRATEGY_OVERRIDE, opening, opt) >= 0
+    assert simulate_min_sinking_balance(items.view_of(), ref_idx, 12, NO_STRATEGY_OVERRIDE, opening, opt - 100) < 0
+}
+
+test "monte carlo stress test ordering and determinism" {
+    let incomes: Vec<u8> = Vec.filled(INCOME_INPUT_STRIDE * 2, 0)
+    // Guaranteed salary Rs 1,00,000
+    write_i64_le(mut incomes[0..incomes.len()], 0, 10000000)
+    incomes[24] = 1
+    incomes[25] = 1
+    // Variable freelance Rs 0 - Rs 30,000
+    let ib1 = INCOME_INPUT_STRIDE
+    write_i64_le(mut incomes[0..incomes.len()], ib1, 3000000)
+    incomes[ib1 + 24] = 1
+    incomes[ib1 + 25] = 0
+
+    let items: Vec<u8> = Vec.filled(ITEM_INPUT_STRIDE, 0)
+    write_i64_le(mut items[0..items.len()], 8, 6000000)
+    write_i64_le(mut items[0..items.len()], 16, 8000000)
+    write_i32_le(mut items[0..items.len()], 32, UNSET_MONTH_IDX)
+    items[36] = BUCKET_VARIABLE
+    items[37] = MODE_RANGE
+    items[38] = STRATEGY_CONSERVATIVE
+    items[39] = 1
+
+    let out1: Vec<u8> = Vec.filled(MONTE_CARLO_OUT_BYTES, 0)
+    let out2: Vec<u8> = Vec.filled(MONTE_CARLO_OUT_BYTES, 0)
+    assert sb_monte_carlo_surplus(incomes.view_of(), items.view_of(), 500, 42, mut out1[0..out1.len()]) == 0
+    assert sb_monte_carlo_surplus(incomes.view_of(), items.view_of(), 500, 42, mut out2[0..out2.len()]) == 0
+
+    let p10 = read_i64_le(out1.view_of(), 0)
+    let p50 = read_i64_le(out1.view_of(), 8)
+    let p90 = read_i64_le(out1.view_of(), 16)
+    let pos_bps = read_i64_le(out1.view_of(), 24)
+    assert p10 <= p50
+    assert p50 <= p90
+    assert pos_bps == 10000
+    assert read_i64_le(out2.view_of(), 8) == p50
+}

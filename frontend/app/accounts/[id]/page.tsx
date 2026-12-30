@@ -4,10 +4,12 @@ import { useState, useEffect, useMemo } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import Navbar from '@/components/Navbar';
 import NativeHeader from '@/components/dashboard/NativeHeader';
-import { accountService, transactionService, categoryService } from '@/lib/localdb-services';
+import { accountService, transactionService, categoryService, householdSettingsService } from '@/lib/localdb-services';
+import { events, EVENTS } from '@/lib/events';
+import Link from 'next/link';
 import { 
     ArrowLeft, TrendingUp, TrendingDown, Wallet, Calendar, 
-    ArrowUpRight, ArrowDownLeft, Filter, Search 
+    ArrowUpRight, ArrowDownLeft, Filter, Search, EyeOff 
 } from 'lucide-react';
 import { motion } from 'framer-motion';
 import { 
@@ -25,10 +27,18 @@ export default function AccountDetailsPage() {
   const [account, setAccount] = useState<Account | null>(null);
   const [transactions, setTransactions] = useState<Transaction[]>([]);
   const [categories, setCategories] = useState<Category[]>([]);
+  const [incognitoHidden, setIncognitoHidden] = useState(false);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    if (id) fetchAccountData();
+    if (!id) return;
+    fetchAccountData();
+    const unsubs = [
+      events.on(EVENTS.TRANSACTIONS_CHANGED, fetchAccountData),
+      events.on(EVENTS.ACCOUNTS_CHANGED, fetchAccountData),
+      events.on(EVENTS.SETTINGS_CHANGED, fetchAccountData),
+    ];
+    return () => unsubs.forEach(fn => fn());
   }, [id]);
 
   const fetchAccountData = async () => {
@@ -36,6 +46,16 @@ export default function AccountDetailsPage() {
       setLoading(true);
       const acc = await accountService.getById(id as string);
       if (!acc) throw new Error('Account not found');
+
+      const settings = await householdSettingsService.get(acc.householdId);
+      if (acc.isIncognito && !settings?.incognitoMode) {
+        setAccount(acc);
+        setTransactions([]);
+        setCategories([]);
+        setIncognitoHidden(true);
+        return;
+      }
+      setIncognitoHidden(false);
       
       const allTxs = await transactionService.getAll(acc.householdId); // Need to filter by account
       const accountTxs = allTxs.filter(t => t.accountId === id);
@@ -118,6 +138,34 @@ export default function AccountDetailsPage() {
 
   if (loading || !account) return <div className="min-h-screen bg-black flex items-center justify-center text-white">Loading...</div>;
 
+  if (incognitoHidden) {
+    return (
+      <div className="min-h-screen bg-black text-white font-sans pb-32 md:pb-8">
+        <Navbar />
+        <main className="max-w-xl mx-auto px-4 pt-12">
+          <NativeHeader title="Hidden Account" backUrl="/accounts" />
+          <div className="bg-[#1c1c1e]/80 backdrop-blur-xl border border-white/5 rounded-3xl p-8 text-center space-y-4">
+            <div className="w-14 h-14 mx-auto rounded-2xl bg-amber-500/15 border border-amber-400/20 flex items-center justify-center text-amber-300">
+              <EyeOff className="w-7 h-7" />
+            </div>
+            <h1 className="text-xl font-bold text-white">Incognito Mode is Disabled</h1>
+            <p className="text-sm text-gray-400">
+              This account is marked as Incognito. Enable Incognito Mode in Settings to view its balance and transactions.
+            </p>
+            <div className="flex items-center justify-center gap-3 pt-2">
+              <Link href="/accounts" className="px-4 py-2.5 rounded-xl bg-white/5 border border-white/10 text-sm font-medium text-gray-200 hover:bg-white/10 transition-colors">
+                Back to Accounts
+              </Link>
+              <Link href="/settings" className="px-4 py-2.5 rounded-xl bg-gradient-to-r from-blue-500 to-purple-600 text-sm font-bold text-white">
+                Open Settings
+              </Link>
+            </div>
+          </div>
+        </main>
+      </div>
+    );
+  }
+
   return (
     <div className="min-h-screen bg-black text-white font-sans pb-32 md:pb-8">
       <Navbar />
@@ -128,12 +176,12 @@ export default function AccountDetailsPage() {
         {/* Desktop Header */}
         <div className="hidden md:flex justify-between items-center mb-8">
             <div className="flex items-center gap-4">
-                <button onClick={() => router.back()} className="p-2 hover:bg-gray-800 rounded-full text-gray-400 hover:text-white transition-colors">
+                <button onClick={() => router.back()} className="p-2 hover:bg-white/10 rounded-full text-gray-400 hover:text-white transition-colors">
                     <ArrowLeft className="h-6 w-6" />
                 </button>
                 <h1 className="text-3xl font-bold flex items-center gap-3">
                     {account.name}
-                    <span className="text-sm font-normal text-gray-500 bg-gray-900 px-3 py-1 rounded-full border border-gray-800">
+                    <span className="text-sm font-normal text-gray-500 bg-white/5 px-3 py-1 rounded-full border border-white/10">
                         {account.type.replace('_', ' ')}
                     </span>
                 </h1>

@@ -1,24 +1,24 @@
 /**
- * In-Memory Price Cache
+ * In-Memory Market Price Cache (NSE Primary + Yahoo Finance Fallback)
  *
- * Uses `globalThis` so the cache survives Next.js hot-reloads in development
- * and is shared across all requests within the same Node.js process in production.
+ * Keyed by `{exchange}_{symbol}` so NSE and BSE listings never collide.
  *
- * Market-aware refresh strategy:
- *  - Cache only refreshes when NSE market is OPEN (Mon–Fri 09:15–15:30 IST)
- *  - When market is CLOSED the cached data is served as-is — prices won't
- *    change until the next trading session opens
- *  - TTL is 1 hour (configurable via NSE_CACHE_TTL_MS)
- *  - Refresh fires automatically on each incoming GET /api/portfolio/prices when:
- *      market is open  AND  (cache is empty  OR  last refresh > TTL ago)
- *  - isRefreshing flag prevents concurrent thundering-herd refreshes
+ * Refresh strategy:
+ *  - Default TTL: 5 minutes during market hours (configurable via NSE_CACHE_TTL_MS)
+ *  - On cold start OUTSIDE market hours: fetches ONCE so evenings & weekends
+ *    show real last-close rates instead of falling back to avgBuyPrice!
+ *  - During market hours (Mon–Fri 09:15–15:30 IST): refreshes whenever TTL expires
+ *  - Explicit manual sync (`force: true`) always refreshes regardless of market hours
+ *  - Missing symbols & BSE listings automatically fall back to Yahoo Finance (.NS/.BO)
  */
 
+import type { Exchange } from '../portfolio/types';
 import {
   fetchAllNseQuotes,
   fetchSymbolQuote,
   type NseQuote,
 } from './nse-client';
+import { fetchYahooQuote } from './yahoo-client';
 
 export type { NseQuote };
 
@@ -26,13 +26,17 @@ export interface CachedQuote extends NseQuote {
   cachedAt: number; // epoch ms
 }
 
-interface PriceCache {
-  quotes: Map<string, CachedQuote>;
-  lastRefreshedAt: number;   // epoch ms, 0 = never refreshed
-  isRefreshing: boolean;
+export interface QuoteLookupRequest {
+  symbol: string;
+  exchange: Exchange;
 }
 
-// ─── Singleton on globalThis ──────────────────────────────────────────────────
+interface PriceCache {
+  quotes: Map<string, CachedQuote>; // Key: {exchange}_{symbol}
+  lastRefreshedAt: number; // epoch ms, 0 = never refreshed
+  closedSnapshotFetched: boolean; // True once fetched at least once outside market hours
+  isRefreshing: boolean;
+}
 
 declare global {
   // eslint-disable-next-line no-var
@@ -44,159 +48,202 @@ function getCache(): PriceCache {
     globalThis.__nseCache = {
       quotes: new Map(),
       lastRefreshedAt: 0,
+      closedSnapshotFetched: false,
       isRefreshing: false,
     };
   }
   return globalThis.__nseCache;
 }
 
-// ─── TTL ──────────────────────────────────────────────────────────────────────
-
-function getTtlMs(): number {
-  const env = process.env.NSE_CACHE_TTL_MS || '3600000'; // default 1 hour
-  const parsed = env ? parseInt(env, 10) : NaN;
-  return isNaN(parsed) ? 60 * 60 * 1_000 : parsed; // default 1 hour
+export function makeCacheKey(symbol: string, exchange: Exchange = 'NSE'): string {
+  return `${exchange}_${symbol.trim().toUpperCase()}`;
 }
 
-// ─── Market hours (IST = UTC+5:30) ───────────────────────────────────────────
+function getTtlMs(): number {
+  const env = process.env.NSE_CACHE_TTL_MS;
+  const parsed = env ? parseInt(env, 10) : NaN;
+  // Default: 5 minutes during market hours (previously 1 hour)
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 5 * 60 * 1_000;
+}
 
 /**
- * Returns true while NSE is in a live trading session:
+ * Returns true while NSE/BSE is in a live equity trading session:
  *   Monday–Friday, 09:15–15:30 IST
  */
 export function isMarketOpen(): boolean {
   const now = new Date();
-  const istOffset = 5.5 * 60 * 60 * 1_000; // UTC+5:30
+  const istOffset = 5.5 * 60 * 60 * 1_000;
   const ist = new Date(now.getTime() + istOffset);
 
   const day = ist.getUTCDay(); // 0=Sun, 6=Sat
   if (day === 0 || day === 6) return false;
 
   const minutes = ist.getUTCHours() * 60 + ist.getUTCMinutes();
-  return minutes >= (9 * 60 + 15) && minutes < (15 * 60 + 30);
+  return minutes >= 9 * 60 + 15 && minutes <= 15 * 60 + 30;
 }
 
 /**
- * Cache is stale only when market is open AND data is older than TTL.
- * When market is closed, data is always considered fresh.
+ * True when cache is empty, or when market is open and data is older than TTL.
  */
 export function isCacheStale(): boolean {
   const cache = getCache();
-  if (cache.lastRefreshedAt === 0) return true;    // never loaded
-  if (!isMarketOpen()) return false;               // market closed → no refresh needed
+  if (cache.lastRefreshedAt === 0 || cache.quotes.size === 0) return true;
+  if (!isMarketOpen()) return false;
   return Date.now() - cache.lastRefreshedAt > getTtlMs();
 }
 
 /**
- * Returns true when this request should trigger a cache refresh.
- * Gates on: market open + not already refreshing + TTL exceeded.
+ * True when an automatic request should trigger a refresh.
+ * Outside market hours, fetches once on cold start so evenings/weekends still have real close prices.
  */
 export function shouldRefreshNow(): boolean {
   const cache = getCache();
   if (cache.isRefreshing) return false;
+  if (cache.lastRefreshedAt === 0 || cache.quotes.size === 0) {
+    return isMarketOpen() || !cache.closedSnapshotFetched;
+  }
   if (!isMarketOpen()) return false;
-  if (cache.lastRefreshedAt === 0) return true;
   return Date.now() - cache.lastRefreshedAt > getTtlMs();
 }
 
-// ─── Refresh helpers ──────────────────────────────────────────────────────────
-
-/**
- * Merge an array of NseQuote objects into the cache map.
- * Newer entries overwrite older ones for the same symbol.
- */
 function mergeQuotes(cache: PriceCache, quotes: NseQuote[]): void {
   const now = Date.now();
   for (const q of quotes) {
-    const existing = cache.quotes.get(q.symbol);
+    const key = makeCacheKey(q.symbol, q.exchange);
+    const existing = cache.quotes.get(key);
     if (!existing || q.price > 0) {
-      cache.quotes.set(q.symbol, { ...q, cachedAt: now });
+      cache.quotes.set(key, { ...q, symbol: q.symbol.toUpperCase(), cachedAt: now });
     }
   }
 }
 
 /**
- * Full refresh: fetch all broad-market NSE indices + ETFs.
- * Covers NIFTY TOTAL MARKET (~750), NIFTY SMALLCAP 250, NIFTY MICROCAP 250,
- * SECURITIES IN F&O, and the full ETF list — deduplicated by symbol.
- * This ensures stocks like TMB and TATAMTRDVR are always in the cache.
- *
- * Returns the number of symbols now in the cache.
+ * Full refresh: fetches NSE broad market indices + ETFs.
+ * Note: even if NSE fails/blocks, individual symbols in refreshMissing() fall back to Yahoo Finance.
  */
 export async function refreshAll(): Promise<number> {
   const cache = getCache();
-
   if (cache.isRefreshing) {
-    console.log('[PriceCache] refreshAll: already in progress, skipping');
     return cache.quotes.size;
   }
 
   cache.isRefreshing = true;
-  console.log('[PriceCache] refreshAll: starting broad-market fetch…');
-
   try {
     const quotes = await fetchAllNseQuotes();
-    mergeQuotes(cache, quotes);
-
-    cache.lastRefreshedAt = Date.now();
-    console.log(`[PriceCache] refreshAll: done, ${cache.quotes.size} symbols cached`);
+    if (quotes.length > 0) {
+      mergeQuotes(cache, quotes);
+      cache.lastRefreshedAt = Date.now();
+    }
+    if (!isMarketOpen()) {
+      cache.closedSnapshotFetched = true;
+    }
     return cache.quotes.size;
   } catch (err) {
-    console.error('[PriceCache] refreshAll: failed:', err);
+    console.error('[PriceCache] refreshAll failed:', err);
+    if (!isMarketOpen()) {
+      cache.closedSnapshotFetched = true;
+    }
     return cache.quotes.size;
   } finally {
     cache.isRefreshing = false;
   }
 }
 
+function normalizeRequests(
+  inputs: Array<string | QuoteLookupRequest>
+): QuoteLookupRequest[] {
+  const seen = new Set<string>();
+  const out: QuoteLookupRequest[] = [];
+  for (const item of inputs) {
+    const req: QuoteLookupRequest =
+      typeof item === 'string'
+        ? { symbol: item.trim().toUpperCase(), exchange: 'NSE' }
+        : {
+            symbol: item.symbol.trim().toUpperCase(),
+            exchange: item.exchange === 'BSE' ? 'BSE' : 'NSE',
+          };
+    const key = makeCacheKey(req.symbol, req.exchange);
+    if (!req.symbol || seen.has(key)) continue;
+    seen.add(key);
+    out.push(req);
+  }
+  return out;
+}
+
 /**
- * Fetch individual quotes for symbols not in the cache (or with stale individual entries).
- * Runs up to MAX_CONCURRENT parallel requests to avoid flooding NSE.
+ * Fetch a single symbol using NSE primary (for NSE) -> Yahoo Finance fallback.
  */
-export async function refreshMissing(symbols: string[]): Promise<void> {
+async function fetchWithFallback(req: QuoteLookupRequest): Promise<NseQuote | null> {
+  if (req.exchange === 'BSE') {
+    return fetchYahooQuote(req.symbol, 'BSE');
+  }
+
+  const nse = await fetchSymbolQuote(req.symbol);
+  if (nse && nse.price > 0) {
+    return nse;
+  }
+
+  // Fallback to Yahoo Finance (.NS)
+  return fetchYahooQuote(req.symbol, 'NSE');
+}
+
+/**
+ * Fetch quotes for missing (or forced-refresh) symbols with NSE -> Yahoo fallback.
+ */
+export async function refreshMissing(
+  symbols: Array<string | QuoteLookupRequest>,
+  options: { force?: boolean } = {}
+): Promise<void> {
   const cache = getCache();
   const MAX_CONCURRENT = 5;
+  const requests = normalizeRequests(symbols);
 
-  const missing = symbols.filter((s) => !cache.quotes.has(s.toUpperCase()));
-  if (missing.length === 0) return;
+  const targets = options.force
+    ? requests
+    : requests.filter((req) => {
+        const cached = cache.quotes.get(makeCacheKey(req.symbol, req.exchange));
+        if (!cached || cached.price <= 0) return true;
+        if (isMarketOpen() && Date.now() - cached.cachedAt > getTtlMs()) return true;
+        return false;
+      });
 
-  console.log(`[PriceCache] refreshMissing: fetching ${missing.length} symbols`);
+  if (targets.length === 0) return;
 
-  // Batch into groups of MAX_CONCURRENT
-  for (let i = 0; i < missing.length; i += MAX_CONCURRENT) {
-    const batch = missing.slice(i, i + MAX_CONCURRENT);
-    const results = await Promise.allSettled(batch.map(fetchSymbolQuote));
+  for (let i = 0; i < targets.length; i += MAX_CONCURRENT) {
+    const batch = targets.slice(i, i + MAX_CONCURRENT);
+    const results = await Promise.allSettled(batch.map(fetchWithFallback));
+    const fresh: NseQuote[] = [];
     for (const result of results) {
       if (result.status === 'fulfilled' && result.value) {
-        mergeQuotes(cache, [result.value]);
+        fresh.push(result.value);
       }
+    }
+    if (fresh.length > 0) {
+      mergeQuotes(cache, fresh);
+      cache.lastRefreshedAt = Date.now();
     }
   }
 }
 
-// ─── Public read API ──────────────────────────────────────────────────────────
-
 /**
- * Get cached quotes for the requested symbols.
- * Returns:
- *   hits   – symbols that were found in the cache
- *   misses – symbols that were NOT in the cache
+ * Get cached quotes for requested symbols.
+ * Keys in `hits` match `{exchange}_{symbol}` (or uppercase `symbol` when querying strings).
  */
-export function getPrices(symbols: string[]): {
+export function getPrices(symbols: Array<string | QuoteLookupRequest>): {
   hits: Record<string, CachedQuote>;
-  misses: string[];
+  misses: QuoteLookupRequest[];
 } {
   const cache = getCache();
   const hits: Record<string, CachedQuote> = {};
-  const misses: string[] = [];
+  const misses: QuoteLookupRequest[] = [];
 
-  for (const sym of symbols) {
-    const upper = sym.toUpperCase();
-    const cached = cache.quotes.get(upper);
-    if (cached) {
-      hits[upper] = cached;
+  for (const req of normalizeRequests(symbols)) {
+    const key = makeCacheKey(req.symbol, req.exchange);
+    const cached = cache.quotes.get(key);
+    if (cached && cached.price > 0) {
+      hits[key] = cached;
     } else {
-      misses.push(upper);
+      misses.push(req);
     }
   }
 
@@ -204,7 +251,7 @@ export function getPrices(symbols: string[]): {
 }
 
 /**
- * Return ALL cached quotes as a plain object keyed by symbol.
+ * Return ALL cached quotes as a plain object keyed by `{exchange}_{symbol}`.
  */
 export function getAllCachedQuotes(): Record<string, CachedQuote> {
   const cache = getCache();
@@ -234,17 +281,14 @@ export function getCacheStats(): {
 }
 
 /**
- * Warm the cache on first use — only when the market is open.
- * Outside market hours, skip silently: the previous session's data is correct.
- * Does NOT await — fires in the background.
+ * Warm the cache in the background on cold start — even once after market close
+ * so evening/weekend visits still receive real closing prices.
  */
 export function warmCacheIfNeeded(): void {
   const cache = getCache();
-  if (cache.quotes.size > 0 || cache.isRefreshing) return;
+  if (cache.isRefreshing) return;
+  if (cache.quotes.size > 0 && !isCacheStale()) return;
+  if (!isMarketOpen() && cache.closedSnapshotFetched) return;
 
-  if (isMarketOpen()) {
-    refreshAll().catch((err) => console.error('[PriceCache] Warm failed:', err));
-  } else {
-    console.log('[PriceCache] Cold start outside market hours — skipping warm refresh');
-  }
+  refreshAll().catch((err) => console.error('[PriceCache] Warm failed:', err));
 }

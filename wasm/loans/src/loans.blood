@@ -1,0 +1,267 @@
+namespace loans
+
+// Loan Math, Amortization, XIRR & Prepayment Optimizer in Blood -> WebAssembly.
+// Zero host imports, zero unsafe, matching frontend/lib/loan-math.ts.
+
+// CashFlow input stride: 16 bytes
+//   0..3   i32 dayNumber
+//   4..7   u8[4] pad
+//   8..15  f64 amount (negative = outflow, positive = inflow)
+pub const CASHFLOW_STRIDE: u64 = 16
+
+// PrepaymentOut: 32 bytes (4 x i64)
+//   0..7   i64 baseMonths
+//   8..15  i64 baseInterestPaise
+//   16..23 i64 newMonths
+//   24..31 i64 interestSavedPaise
+pub const PREPAY_OUT_BYTES: u64 = 32
+
+fn read_u64_le(buf: [u8], off: u64) -> u64 {
+    buf[off].to_u64()
+        | (buf[off + 1].to_u64() << 8)
+        | (buf[off + 2].to_u64() << 16)
+        | (buf[off + 3].to_u64() << 24)
+        | (buf[off + 4].to_u64() << 32)
+        | (buf[off + 5].to_u64() << 40)
+        | (buf[off + 6].to_u64() << 48)
+        | (buf[off + 7].to_u64() << 56)
+}
+
+fn read_u32_le(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1].to_u32() << 8)
+        | (buf[off + 2].to_u32() << 16)
+        | (buf[off + 3].to_u32() << 24)
+}
+
+fn read_i32_le(buf: [u8], off: u64) -> i32 {
+    read_u32_le(buf, off).to_i32()
+}
+
+fn read_f64_le(buf: [u8], off: u64) -> f64 {
+    std.f64.from_bits(read_u64_le(buf, off))
+}
+
+fn read_i64_le(buf: [u8], off: u64) -> i64 {
+    read_u64_le(buf, off).to_i64()
+}
+
+fn write_i64_le(mut buf: [u8], off: u64, value: i64) {
+    let u = value.to_u64()
+    buf[off] = (u & 0xff).to_u8()
+    buf[off + 1] = ((u >> 8) & 0xff).to_u8()
+    buf[off + 2] = ((u >> 16) & 0xff).to_u8()
+    buf[off + 3] = ((u >> 24) & 0xff).to_u8()
+    buf[off + 4] = ((u >> 32) & 0xff).to_u8()
+    buf[off + 5] = ((u >> 40) & 0xff).to_u8()
+    buf[off + 6] = ((u >> 48) & 0xff).to_u8()
+    buf[off + 7] = ((u >> 56) & 0xff).to_u8()
+}
+
+fn write_f64_le(mut buf: [u8], off: u64, value: f64) {
+    let u = std.f64.to_bits(value)
+    buf[off] = (u & 0xff).to_u8()
+    buf[off + 1] = ((u >> 8) & 0xff).to_u8()
+    buf[off + 2] = ((u >> 16) & 0xff).to_u8()
+    buf[off + 3] = ((u >> 24) & 0xff).to_u8()
+    buf[off + 4] = ((u >> 32) & 0xff).to_u8()
+    buf[off + 5] = ((u >> 40) & 0xff).to_u8()
+    buf[off + 6] = ((u >> 48) & 0xff).to_u8()
+    buf[off + 7] = ((u >> 56) & 0xff).to_u8()
+}
+
+fn write_i32_le(mut buf: [u8], off: u64, value: i32) {
+    let u = value.to_u32()
+    buf[off] = (u & 0xff).to_u8()
+    buf[off + 1] = ((u >> 8) & 0xff).to_u8()
+    buf[off + 2] = ((u >> 16) & 0xff).to_u8()
+    buf[off + 3] = ((u >> 24) & 0xff).to_u8()
+}
+
+fn round2(n: f64) -> f64 {
+    let scaled = n * 100.0
+    if scaled >= 0.0 {
+        std.f64.floor(scaled + 0.5) / 100.0
+    } else {
+        std.f64.ceil(scaled - 0.5) / 100.0
+    }
+}
+
+fn to_paise(n: f64) -> i64 {
+    let scaled = n * 100.0
+    if scaled >= 0.0 {
+        std.f64.floor(scaled + 0.5).to_i64()
+    } else {
+        std.f64.ceil(scaled - 0.5).to_i64()
+    }
+}
+
+fn pow_int(base: f64, exp: i32) -> f64 {
+    let result = 1.0
+    let b = base
+    let e = exp
+    while e > 0 {
+        if e % 2 == 1 {
+            result = result * b
+        }
+        b = b * b
+        e = e / 2
+    }
+    result
+}
+
+// ── Exports ──────────────────────────────────────────────────────────────────
+
+@export("ln_calculate_emi")
+pub fn ln_calculate_emi(principal: f64, annual_rate_pct: f64, months: i32) -> f64 {
+    if principal <= 0.0 || months <= 0 {
+        return 0.0
+    }
+    let r = annual_rate_pct / 12.0 / 100.0
+    if r == 0.0 {
+        return round2(principal / months.to_f64())
+    }
+    let f = pow_int(1.0 + r, months)
+    round2((principal * r * f) / (f - 1.0))
+}
+
+@export("ln_daily_interest")
+pub fn ln_daily_interest(balance: f64, annual_rate_pct: f64, days: i32) -> f64 {
+    if days <= 0 || balance <= 0.0 {
+        return 0.0
+    }
+    round2((balance * annual_rate_pct * days.to_f64()) / (100.0 * 365.0))
+}
+
+// Simulates a reducing-balance schedule with optional monthly extra payment
+// and optional one-time lump-sum prepayment applied on month 1.
+// Returns total interest paid in rupees (f64) and writes months taken via `ln_prepayment_impact`.
+fn simulate_payoff(
+    principal: f64,
+    annual_rate_pct: f64,
+    emi: f64,
+    extra_monthly: f64,
+    lump_sum: f64,
+) -> (i64, i64) {
+    let r = annual_rate_pct / 12.0 / 100.0
+    let balance = if principal - lump_sum > 0.0 { principal - lump_sum } else { 0.0 }
+    let total_interest: f64 = 0.0
+    let months: i64 = 0
+
+    while balance > 1.0 && months < 600 {
+        let interest = balance * r
+        let payment = emi + extra_monthly
+        let prin_part = payment - interest
+        if prin_part <= 0.0 {
+            return (600, to_paise(total_interest))
+        }
+        let actual_prin = if prin_part > balance { balance } else { prin_part }
+        balance = balance - actual_prin
+        total_interest += interest
+        months += 1
+    }
+    (months, to_paise(total_interest))
+}
+
+@export("ln_prepayment_impact")
+pub fn ln_prepayment_impact(
+    principal: f64,
+    annual_rate_pct: f64,
+    tenure_months: i32,
+    extra_monthly: f64,
+    lump_sum: f64,
+    mut out: [u8],
+) -> i32 {
+    if out.len() < PREPAY_OUT_BYTES || principal <= 0.0 || tenure_months <= 0 {
+        return -1
+    }
+    let emi = ln_calculate_emi(principal, annual_rate_pct, tenure_months)
+    let (base_m, base_int) = simulate_payoff(principal, annual_rate_pct, emi, 0.0, 0.0)
+    let (new_m, new_int) = simulate_payoff(principal, annual_rate_pct, emi, extra_monthly, lump_sum)
+    let saved = if base_int > new_int { base_int - new_int } else { 0 }
+
+    write_i64_le(mut out, 0, base_m)
+    write_i64_le(mut out, 8, base_int)
+    write_i64_le(mut out, 16, new_m)
+    write_i64_le(mut out, 24, saved)
+    0
+}
+
+// Bisection XIRR matching frontend/lib/loan-math.ts (200 iterations, [-0.99, 10.0]).
+// Returns annualised % (e.g. 12.34) or NaN if no sign change / invalid input.
+fn xirr_npv(flows: [u8], n: u64, t0: i32, rate: f64) -> f64 {
+    let sum = 0.0
+    for i in 0..n {
+        let base = i * CASHFLOW_STRIDE
+        let day = read_i32_le(flows, base)
+        let amt = read_f64_le(flows, base + 8)
+        let years = (day - t0).to_f64() / 365.0
+        sum += amt / std.f64.pow(1.0 + rate, years)
+    }
+    sum
+}
+
+@export("ln_xirr")
+pub fn ln_xirr(flows: [u8]) -> f64 {
+    if flows.len() % CASHFLOW_STRIDE != 0 {
+        return 0.0 / 0.0
+    }
+    let n = flows.len() / CASHFLOW_STRIDE
+    if n < 2 {
+        return 0.0 / 0.0
+    }
+    let t0 = read_i32_le(flows, 0)
+
+    let lo = -0.99
+    let hi = 10.0
+    let f_lo = xirr_npv(flows, n, t0, lo)
+    let f_hi = xirr_npv(flows, n, t0, hi)
+    if f_lo * f_hi > 0.0 {
+        return 0.0 / 0.0
+    }
+    for _i in 0..200 {
+        let mid = (lo + hi) / 2.0
+        let f_mid = xirr_npv(flows, n, t0, mid)
+        let abs_mid = if f_mid < 0.0 { -f_mid } else { f_mid }
+        if abs_mid < 0.0000001 {
+            return round2(mid * 100.0)
+        }
+        if f_lo * f_mid < 0.0 {
+            hi = mid
+        } else {
+            lo = mid
+            f_lo = f_mid
+        }
+    }
+    round2(((lo + hi) / 2.0) * 100.0)
+}
+
+// ── Tests ────────────────────────────────────────────────────────────────────
+
+test "EMI calculation matches standard Indian home loan formula" {
+    // Rs 50,00,000 @ 8.5% for 240 months -> Rs 43,391.16
+    let emi = ln_calculate_emi(5000000.0, 8.5, 240)
+    assert emi > 43391.0 && emi < 43391.5
+    assert ln_calculate_emi(120000.0, 0.0, 12) == 10000.0
+}
+
+test "prepayment optimizer saves interest and shortens tenure" {
+    let out: Vec<u8> = Vec.filled(PREPAY_OUT_BYTES, 0)
+    assert ln_prepayment_impact(1000000.0, 10.0, 120, 2000.0, 50000.0, mut out[0..out.len()]) == 0
+    let base_m = read_i64_le(out.view_of(), 0)
+    let new_m = read_i64_le(out.view_of(), 16)
+    let saved = read_i64_le(out.view_of(), 24)
+    assert base_m == 120
+    assert new_m < base_m
+    assert saved > 10000000 // > Rs 1,00,000 saved!
+}
+
+test "xirr returns ~10% for -1000 today and +1100 in 365 days" {
+    let flows: Vec<u8> = Vec.filled(CASHFLOW_STRIDE * 2, 0)
+    write_i32_le(mut flows[0..flows.len()], 0, 0)
+    write_f64_le(mut flows[0..flows.len()], 8, -1000.0)
+    write_i32_le(mut flows[0..flows.len()], CASHFLOW_STRIDE, 365)
+    write_f64_le(mut flows[0..flows.len()], CASHFLOW_STRIDE + 8, 1100.0)
+    let rate = ln_xirr(flows.view_of())
+    assert rate > 9.99 && rate < 10.01
+}

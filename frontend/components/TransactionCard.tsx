@@ -4,6 +4,7 @@ import { format } from "date-fns"
 import { ArrowUpRight, ArrowDownLeft, ArrowRightLeft, MoreHorizontal, Edit, Trash2, Split, ChevronDown, TrendingUp, HandCoins, Tag } from "lucide-react"
 import { Transaction, Category } from "../lib/db-types"
 import { cn } from "@/lib/utils"
+import { getSplitCategoryLabel, getSplitPreviewLabel } from "../lib/split-utils"
 
 interface TransactionCardProps {
   transaction: Transaction
@@ -55,10 +56,10 @@ export function TransactionCard({
     }
   }
 
-  const isSplit = transaction.isSplit
+  const isSplit = Boolean(transaction.isSplit && transaction.splits?.length)
   const displayCategory = transaction.type === 'TRANSFER' 
     ? (destinationAccount ? `Transfer to ${destinationAccount.name}` : 'Transfer')
-    : (isSplit ? 'Split Transaction' : (category?.name || 'Uncategorized'));
+    : (isSplit ? getSplitPreviewLabel(transaction.splits, categories, 2) : (category?.name || 'Uncategorized'));
   const currency = accountCurrency || account?.currency || '₹'
 
   return (
@@ -146,25 +147,29 @@ export function TransactionCard({
         </button>
       </div>
 
-      {/* EXPANDED DETAILS (Split or Standard details if we wanted to show more) */}
+      {/* EXPANDED DETAILS (Split breakdown with sub-category, note, and % share) */}
       {isSplit && isExpanded && (
-          <div className="bg-black/20 border-t border-white/5 px-4 py-3 animate-in slide-in-from-top-1">
+          <div className="bg-black/25 border-t border-white/5 px-4 py-3 animate-in slide-in-from-top-1">
              <div className="space-y-2">
                 {transaction.splits?.map((split, idx) => {
                     const splitCat = categories.find(c => c.id === split.categoryId);
+                    const pct = transaction.amount > 0 ? Math.round((split.amount / transaction.amount) * 100) : 0;
                     return (
-                        <div key={split.id || idx} className="flex justify-between items-center text-[13px]">
-                            <div className="flex items-center gap-2 text-zinc-300">
+                        <div key={split.id || idx} className="flex justify-between items-center text-[13px] gap-2">
+                            <div className="flex items-center gap-2 text-zinc-300 min-w-0">
                                 <div 
-                                    className="w-1.5 h-1.5 rounded-full" 
+                                    className="w-2 h-2 rounded-full shrink-0" 
                                     style={{ backgroundColor: splitCat?.color || '#71717a' }}
                                 />
-                                <span>{splitCat?.name || 'Uncategorized'}</span>
-                                {split.note && <span className="text-zinc-500 italic">- {split.note}</span>}
+                                <span className="truncate">{getSplitCategoryLabel(split, categories)}</span>
+                                {split.note && <span className="text-zinc-500 italic truncate">· {split.note}</span>}
                             </div>
-                            <span className="font-mono text-zinc-400">
-                                {currency} {Number(split.amount).toLocaleString()}
-                            </span>
+                            <div className="flex items-center gap-2 shrink-0 font-mono">
+                                {pct > 0 && <span className="text-[11px] text-zinc-500">{pct}%</span>}
+                                <span className="text-zinc-300">
+                                    {currency} {Number(split.amount).toLocaleString()}
+                                </span>
+                            </div>
                         </div>
                     )
                 })}

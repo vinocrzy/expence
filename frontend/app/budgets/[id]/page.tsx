@@ -4,21 +4,25 @@ import { useState, useEffect, useMemo } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import Navbar from '@/components/Navbar';
 import NativeHeader from '@/components/dashboard/NativeHeader';
-import { budgetService, transactionService, categoryService, accountService, creditCardService, getHouseholdId } from '@/lib/localdb-services';
-import { getBudgetPeriodWindow, getSalaryCycleWindow, getLastWorkingDay, filterActiveCategories } from '@/lib/budget-engine';
+import { budgetService, transactionService, categoryService, accountService, creditCardService, getHouseholdId, getIncognitoFilterContext } from '@/lib/localdb-services';
+import { filterVisibleAccounts, filterVisibleCreditCards } from '@/lib/incognito';
+import { events, EVENTS } from '@/lib/events';
+import { getBudgetPeriodWindow, filterActiveCategories } from '@/lib/budget-engine';
+import { getSplitPieces } from '@/lib/split-utils';
 import { 
-    ArrowLeft, PieChart, TrendingUp, AlertCircle, 
-    Calendar, Wallet, CheckCircle2, AlertTriangle, ArrowUpRight,
-    ChevronLeft, ChevronRight, Edit2, Layers
+    ArrowLeft, PieChart, AlertCircle, 
+    Calendar, Wallet,
+    ChevronLeft, ChevronRight, Edit2, Layers, Sparkles
 } from 'lucide-react';
 import { motion } from 'framer-motion';
 import { 
     PieChart as RePieChart, Pie, Cell, ResponsiveContainer, 
-    Tooltip as ReTooltip, BarChart, Bar, XAxis, YAxis, Legend
+    Tooltip as ReTooltip, Legend
 } from 'recharts';
 import { Transaction, Budget, Category, Account, CreditCard, BudgetCategoryLimit } from '@/lib/db-types';
 import PieChartDetailsList from '@/components/dashboard/PieChartDetailsList';
 import EnvelopeView from '@/components/EnvelopeView';
+import SmartBudgetDashboard from '@/components/smart-budget/SmartBudgetDashboard';
 import { useHouseholdSettings } from '@/hooks/useLocalData';
 
 export default function BudgetDetailPage() {
@@ -39,7 +43,16 @@ export default function BudgetDetailPage() {
   const [activeTab, setActiveTab] = useState<'analytics' | 'envelopes'>('analytics');
 
   useEffect(() => {
-    if (id) fetchInitialData();
+    if (!id) return;
+    fetchInitialData();
+    const unsubs = [
+      events.on(EVENTS.TRANSACTIONS_CHANGED, fetchInitialData),
+      events.on(EVENTS.ACCOUNTS_CHANGED, fetchInitialData),
+      events.on(EVENTS.CREDIT_CARDS_CHANGED, fetchInitialData),
+      events.on(EVENTS.BUDGETS_CHANGED, fetchInitialData),
+      events.on(EVENTS.SETTINGS_CHANGED, fetchInitialData),
+    ];
+    return () => unsubs.forEach(fn => fn());
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id]);
 
@@ -48,12 +61,13 @@ export default function BudgetDetailPage() {
       setLoading(true);
       const householdId = await getHouseholdId();
       
-      const [fetchedBudget, txs, cats, accs, ccs] = await Promise.all([
+      const [fetchedBudget, txs, cats, accs, ccs, { incognitoMode }] = await Promise.all([
           budgetService.getById(id as string),
           transactionService.getAll(householdId),
           categoryService.getAll(householdId),
           accountService.getAll(householdId),
-          creditCardService.getAll(householdId)
+          creditCardService.getAll(householdId),
+          getIncognitoFilterContext(householdId)
       ]);
 
       if (!fetchedBudget) throw new Error('Budget not found');
@@ -61,7 +75,10 @@ export default function BudgetDetailPage() {
       setBudget(fetchedBudget);
       setAllTransactions(txs);
       setCategories(cats);
-      setAllAccounts([...accs, ...ccs]);
+      setAllAccounts([
+          ...filterVisibleAccounts(accs, incognitoMode),
+          ...filterVisibleCreditCards(ccs, incognitoMode),
+      ]);
       
       // If event budget, set viewDate to start date to ensure we see relevant period immediately
       if (fetchedBudget.budgetMode === 'EVENT' && fetchedBudget.startDate) {
@@ -135,31 +152,35 @@ export default function BudgetDetailPage() {
         });
     }
 
-    // Process Expenses
+    // Process Expenses (split-aware so each split hits its exact category & sub-category limit)
     expenses.forEach((t) => {
-        const catId = t.categoryId || 'uncategorized';
-        
-        if (!breakdownMap.has(catId)) {
-            const cat = categories.find(c => c.id === catId);
-            breakdownMap.set(catId, {
-                id: catId,
-                name: cat?.name || 'Uncategorized',
-                color: cat?.color || '#94a3b8',
-                icon: cat?.icon,
-                limit: 0,
-                spent: 0,
-                transactions: [],
-                subLimits: new Map(),
-            });
-        }
+        getSplitPieces(t).forEach((piece) => {
+            const catId = piece.categoryId || 'uncategorized';
+            
+            if (!breakdownMap.has(catId)) {
+                const cat = categories.find(c => c.id === catId);
+                breakdownMap.set(catId, {
+                    id: catId,
+                    name: cat?.name || 'Uncategorized',
+                    color: cat?.color || '#94a3b8',
+                    icon: cat?.icon,
+                    limit: 0,
+                    spent: 0,
+                    transactions: [],
+                    subLimits: new Map(),
+                });
+            }
 
-        const entry = breakdownMap.get(catId)!;
-        entry.spent += t.amount;
-        entry.transactions.push(t);
-        // Track sub-category spend if a limit was set for it
-        if (t.subCategoryId && entry.subLimits.has(t.subCategoryId)) {
-            entry.subLimits.get(t.subCategoryId)!.spent += t.amount;
-        }
+            const entry = breakdownMap.get(catId)!;
+            entry.spent += piece.amount;
+            if (!entry.transactions.some(existing => existing.id === t.id)) {
+                entry.transactions.push(t);
+            }
+            // Track sub-category spend if a limit was set for it
+            if (piece.subCategoryId && entry.subLimits.has(piece.subCategoryId)) {
+                entry.subLimits.get(piece.subCategoryId)!.spent += piece.amount;
+            }
+        });
     });
 
     // 4. Formatting
@@ -252,6 +273,13 @@ export default function BudgetDetailPage() {
     (settings?.salaryCycle?.cycleType === 'SALARY') &&
     (budget?.budgetMode === 'RECURRING' || !budget?.budgetMode);
 
+  const isSmart = budget?.budgetStrategy === 'SMART';
+  const editUrl = budget
+    ? isSmart
+      ? `/budgets/smart?id=${budget.id}`
+      : `/budgets/edit/${budget.id}`
+    : '/budgets';
+
   const isRecurring = budget?.budgetMode === 'RECURRING' || !budget?.budgetMode; 
   
   // if (loading || !budget || !analytics) return ... (Removed blocking loader)
@@ -281,26 +309,35 @@ export default function BudgetDetailPage() {
         {/* Header */}
         <div className="flex flex-col md:flex-row justify-between items-start md:items-center mb-8 gap-4 hidden md:flex">
             <div className="flex items-center gap-4">
-                <button onClick={() => router.back()} className="p-2 hover:bg-gray-800 rounded-full text-gray-400 hover:text-white transition-colors">
+                <button onClick={() => router.back()} className="p-2 hover:bg-white/10 rounded-full text-gray-400 hover:text-white transition-colors">
                     <ArrowLeft className="h-6 w-6" />
                 </button>
                 <div>
                      {loading || !budget ? (
-                        <div className="h-8 w-64 bg-gray-800 rounded animate-pulse mb-2" />
+                        <div className="h-8 w-64 bg-white/10 rounded animate-pulse mb-2" />
                      ) : (
                         <h1 className="text-3xl font-bold flex items-center gap-3">
                             {budget.name}
                             <button 
-                                onClick={() => router.push(`/budgets/edit/${budget.id}`)}
-                                className="p-1.5 bg-gray-800 hover:bg-gray-700 rounded-lg text-gray-400 hover:text-white transition-colors"
+                                onClick={() => router.push(editUrl)}
+                                className="p-1.5 bg-white/10 hover:bg-white/10 rounded-lg text-gray-400 hover:text-white transition-colors"
                             >
                                 <Edit2 className="h-4 w-4" />
                             </button>
                         </h1>
                      )}
                     <div className="flex items-center gap-2 text-gray-400 text-sm">
-                        <Calendar className="h-4 w-4" />
-                        <span>{isRecurring ? 'Recurring Budget Plan' : 'Event Budget Plan'}</span>
+                        {isSmart ? (
+                            <>
+                                <Sparkles className="h-4 w-4 text-purple-400" />
+                                <span className="text-purple-300 font-medium">Smart Budget Engine</span>
+                            </>
+                        ) : (
+                            <>
+                                <Calendar className="h-4 w-4" />
+                                <span>{isRecurring ? 'Recurring Budget Plan' : 'Event Budget Plan'}</span>
+                            </>
+                        )}
                     </div>
                 </div>
             </div>
@@ -344,11 +381,11 @@ export default function BudgetDetailPage() {
         {/* Mobile Actions */}
         <div className="grid grid-cols-2 gap-3 mb-6 md:hidden">
             <button 
-                  onClick={() => budget && router.push(`/budgets/edit/${budget.id}`)}
+                  onClick={() => budget && router.push(editUrl)}
                   disabled={loading || !budget}
                   className="py-3 bg-[#1c1c1e] border border-white/10 text-white rounded-2xl font-medium flex items-center justify-center gap-2 text-sm disabled:opacity-50"
             >
-                <Edit2 className="h-4 w-4" /> Edit Budget
+                <Edit2 className="h-4 w-4" /> {isSmart ? 'Configure Plan' : 'Edit Budget'}
             </button>
              {isRecurring && (
                 <div className="flex items-center justify-between bg-[#1c1c1e] rounded-2xl p-1 border border-white/10 px-2">
@@ -365,8 +402,20 @@ export default function BudgetDetailPage() {
             )}
         </div>
 
+        {/* ── Smart Budget Engine View ──────────────────────────────────── */}
+        {isSmart && budget && !loading && (
+            <SmartBudgetDashboard
+                budget={budget}
+                transactions={allTransactions}
+                categories={categories}
+                viewDate={viewDate}
+                settings={settings}
+                onEdit={() => router.push(editUrl)}
+            />
+        )}
+
         {/* ── Tab bar (only when envelope strategy is enabled) ───────────────────────── */}
-        {budget?.budgetStrategy === 'ENVELOPE' && !loading && (
+        {!isSmart && budget?.budgetStrategy === 'ENVELOPE' && !loading && (
             <div className="flex gap-1 mb-6 bg-[#1c1c1e] border border-white/5 rounded-2xl p-1">
                 <button
                     onClick={() => setActiveTab('analytics')}
@@ -394,7 +443,7 @@ export default function BudgetDetailPage() {
         )}
 
         {/* ── Envelope View ─────────────────────────────────────────────── */}
-        {activeTab === 'envelopes' && budget && analytics && (
+        {!isSmart && activeTab === 'envelopes' && budget && analytics && (
             <EnvelopeView
                 budget={budget}
                 transactions={allTransactions}
@@ -406,7 +455,7 @@ export default function BudgetDetailPage() {
         )}
 
         {/* ── Analytics View (default) ────────────────────────────────────── */}
-        {activeTab === 'analytics' && (
+        {!isSmart && activeTab === 'analytics' && (
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
             
             {/* Left Col: Overview & Insights */}
@@ -417,18 +466,18 @@ export default function BudgetDetailPage() {
                         <>
                             <div className="flex justify-between items-end mb-4">
                                 <div className="space-y-2">
-                                    <div className="h-4 w-20 bg-gray-800 rounded animate-pulse" />
-                                    <div className="h-8 w-32 bg-gray-800 rounded animate-pulse" />
+                                    <div className="h-4 w-20 bg-white/10 rounded animate-pulse" />
+                                    <div className="h-8 w-32 bg-white/10 rounded animate-pulse" />
                                 </div>
                                 <div className="space-y-2 flex flex-col items-end">
-                                    <div className="h-3 w-16 bg-gray-800 rounded animate-pulse" />
-                                    <div className="h-4 w-24 bg-gray-800 rounded animate-pulse" />
+                                    <div className="h-3 w-16 bg-white/10 rounded animate-pulse" />
+                                    <div className="h-4 w-24 bg-white/10 rounded animate-pulse" />
                                 </div>
                             </div>
-                            <div className="h-4 bg-gray-800 rounded-full w-full animate-pulse mb-2" />
+                            <div className="h-4 bg-white/10 rounded-full w-full animate-pulse mb-2" />
                             <div className="flex justify-between">
-                                <div className="h-3 w-20 bg-gray-800 rounded animate-pulse" />
-                                <div className="h-3 w-24 bg-gray-800 rounded animate-pulse" />
+                                <div className="h-3 w-20 bg-white/10 rounded animate-pulse" />
+                                <div className="h-3 w-24 bg-white/10 rounded animate-pulse" />
                             </div>
                         </>
                     ) : (
@@ -444,7 +493,7 @@ export default function BudgetDetailPage() {
                                 </div>
                             </div>
                             
-                            <div className="h-4 bg-gray-800 rounded-full overflow-hidden mb-2">
+                            <div className="h-4 bg-white/10 rounded-full overflow-hidden mb-2">
                                 <motion.div 
                                     initial={{ width: 0 }}
                                     animate={{ width: `${percentUsed}%` }}
@@ -469,8 +518,8 @@ export default function BudgetDetailPage() {
                         {loading ? (
                             [1, 2].map(i => (
                                 <div key={i} className="p-4 rounded-xl border border-white/5 bg-[#1c1c1e] animate-pulse">
-                                    <div className="h-4 w-32 bg-gray-800 rounded mb-2" />
-                                    <div className="h-3 w-full bg-gray-800 rounded" />
+                                    <div className="h-4 w-32 bg-white/10 rounded mb-2" />
+                                    <div className="h-3 w-full bg-white/10 rounded" />
                                 </div>
                             ))
                         ) : (
@@ -503,8 +552,8 @@ export default function BudgetDetailPage() {
                          {loading ? (
                              [1, 2, 3].map(i => (
                                  <div key={i} className="flex justify-between animate-pulse">
-                                     <div className="h-4 w-24 bg-gray-800 rounded" />
-                                     <div className="h-4 w-16 bg-gray-800 rounded" />
+                                     <div className="h-4 w-24 bg-white/10 rounded" />
+                                     <div className="h-4 w-16 bg-white/10 rounded" />
                                  </div>
                              ))
                          ) : (
@@ -545,15 +594,15 @@ export default function BudgetDetailPage() {
                                 <div key={i} className="p-3 bg-white/5 rounded-xl animate-pulse">
                                     <div className="grid grid-cols-12 items-center mb-2">
                                         <div className="col-span-8 flex items-center gap-3">
-                                            <div className="w-8 h-8 rounded-lg bg-gray-800" />
-                                            <div className="h-4 w-32 bg-gray-800 rounded" />
+                                            <div className="w-8 h-8 rounded-lg bg-white/10" />
+                                            <div className="h-4 w-32 bg-white/10 rounded" />
                                         </div>
                                         <div className="col-span-4 flex flex-col items-end gap-1">
-                                            <div className="h-4 w-20 bg-gray-800 rounded" />
-                                            <div className="h-2 w-12 bg-gray-800 rounded" />
+                                            <div className="h-4 w-20 bg-white/10 rounded" />
+                                            <div className="h-2 w-12 bg-white/10 rounded" />
                                         </div>
                                     </div>
-                                    <div className="h-1.5 bg-gray-800 rounded-full w-full" />
+                                    <div className="h-1.5 bg-white/10 rounded-full w-full" />
                                 </div>
                             ))
                         ) : (
@@ -580,7 +629,7 @@ export default function BudgetDetailPage() {
                                     
                                     {/* Progress Bar */}
                                     {cat.limit > 0 && (
-                                        <div className="h-1.5 bg-gray-800 rounded-full overflow-hidden w-full">
+                                        <div className="h-1.5 bg-white/10 rounded-full overflow-hidden w-full">
                                             <div 
                                                 className={`h-full rounded-full ${cat.isOverBudget ? 'bg-red-500' : 'bg-blue-500'}`}
                                                 style={{ width: `${Math.min(cat.percentage, 100)}%` }}
@@ -601,7 +650,7 @@ export default function BudgetDetailPage() {
                                                             <span className="text-[10px] text-gray-600 ml-1">/ ₹{sl.limit.toLocaleString()}</span>
                                                         </div>
                                                     </div>
-                                                    <div className="h-1 bg-gray-800 rounded-full overflow-hidden">
+                                                    <div className="h-1 bg-white/10 rounded-full overflow-hidden">
                                                         <div
                                                             className={`h-full rounded-full ${sl.isOverBudget ? 'bg-orange-500' : 'bg-teal-500/70'}`}
                                                             style={{ width: `${Math.min(sl.percentage, 100)}%` }}
@@ -622,7 +671,7 @@ export default function BudgetDetailPage() {
                      <h3 className="font-bold text-gray-400 mb-6">Distribution</h3>
                      {loading ? (
                          <div className="h-[200px] flex items-center justify-center">
-                             <div className="w-32 h-32 rounded-full border-4 border-gray-800 animate-pulse" />
+                             <div className="w-32 h-32 rounded-full border-4 border-white/5 animate-pulse" />
                          </div>
                      ) : (
                          <>

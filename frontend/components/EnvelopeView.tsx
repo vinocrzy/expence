@@ -3,8 +3,8 @@
 import { useState, useMemo } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import {
-  Repeat2, RotateCcw, CheckCircle2, AlertTriangle,
-  TrendingUp, Package, ChevronDown, ChevronUp, Trash2, History
+  Repeat2, RotateCcw, AlertTriangle,
+  Package, ChevronDown, ChevronUp, Trash2, History
 } from 'lucide-react';
 import { budgetService } from '@/lib/localdb-services';
 import { calculateEnvelopeState } from '@/lib/budget-engine';

@@ -5,7 +5,8 @@ import {
   creditcardsDB, 
   loansDB, 
     budgetsDB,
-    portfolioDB
+    portfolioDB,
+    pantryDB
 } from './pouchdb';
 import { BehaviorSubject } from 'rxjs';
 import PouchDB from 'pouchdb-core';
@@ -228,6 +229,7 @@ import { sharedDB } from './pouchdb';
       { name: 'loans', db: loansDB },
       { name: 'budgets', db: budgetsDB },
       { name: 'portfolio', db: portfolioDB },
+      { name: 'pantry', db: pantryDB },
   ];
 
   const initialCollectionStatus: Record<string, CollectionSyncStatus> = {
@@ -371,6 +373,7 @@ export const triggerManualSync = async () => {
         { name: 'loans', db: loansDB },
         { name: 'budgets', db: budgetsDB },
         { name: 'portfolio', db: portfolioDB },
+        { name: 'pantry', db: pantryDB },
     ];
 
     syncState$.next({

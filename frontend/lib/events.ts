@@ -21,4 +21,5 @@ export const EVENTS = {
   CREDIT_CARDS_CHANGED: 'credit_cards_changed',
   PORTFOLIO_CHANGED: 'portfolio_changed',
   SETTINGS_CHANGED: 'settings_changed',
+  PANTRY_CHANGED: 'pantry_changed',
 };

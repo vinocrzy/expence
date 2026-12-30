@@ -1,12 +1,8 @@
 /**
- * Market Data API Route
+ * Market Data API Route (Backwards-compatible)
  *
  * GET /api/portfolio/market-data
- *
- * Backwards-compatible endpoint: returns the in-memory NSE price cache in the
- * same shape the existing market-sync-service client expects.
- *
- * Prefer GET /api/portfolio/prices for new code.
+ * Returns full quote metadata + `success: true`.
  */
 
 import { NextRequest, NextResponse } from 'next/server';
@@ -25,29 +21,38 @@ export async function GET(_request: NextRequest) {
 
     const stats = getCacheStats();
     const cachedQuotes = getAllCachedQuotes();
-    const symbols = Object.keys(cachedQuotes);
+    const keys = Object.keys(cachedQuotes);
 
-    if (symbols.length === 0) {
+    if (keys.length === 0) {
       return NextResponse.json(
         {
+          success: false,
+          quotes: [],
           error: 'No market data available',
           message:
-            'NSE price cache is empty. A background refresh has been started — retry in ~30 s.',
+            'Market price cache is warming up. Retry in a few seconds.',
         },
         { status: 404 }
       );
     }
 
-    // Shape the cached quotes into the QuoteUpdate[] array the old client expected
-    const quotes = symbols.map((sym) => {
-      const q = cachedQuotes[sym];
+    const quotes = keys.map((key) => {
+      const q = cachedQuotes[key];
       return {
         symbol: q.symbol,
         exchange: q.exchange,
+        name: q.name,
+        type: q.type,
         price: q.price,
+        open: q.open,
+        previousClose: q.previousClose,
+        dayHigh: q.dayHigh,
+        dayLow: q.dayLow,
+        volume: q.volume,
         timestamp: q.lastUpdated,
         change: q.change,
         changePercent: q.changePercent,
+        source: q.source,
       };
     });
 
@@ -55,28 +60,30 @@ export async function GET(_request: NextRequest) {
     const ageHours = ageMs / (1000 * 60 * 60);
     const ageMinutes = ageMs / (1000 * 60);
 
-    console.log(`📊 market-data: Served ${quotes.length} quotes (age: ${Math.round(ageHours * 10) / 10}h)`);
-
     return NextResponse.json(
       {
+        success: true,
         quotes,
         fetchedAt:
-          stats.lastRefreshedAt > 0
-            ? new Date(stats.lastRefreshedAt).toISOString()
-            : null,
-        session: 'LIVE',
+          stats.lastRefreshedAt > 0 ? new Date(stats.lastRefreshedAt).toISOString() : null,
+        session: stats.isMarketOpen ? 'LIVE' : 'CLOSE',
+        isMarketOpen: stats.isMarketOpen,
         isStale: stats.isStale,
         ageHours: Math.round(ageHours * 10) / 10,
         ageMinutes: Math.round(ageMinutes),
       },
       {
-        headers: { 'Cache-Control': 'public, max-age=300' },
+        headers: {
+          'Cache-Control': stats.isMarketOpen ? 'no-store' : 'public, max-age=300',
+        },
       }
     );
   } catch (error) {
-    console.error('❌ Error fetching market data:', error);
+    console.error('Error fetching market data:', error);
     return NextResponse.json(
       {
+        success: false,
+        quotes: [],
         error: 'Failed to fetch market data',
         details: error instanceof Error ? error.message : 'Unknown error',
       },

@@ -8,7 +8,7 @@ import { useCategories, useBudgets } from '@/hooks/useLocalData';
 import { motion, AnimatePresence } from 'framer-motion';
 import {
     Plus, Trash2, Layers, RotateCcw,
-    RefreshCw, Flag, CheckCircle2, ChevronRight, X,
+    RefreshCw, Flag, CheckCircle2, ChevronRight, X, Sparkles,
 } from 'lucide-react';
 import { BudgetCategoryLimit, EnvelopeConfig } from '@/lib/db-types';
 
@@ -144,6 +144,26 @@ export default function CreateBudgetPage() {
                 <NativeHeader title="New Budget" backUrl="/budgets" />
 
                 <div className="space-y-6">
+
+                    {/* ── Smart Engine Shortcut ─────────────────────────────── */}
+                    <button
+                        type="button"
+                        onClick={() => router.push('/budgets/smart')}
+                        className="w-full text-left p-4 rounded-2xl bg-gradient-to-r from-blue-600/20 via-indigo-600/15 to-purple-600/20 border border-purple-500/30 hover:border-purple-400/50 transition-all active:scale-[0.99] flex items-center justify-between gap-3"
+                    >
+                        <div className="flex items-start gap-3">
+                            <div className="w-10 h-10 rounded-xl bg-purple-500/20 flex items-center justify-center shrink-0 text-purple-300">
+                                <Sparkles className="w-5 h-5" />
+                            </div>
+                            <div>
+                                <p className="text-sm font-bold text-white">Try Smart Budget Engine</p>
+                                <p className="text-xs text-gray-300/80 mt-0.5">
+                                    Multi-income (salary + freelance), dynamic ranges &amp; bi-monthly / quarterly sinking funds.
+                                </p>
+                            </div>
+                        </div>
+                        <ChevronRight className="w-4 h-4 text-purple-300 shrink-0" />
+                    </button>
 
                     {/* ── Section 1: Details ─────────────────────────────────── */}
                     <div>

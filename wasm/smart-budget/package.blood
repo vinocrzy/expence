@@ -1,0 +1,6 @@
+Package {
+    name: "smart_budget"
+    ffi: Ffi {
+        symbols: ["sb_*"]
+    }
+}

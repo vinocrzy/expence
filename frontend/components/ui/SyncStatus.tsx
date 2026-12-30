@@ -43,10 +43,12 @@ const SyncStatusIndicator = () => {
         <>
             <button 
                 onClick={() => setIsOpen(true)}
-                className={`flex items-center gap-2 px-3 py-1.5 rounded-full transition-all hover:bg-gray-800 ${config.bg} ${config.color} border border-transparent hover:border-gray-700`}
+                title={config.text}
+                aria-label={`Sync status: ${config.text}`}
+                className={`flex items-center gap-1.5 px-2 xl:px-3 py-1.5 rounded-full transition-all hover:bg-gray-800 ${config.bg} ${config.color} border border-transparent hover:border-gray-700 whitespace-nowrap shrink-0`}
             >
-                <Icon className={`w-4 h-4 ${config.animate ? 'animate-spin' : ''}`} />
-                <span className="text-xs font-bold hidden sm:inline">{config.text}</span>
+                <Icon className={`w-4 h-4 shrink-0 ${config.animate ? 'animate-spin' : ''}`} />
+                <span className="text-xs font-bold hidden xl:inline">{config.text}</span>
             </button>
 
             {mounted && createPortal(

@@ -2,10 +2,10 @@
 
 import { useState } from 'react';
 import { Sparkles, Loader2, ArrowRight } from 'lucide-react';
-import { parseTransactionWithGemini } from '../app/actions/gemini-transaction';
+import { parseTransactionWithGemini, type ParseResult } from '../app/actions/gemini-transaction';
 
 interface SmartTransactionInputProps {
-  onParsed: (data: any) => void;
+  onParsed: (data: ParseResult) => void;
   categories: string[];
   accounts: string[];
 }
@@ -55,7 +55,7 @@ export default function SmartTransactionInput({ onParsed, categories, accounts }
           value={input}
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={handleKeyDown}
-          placeholder="e.g. Spent 450 at Zepto on milk, eggs, and bread..."
+          placeholder="e.g. Spent 450 at Zepto on 1L milk, 12 eggs, and 1kg onion..."
           className="w-full bg-black/40 border border-white/10 rounded-xl p-3 text-sm text-white placeholder-gray-500 focus:outline-none focus:ring-2 focus:ring-purple-500/50 resize-none h-20"
         />
         

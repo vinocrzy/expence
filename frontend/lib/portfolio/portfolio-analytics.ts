@@ -1,13 +1,12 @@
 /**
  * Portfolio Analytics Engine
- * 
+ *
  * Pure functions for calculating advanced portfolio metrics:
- * - Daily P&L (using OPEN vs CLOSE snapshots)
- * - Top gainers/losers
+ * - Daily P&L (uses real previousClose-based holding.dayPnL, adjusted for intraday trades)
+ * - Top gainers / losers (overall & today)
  * - Diversification analysis
  * - Concentration risk
- * 
- * Designed for integration with existing Insights engine
+ * - Portfolio risk score & insights
  */
 
 import type {
@@ -22,71 +21,65 @@ import type {
   MarketQuote,
 } from './types';
 
-/**
- * Round to 2 decimal places
- */
 function roundToTwo(num: number): number {
-  return Math.round(num * 100) / 100;
+  if (!Number.isFinite(num)) return 0;
+  return Math.round((num + Number.EPSILON) * 100) / 100;
 }
 
 /**
- * Calculate today's P&L using OPEN and CLOSE/current prices
- * 
- * @param holdings - Current holdings
- * @param openQuotes - Today's OPEN prices
- * @param currentQuotes - Current/CLOSE prices
- * @returns { todayPnL, todayPnLPercent }
+ * Calculate today's P&L.
+ * Prefers pre-computed FIFO holding Day's P&L (vs previous close, adjusted for intraday trades).
+ * Falls back to quote.previousClose -> openSnapshot -> 0.
  */
 function calculateTodayPnL(
   holdings: Holding[],
-  openQuotes: Record<string, MarketSnapshot>,
-  currentQuotes: Record<string, MarketQuote>
+  openQuotes: Record<string, MarketSnapshot> = {},
+  currentQuotes: Record<string, MarketQuote> = {}
 ): { todayPnL: number; todayPnLPercent: number } {
   if (holdings.length === 0) {
     return { todayPnL: 0, todayPnLPercent: 0 };
   }
 
-  let totalOpenValue = 0;
-  let totalCurrentValue = 0;
+  let totalDayPnL = 0;
+  let totalBaseValue = 0;
+  let usedAny = false;
 
   for (const holding of holdings) {
     const key = `${holding.exchange}_${holding.symbol}`;
-    
-    // Get today's opening price
-    const openQuote = openQuotes[key];
-    const openPrice = openQuote?.price ?? holding.currentPrice; // Fallback to current
-    
-    // Get current price
-    const currentQuote = currentQuotes[key];
-    const currentPrice = currentQuote?.price ?? holding.currentPrice;
-    
-    totalOpenValue += openPrice * holding.totalUnits;
-    totalCurrentValue += currentPrice * holding.totalUnits;
+    const quote = currentQuotes[key];
+    const openSnap = openQuotes[key];
+
+    if (holding.previousClose !== null && holding.previousClose > 0 && holding.hasLivePrice) {
+      totalDayPnL += holding.dayPnL;
+      totalBaseValue += holding.previousClose * holding.totalUnits;
+      usedAny = true;
+    } else if (quote?.previousClose && quote.previousClose > 0 && quote.price > 0) {
+      totalDayPnL += (quote.price - quote.previousClose) * holding.totalUnits;
+      totalBaseValue += quote.previousClose * holding.totalUnits;
+      usedAny = true;
+    } else if (openSnap?.price && openSnap.price > 0) {
+      const curr = quote?.price ?? holding.currentPrice;
+      totalDayPnL += (curr - openSnap.price) * holding.totalUnits;
+      totalBaseValue += openSnap.price * holding.totalUnits;
+      usedAny = true;
+    }
   }
 
-  const todayPnL = totalCurrentValue - totalOpenValue;
-  const todayPnLPercent = totalOpenValue > 0 
-    ? (todayPnL / totalOpenValue) * 100 
-    : 0;
+  if (!usedAny) {
+    return { todayPnL: 0, todayPnLPercent: 0 };
+  }
+
+  const todayPnLPercent = totalBaseValue > 0 ? (totalDayPnL / totalBaseValue) * 100 : 0;
 
   return {
-    todayPnL: roundToTwo(todayPnL),
+    todayPnL: roundToTwo(totalDayPnL),
     todayPnLPercent: roundToTwo(todayPnLPercent),
   };
 }
 
-/**
- * Find top gainer from holdings
- */
 function findTopGainer(holdings: Holding[]): HoldingPerformance | null {
   if (holdings.length === 0) return null;
-
-  const sorted = [...holdings].sort(
-    (a, b) => b.unrealisedPnLPercent - a.unrealisedPnLPercent
-  );
-
-  const top = sorted[0];
-
+  const top = [...holdings].sort((a, b) => b.unrealisedPnLPercent - a.unrealisedPnLPercent)[0];
   return {
     symbol: top.symbol,
     exchange: top.exchange,
@@ -96,18 +89,9 @@ function findTopGainer(holdings: Holding[]): HoldingPerformance | null {
   };
 }
 
-/**
- * Find top loser from holdings
- */
 function findTopLoser(holdings: Holding[]): HoldingPerformance | null {
   if (holdings.length === 0) return null;
-
-  const sorted = [...holdings].sort(
-    (a, b) => a.unrealisedPnLPercent - b.unrealisedPnLPercent
-  );
-
-  const bottom = sorted[0];
-
+  const bottom = [...holdings].sort((a, b) => a.unrealisedPnLPercent - b.unrealisedPnLPercent)[0];
   return {
     symbol: bottom.symbol,
     exchange: bottom.exchange,
@@ -117,10 +101,32 @@ function findTopLoser(holdings: Holding[]): HoldingPerformance | null {
   };
 }
 
-/**
- * Calculate diversification metrics
- * (percentage of portfolio value per stock)
- */
+function findDayTopGainer(holdings: Holding[]): HoldingPerformance | null {
+  const withDay = holdings.filter((h) => h.dayChangePercent !== null);
+  if (withDay.length === 0) return null;
+  const top = [...withDay].sort((a, b) => (b.dayChangePercent ?? 0) - (a.dayChangePercent ?? 0))[0];
+  return {
+    symbol: top.symbol,
+    exchange: top.exchange,
+    pnl: roundToTwo(top.dayPnL),
+    pnlPercent: roundToTwo(top.dayChangePercent ?? 0),
+    currentValue: roundToTwo(top.currentValue),
+  };
+}
+
+function findDayTopLoser(holdings: Holding[]): HoldingPerformance | null {
+  const withDay = holdings.filter((h) => h.dayChangePercent !== null);
+  if (withDay.length === 0) return null;
+  const bottom = [...withDay].sort((a, b) => (a.dayChangePercent ?? 0) - (b.dayChangePercent ?? 0))[0];
+  return {
+    symbol: bottom.symbol,
+    exchange: bottom.exchange,
+    pnl: roundToTwo(bottom.dayPnL),
+    pnlPercent: roundToTwo(bottom.dayChangePercent ?? 0),
+    currentValue: roundToTwo(bottom.currentValue),
+  };
+}
+
 function calculateDiversification(
   holdings: Holding[],
   totalPortfolioValue: number
@@ -129,25 +135,21 @@ function calculateDiversification(
     return [];
   }
 
-  return holdings.map(holding => ({
-    symbol: holding.symbol,
-    exchange: holding.exchange,
-    value: roundToTwo(holding.currentValue),
-    percentage: roundToTwo((holding.currentValue / totalPortfolioValue) * 100),
-  })).sort((a, b) => b.percentage - a.percentage); // Sort by percentage desc
+  return holdings
+    .map((holding) => ({
+      symbol: holding.symbol,
+      exchange: holding.exchange,
+      value: roundToTwo(holding.currentValue),
+      percentage: roundToTwo((holding.currentValue / totalPortfolioValue) * 100),
+    }))
+    .sort((a, b) => b.percentage - a.percentage);
 }
 
-/**
- * Detect concentration risk
- * (warning if any single stock > 40% of portfolio)
- */
 function detectConcentrationRisk(
   diversification: DiversificationMetric[]
 ): ConcentrationRisk | null {
-  const threshold = 40; // 40% concentration threshold
-
-  const risky = diversification.find(d => d.percentage > threshold);
-
+  const threshold = 40;
+  const risky = diversification.find((d) => d.percentage > threshold);
   if (!risky) return null;
 
   return {
@@ -160,116 +162,88 @@ function detectConcentrationRisk(
 }
 
 /**
- * Main function: Calculate portfolio analytics
- * 
- * PURE FUNCTION - No side effects
- * 
- * @param input - Holdings, snapshots, and summary
- * @returns Portfolio analytics
+ * Main function: Calculate portfolio analytics using real snapshot/previous-close Day's P&L.
  */
 export function calculatePortfolioAnalytics(
   input: AnalyticsCalculationInput
 ): PortfolioAnalytics {
-  const {
-    holdings,
-    todayOpenQuotes,
-    todayCloseQuotes,
-    portfolioSummary,
-  } = input;
+  const { holdings, todayOpenQuotes, todayCloseQuotes, portfolioSummary } = input;
 
-  // Calculate today's P&L
-  const { todayPnL, todayPnLPercent } = calculateTodayPnL(
-    holdings,
-    todayOpenQuotes,
-    todayCloseQuotes
-  );
+  // Prefer summary's intraday-adjusted FIFO Day's P&L when available
+  const computed = calculateTodayPnL(holdings, todayOpenQuotes, todayCloseQuotes);
+  const todayPnL =
+    portfolioSummary.totalDayPnL !== 0 || holdings.some((h) => h.previousClose !== null)
+      ? roundToTwo(portfolioSummary.totalDayPnL)
+      : computed.todayPnL;
+  const todayPnLPercent =
+    portfolioSummary.totalDayPnLPercent !== 0 || holdings.some((h) => h.previousClose !== null)
+      ? roundToTwo(portfolioSummary.totalDayPnLPercent)
+      : computed.todayPnLPercent;
 
-  // Find top performers
-  const topGainer = findTopGainer(holdings);
-  const topLoser = findTopLoser(holdings);
-
-  // Calculate diversification
-  const diversification = calculateDiversification(
-    holdings,
-    portfolioSummary.totalCurrentValue
-  );
-
-  // Detect concentration risk
-  const concentrationRisk = detectConcentrationRisk(diversification);
+  const diversification = calculateDiversification(holdings, portfolioSummary.totalCurrentValue);
 
   return {
     todayPnL,
     todayPnLPercent,
-    topGainer,
-    topLoser,
+    topGainer: findTopGainer(holdings),
+    topLoser: findTopLoser(holdings),
+    dayTopGainer: findDayTopGainer(holdings),
+    dayTopLoser: findDayTopLoser(holdings),
     diversification,
-    concentrationRisk,
+    concentrationRisk: detectConcentrationRisk(diversification),
     calculatedAt: new Date().toISOString(),
   };
 }
 
 /**
- * Calculate analytics without today's snapshots (degraded mode)
- * Uses only current prices
+ * Calculate portfolio analytics from holdings & summary (uses holding.previousClose / summary.totalDayPnL).
  */
 export function calculatePortfolioAnalyticsSimple(
   holdings: Holding[],
   portfolioSummary: PortfolioSummary
 ): PortfolioAnalytics {
-  const topGainer = findTopGainer(holdings);
-  const topLoser = findTopLoser(holdings);
-  const diversification = calculateDiversification(
-    holdings,
-    portfolioSummary.totalCurrentValue
-  );
-  const concentrationRisk = detectConcentrationRisk(diversification);
+  const diversification = calculateDiversification(holdings, portfolioSummary.totalCurrentValue);
 
   return {
-    todayPnL: 0, // Not available without snapshots
-    todayPnLPercent: 0,
-    topGainer,
-    topLoser,
+    todayPnL: roundToTwo(portfolioSummary.totalDayPnL ?? 0),
+    todayPnLPercent: roundToTwo(portfolioSummary.totalDayPnLPercent ?? 0),
+    topGainer: findTopGainer(holdings),
+    topLoser: findTopLoser(holdings),
+    dayTopGainer: findDayTopGainer(holdings),
+    dayTopLoser: findDayTopLoser(holdings),
     diversification,
-    concentrationRisk,
+    concentrationRisk: detectConcentrationRisk(diversification),
     calculatedAt: new Date().toISOString(),
   };
 }
 
 /**
  * Get portfolio risk score (0-100)
- * 
- * Factors:
- * - Concentration (high concentration = higher risk)
- * - Volatility (large P&L swings = higher risk)
- * - Diversification (more stocks = lower risk)
  */
 export function calculateRiskScore(
   holdings: Holding[],
-  diversification: DiversificationMetric[],
+  _diversification: DiversificationMetric[],
   concentrationRisk: ConcentrationRisk | null
 ): number {
+  if (holdings.length === 0) return 0;
+
   let riskScore = 0;
 
-  // Base risk from lack of diversification
   if (holdings.length === 1) {
-    riskScore += 50; // Very risky
+    riskScore += 50;
   } else if (holdings.length === 2) {
     riskScore += 30;
   } else if (holdings.length <= 5) {
     riskScore += 15;
   }
 
-  // Concentration risk
   if (concentrationRisk) {
     const excessConcentration = concentrationRisk.percentage - 40;
-    riskScore += Math.min(excessConcentration, 30); // Cap at 30 points
+    riskScore += Math.min(Math.max(0, excessConcentration), 30);
   }
 
-  // Volatility risk (based on P&L percentages)
-  const avgPnLPercent = holdings.reduce(
-    (sum, h) => sum + Math.abs(h.unrealisedPnLPercent),
-    0
-  ) / holdings.length;
+  const avgPnLPercent =
+    holdings.reduce((sum, h) => sum + Math.abs(h.unrealisedPnLPercent), 0) / holdings.length;
 
   if (avgPnLPercent > 50) {
     riskScore += 20;
@@ -292,14 +266,11 @@ export function getPerformanceRating(
   return 'Excellent';
 }
 
-/**
- * Generate portfolio insights (text summaries for Insights engine)
- */
 export interface PortfolioInsight {
   type: 'success' | 'warning' | 'info' | 'error';
   title: string;
   message: string;
-  priority: number; // 1-10, higher = more important
+  priority: number;
 }
 
 export function generatePortfolioInsights(
@@ -308,7 +279,15 @@ export function generatePortfolioInsights(
 ): PortfolioInsight[] {
   const insights: PortfolioInsight[] = [];
 
-  // Concentration risk warning
+  if (summary.missingPriceCount > 0) {
+    insights.push({
+      type: 'warning',
+      title: 'Missing Live Quotes',
+      message: `${summary.missingPriceCount} holding${summary.missingPriceCount === 1 ? '' : 's'} using buy price fallback. Tap Sync Prices to fetch latest market rates.`,
+      priority: 10,
+    });
+  }
+
   if (analytics.concentrationRisk) {
     insights.push({
       type: 'warning',
@@ -318,7 +297,6 @@ export function generatePortfolioInsights(
     });
   }
 
-  // Top gainer
   if (analytics.topGainer && analytics.topGainer.pnlPercent > 10) {
     insights.push({
       type: 'success',
@@ -328,7 +306,6 @@ export function generatePortfolioInsights(
     });
   }
 
-  // Top loser
   if (analytics.topLoser && analytics.topLoser.pnlPercent < -10) {
     insights.push({
       type: 'warning',
@@ -338,7 +315,6 @@ export function generatePortfolioInsights(
     });
   }
 
-  // Overall portfolio performance
   const rating = getPerformanceRating(summary.totalUnrealisedPnLPercent);
   if (rating === 'Excellent') {
     insights.push({
@@ -356,8 +332,7 @@ export function generatePortfolioInsights(
     });
   }
 
-  // Low diversification
-  if (summary.totalHoldings < 3) {
+  if (summary.totalHoldings > 0 && summary.totalHoldings < 3) {
     insights.push({
       type: 'info',
       title: 'Limited Diversification',
@@ -366,7 +341,6 @@ export function generatePortfolioInsights(
     });
   }
 
-  // Today's performance
   if (Math.abs(analytics.todayPnLPercent) > 5) {
     const direction = analytics.todayPnLPercent > 0 ? 'up' : 'down';
     insights.push({
@@ -377,19 +351,14 @@ export function generatePortfolioInsights(
     });
   }
 
-  // Sort by priority (descending)
   return insights.sort((a, b) => b.priority - a.priority);
 }
 
-/**
- * Calculate sector concentration (if sector data available)
- * This is a placeholder - requires sector mapping data
- */
 export function calculateSectorConcentration(
   holdings: Holding[],
-  sectorMap?: Record<string, string> // symbol -> sector
+  sectorMap?: Record<string, string>
 ): Record<string, number> {
-  if (!sectorMap) return {};
+  if (!sectorMap || holdings.length === 0) return {};
 
   const sectorValues: Record<string, number> = {};
   let totalValue = 0;
@@ -400,7 +369,8 @@ export function calculateSectorConcentration(
     totalValue += holding.currentValue;
   }
 
-  // Convert to percentages
+  if (totalValue <= 0) return {};
+
   const sectorPercentages: Record<string, number> = {};
   for (const [sector, value] of Object.entries(sectorValues)) {
     sectorPercentages[sector] = roundToTwo((value / totalValue) * 100);
@@ -409,9 +379,6 @@ export function calculateSectorConcentration(
   return sectorPercentages;
 }
 
-/**
- * Export utility functions for testing
- */
 export const utils = {
   calculateTodayPnL,
   findTopGainer,

@@ -1,6 +1,6 @@
-﻿'use client';
+'use client';
 
-import { useState, useEffect, useRef, useCallback } from 'react';
+import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import {
   X,
   TrendingUp,
@@ -9,9 +9,15 @@ import {
   CheckCircle2,
   ChevronDown,
   Loader2,
+  Gift,
+  Scissors,
+  Coins,
+  PlusCircle,
+  Receipt,
 } from 'lucide-react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { addStockTransaction } from '../lib/portfolio/repository';
+import { calculateIndianDeliveryCharges } from '../lib/portfolio/charges';
 import type { TransactionType, Exchange } from '../lib/portfolio/types';
 import { getHouseholdId } from '../lib/localdb-services';
 
@@ -23,6 +29,7 @@ interface Account {
 
 interface HoldingLike {
   symbol: string;
+  exchange?: Exchange;
   name?: string;
   totalUnits: number;
   type?: 'STOCK' | 'ETF';
@@ -40,8 +47,9 @@ interface StockTransactionModalProps {
 interface StockData {
   symbol: string;
   name: string;
-  exchange: string;
+  exchange: Exchange;
   type?: 'STOCK' | 'ETF';
+  price?: number;
 }
 
 const FALLBACK_STOCKS: StockData[] = [
@@ -64,6 +72,18 @@ const FALLBACK_STOCKS: StockData[] = [
   { symbol: 'GOLDBEES', name: 'Nippon India ETF Gold BeES', exchange: 'NSE', type: 'ETF' },
 ];
 
+const TYPE_META: Record<
+  TransactionType,
+  { label: string; short: string; icon: typeof TrendingUp; accent: string }
+> = {
+  BUY: { label: 'Buy Stock', short: 'Buy', icon: TrendingUp, accent: 'emerald' },
+  SELL: { label: 'Sell Stock', short: 'Sell', icon: TrendingDown, accent: 'rose' },
+  BONUS: { label: 'Bonus Shares', short: 'Bonus', icon: Gift, accent: 'purple' },
+  SPLIT: { label: 'Stock Split', short: 'Split', icon: Scissors, accent: 'cyan' },
+  DIVIDEND: { label: 'Dividend', short: 'Div', icon: Coins, accent: 'amber' },
+  RIGHTS: { label: 'Rights Issue', short: 'Rights', icon: PlusCircle, accent: 'blue' },
+};
+
 function HighlightMatch({ text, query }: { text: string; query: string }) {
   if (!query) return <>{text}</>;
   const idx = text.toLowerCase().indexOf(query.toLowerCase());
@@ -71,7 +91,9 @@ function HighlightMatch({ text, query }: { text: string; query: string }) {
   return (
     <>
       {text.slice(0, idx)}
-      <mark className="bg-blue-500/30 text-white rounded px-0.5">{text.slice(idx, idx + query.length)}</mark>
+      <mark className="bg-blue-500/30 text-white rounded px-0.5">
+        {text.slice(idx, idx + query.length)}
+      </mark>
       {text.slice(idx + query.length)}
     </>
   );
@@ -86,6 +108,7 @@ export default function StockTransactionModal({
   holdings = [],
 }: StockTransactionModalProps) {
   const [type, setType] = useState<TransactionType>(initialType);
+  const [exchange, setExchange] = useState<Exchange>('NSE');
 
   const [selectedStock, setSelectedStock] = useState<StockData | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
@@ -100,6 +123,15 @@ export default function StockTransactionModal({
 
   const [quantity, setQuantity] = useState('');
   const [price, setPrice] = useState('');
+  const [autoCharges, setAutoCharges] = useState(true);
+  const [manualCharges, setManualCharges] = useState('');
+  const [showChargeDetails, setShowChargeDetails] = useState(false);
+
+  // Corporate action fields
+  const [ratioNumerator, setRatioNumerator] = useState('1');
+  const [ratioDenominator, setRatioDenominator] = useState('1');
+  const [dividendAmount, setDividendAmount] = useState('');
+
   const [date, setDate] = useState(new Date().toISOString().split('T')[0]);
   const [accountId, setAccountId] = useState('');
   const [notes, setNotes] = useState('');
@@ -118,8 +150,20 @@ export default function StockTransactionModal({
         const data = await response.json();
         if (data.quotes && typeof data.quotes === 'object') {
           const symbols: StockData[] = Object.values(data.quotes).map((q: unknown) => {
-            const quote = q as { symbol: string; name: string; exchange: string; type: string };
-            return { symbol: quote.symbol, name: quote.name, exchange: quote.exchange, type: (quote.type ?? 'STOCK') as 'STOCK' | 'ETF' };
+            const quote = q as {
+              symbol: string;
+              name?: string;
+              exchange?: Exchange;
+              type?: 'STOCK' | 'ETF';
+              price?: number;
+            };
+            return {
+              symbol: quote.symbol,
+              name: quote.name ?? quote.symbol,
+              exchange: quote.exchange === 'BSE' ? 'BSE' : 'NSE',
+              type: (quote.type ?? 'STOCK') as 'STOCK' | 'ETF',
+              price: quote.price,
+            };
           });
           if (symbols.length > 0) setAvailableStocks(symbols);
         }
@@ -141,6 +185,7 @@ export default function StockTransactionModal({
   useEffect(() => {
     if (isOpen) {
       setType(initialType);
+      setExchange('NSE');
       setSelectedStock(null);
       setSearchQuery('');
       setDropdownOpen(false);
@@ -148,6 +193,12 @@ export default function StockTransactionModal({
       setCustomSymbol('');
       setQuantity('');
       setPrice('');
+      setAutoCharges(true);
+      setManualCharges('');
+      setShowChargeDetails(false);
+      setRatioNumerator(initialType === 'SPLIT' ? '2' : '1');
+      setRatioDenominator('1');
+      setDividendAmount('');
       setDate(new Date().toISOString().split('T')[0]);
       setNotes('');
       setError('');
@@ -166,46 +217,98 @@ export default function StockTransactionModal({
     return () => document.removeEventListener('mousedown', handler);
   }, []);
 
-  // For SELL: only show symbols the user currently holds (with units > 0),
-  // enriched with name/type from the loaded availableStocks list
-  const sellableStocks = holdings
+  const requiresHeldSymbol =
+    type === 'SELL' || type === 'BONUS' || type === 'SPLIT' || type === 'DIVIDEND';
+
+  const heldStocks: Array<StockData & { totalUnits: number }> = holdings
     .filter((h) => h.totalUnits > 0)
     .map((h) => {
-      const match = availableStocks.find((s) => s.symbol === h.symbol);
+      const hExch: Exchange = h.exchange === 'BSE' ? 'BSE' : 'NSE';
+      const match = availableStocks.find(
+        (s) => s.symbol === h.symbol && s.exchange === hExch
+      ) ?? availableStocks.find((s) => s.symbol === h.symbol);
       return {
         symbol: h.symbol,
         name: h.name ?? match?.name ?? h.symbol,
-        exchange: 'NSE',
+        exchange: hExch,
         type: (h.type ?? match?.type ?? 'STOCK') as 'STOCK' | 'ETF',
+        price: match?.price,
         totalUnits: h.totalUnits,
       };
     });
 
-  const sourceStocks = type === 'SELL' ? sellableStocks : availableStocks;
+  const sourceStocks = requiresHeldSymbol ? heldStocks : availableStocks;
 
   const filteredStocks = sourceStocks
     .filter((s) => {
-      if (type === 'BUY' && symbolType !== 'all' && s.type !== symbolType) return false;
+      if (!requiresHeldSymbol && symbolType !== 'all' && s.type !== symbolType) return false;
       const q = searchQuery.toLowerCase();
       return s.symbol.toLowerCase().includes(q) || s.name.toLowerCase().includes(q);
     })
-    .slice(0, type === 'SELL' ? 50 : 40);
+    .slice(0, requiresHeldSymbol ? 50 : 40);
 
-  const displayedDropdown = searchQuery ? filteredStocks : (type === 'SELL' ? filteredStocks : filteredStocks.slice(0, 10));
+  const displayedDropdown = searchQuery
+    ? filteredStocks
+    : requiresHeldSymbol
+      ? filteredStocks
+      : filteredStocks.slice(0, 10);
+
+  const selectedHolding = selectedStock
+    ? heldStocks.find(
+        (h) => h.symbol === selectedStock.symbol && h.exchange === selectedStock.exchange
+      ) ?? heldStocks.find((h) => h.symbol === selectedStock.symbol)
+    : undefined;
+
+  const qtyNum = parseFloat(quantity) || 0;
+  const priceNum = parseFloat(price) || 0;
+  const isTrade = type === 'BUY' || type === 'SELL' || type === 'RIGHTS';
+  const isCorpRatio = type === 'BONUS' || type === 'SPLIT';
+
+  const estimatedBreakdown = useMemo(() => {
+    if (!isTrade || qtyNum <= 0 || priceNum <= 0) return null;
+    return calculateIndianDeliveryCharges(type, exchange, qtyNum, priceNum, {
+      isEtf: selectedStock?.type === 'ETF',
+    });
+  }, [isTrade, type, exchange, qtyNum, priceNum, selectedStock]);
+
+  const effectiveCharges = useMemo(() => {
+    if (type === 'DIVIDEND') return Math.max(0, parseFloat(manualCharges) || 0);
+    if (!isTrade) return 0;
+    if (autoCharges) return estimatedBreakdown?.total ?? 0;
+    return Math.max(0, parseFloat(manualCharges) || 0);
+  }, [type, isTrade, autoCharges, estimatedBreakdown, manualCharges]);
+
+  const turnover = qtyNum * priceNum;
+  const netCashImpact =
+    type === 'SELL' ? Math.max(0, turnover - effectiveCharges) : turnover + effectiveCharges;
 
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLInputElement>) => {
       if (!dropdownOpen) {
-        if (e.key === 'ArrowDown' || e.key === 'Enter') { setDropdownOpen(true); setActiveIndex(0); }
+        if (e.key === 'ArrowDown' || e.key === 'Enter') {
+          setDropdownOpen(true);
+          setActiveIndex(0);
+        }
         return;
       }
-      if (e.key === 'ArrowDown') { e.preventDefault(); setActiveIndex((i) => Math.min(i + 1, displayedDropdown.length - 1)); }
-      else if (e.key === 'ArrowUp') { e.preventDefault(); setActiveIndex((i) => Math.max(i - 1, 0)); }
-      else if (e.key === 'Enter') {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        setActiveIndex((i) => Math.min(i + 1, displayedDropdown.length - 1));
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        setActiveIndex((i) => Math.max(i - 1, 0));
+      } else if (e.key === 'Enter') {
         e.preventDefault();
         const item = displayedDropdown[activeIndex];
-        if (item) { setSelectedStock(item); setDropdownOpen(false); setSearchQuery(''); }
-      } else if (e.key === 'Escape') { setDropdownOpen(false); }
+        if (item) {
+          setSelectedStock(item);
+          setExchange(item.exchange);
+          setDropdownOpen(false);
+          setSearchQuery('');
+        }
+      } else if (e.key === 'Escape') {
+        setDropdownOpen(false);
+      }
     },
     [dropdownOpen, displayedDropdown, activeIndex]
   );
@@ -215,15 +318,76 @@ export default function StockTransactionModal({
     setError('');
     setLoading(true);
     try {
-      const finalSymbol = customMode ? customSymbol.trim().toUpperCase() : selectedStock?.symbol;
+      const finalSymbol = customMode
+        ? customSymbol.trim().toUpperCase()
+        : selectedStock?.symbol;
       if (!finalSymbol) throw new Error('Please select or enter a stock symbol');
       if (linkToAccount && !accountId) throw new Error('Please select an account');
-      const qty = parseFloat(quantity);
-      const priceValue = parseFloat(price);
-      if (isNaN(qty) || qty <= 0) throw new Error('Please enter a valid quantity');
-      if (isNaN(priceValue) || priceValue <= 0) throw new Error('Please enter a valid price');
+
       const householdId = await getHouseholdId();
-      await addStockTransaction({ type, symbol: finalSymbol, exchange: 'NSE' as Exchange, quantity: qty, price: priceValue, date, householdId, notes: notes || undefined });
+
+      if (type === 'BONUS' || type === 'SPLIT') {
+        const num = parseFloat(ratioNumerator);
+        const den = parseFloat(ratioDenominator);
+        if (isNaN(num) || num <= 0 || isNaN(den) || den <= 0) {
+          throw new Error(`Please enter a valid ${type.toLowerCase()} ratio (e.g. 1 : 1)`);
+        }
+        await addStockTransaction({
+          type,
+          symbol: finalSymbol,
+          exchange,
+          quantity: 0,
+          price: 0,
+          ratioNumerator: num,
+          ratioDenominator: den,
+          date,
+          householdId,
+          notes: notes || `${type} ${num}:${den}`,
+        });
+      } else if (type === 'DIVIDEND') {
+        const divAmt = parseFloat(dividendAmount) || 0;
+        const perShare = parseFloat(price) || 0;
+        if (divAmt <= 0 && perShare <= 0) {
+          throw new Error('Enter dividend per share or total dividend amount');
+        }
+        await addStockTransaction({
+          type: 'DIVIDEND',
+          symbol: finalSymbol,
+          exchange,
+          quantity: selectedHolding?.totalUnits ?? 0,
+          price: perShare,
+          dividendAmount: divAmt > 0 ? divAmt : undefined,
+          charges: effectiveCharges > 0 ? effectiveCharges : undefined,
+          date,
+          householdId,
+          notes: notes || 'Dividend payout',
+        });
+      } else {
+        if (isNaN(qtyNum) || qtyNum <= 0) throw new Error('Please enter a valid quantity');
+        if (isNaN(priceNum) || priceNum < 0 || (type !== 'RIGHTS' && priceNum <= 0)) {
+          throw new Error('Please enter a valid price');
+        }
+        if (type === 'SELL' && selectedHolding && qtyNum > selectedHolding.totalUnits + 1e-6) {
+          throw new Error(
+            `Cannot sell ${qtyNum} units. Only ${selectedHolding.totalUnits} available.`
+          );
+        }
+
+        await addStockTransaction({
+          type,
+          symbol: finalSymbol,
+          exchange,
+          quantity: qtyNum,
+          price: priceNum,
+          charges: effectiveCharges,
+          chargeBreakdown: autoCharges && estimatedBreakdown ? estimatedBreakdown : undefined,
+          chargesMode: autoCharges ? 'AUTO' : 'MANUAL',
+          date,
+          householdId,
+          notes: notes || undefined,
+        });
+      }
+
       onSuccess?.();
       onClose();
     } catch (err) {
@@ -233,22 +397,19 @@ export default function StockTransactionModal({
     }
   };
 
-  // Reset selected stock if it's not in holdings when switching to SELL
   useEffect(() => {
-    if (type === 'SELL' && selectedStock) {
-      const stillHeld = sellableStocks.some((h) => h.symbol === selectedStock.symbol);
+    if (requiresHeldSymbol && selectedStock) {
+      const stillHeld = heldStocks.some((h) => h.symbol === selectedStock.symbol);
       if (!stillHeld) {
         setSelectedStock(null);
         setSearchQuery('');
       }
     }
-  // eslint-disable-next-line react-hooks/exhaustive-deps
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [type]);
 
-  const totalAmount = (parseFloat(quantity) || 0) * (parseFloat(price) || 0);
-  const symbolCount = type === 'SELL'
-    ? sellableStocks.length
-    : availableStocks.filter(s => symbolType === 'all' || s.type === symbolType).length;
+  const meta = TYPE_META[type];
+  const HeaderIcon = meta.icon;
 
   return (
     <AnimatePresence>
@@ -278,116 +439,218 @@ export default function StockTransactionModal({
             {/* Header */}
             <div className="shrink-0 border-b border-white/5 px-5 py-4 flex items-center justify-between">
               <div className="flex items-center gap-2.5">
-                <div className={`h-9 w-9 rounded-2xl flex items-center justify-center ${type === 'BUY' ? 'bg-emerald-500/15 border border-emerald-500/25' : 'bg-rose-500/15 border border-rose-500/25'}`}>
-                  {type === 'BUY' ? <TrendingUp className="h-5 w-5 text-emerald-400" /> : <TrendingDown className="h-5 w-5 text-rose-400" />}
+                <div className="h-9 w-9 rounded-2xl bg-white/8 border border-white/10 flex items-center justify-center">
+                  <HeaderIcon className="h-5 w-5 text-blue-400" />
                 </div>
-                <h2 className="text-lg font-bold text-white">{type === 'BUY' ? 'Buy Stock' : 'Sell Stock'}</h2>
+                <h2 className="text-lg font-bold text-white">{meta.label}</h2>
               </div>
-              <button onClick={onClose} className="text-zinc-400 hover:text-white p-2 hover:bg-white/8 border border-white/5 rounded-xl transition">
+              <button
+                onClick={onClose}
+                className="text-zinc-400 hover:text-white p-2 hover:bg-white/8 border border-white/5 rounded-xl transition"
+              >
                 <X className="h-5 w-5" />
               </button>
             </div>
 
             {/* Scrollable body */}
             <div className="flex-1 overflow-y-auto overflow-x-hidden overscroll-contain">
-              <form onSubmit={handleSubmit} className="p-5 space-y-5">
+              <form onSubmit={handleSubmit} className="p-5 space-y-4">
+                {/* Transaction Type Pills */}
+                <div className="grid grid-cols-3 sm:grid-cols-6 gap-1 p-1 bg-black/30 border border-white/8 rounded-2xl">
+                  {(['BUY', 'SELL', 'BONUS', 'SPLIT', 'DIVIDEND', 'RIGHTS'] as TransactionType[]).map(
+                    (t) => {
+                      const active = type === t;
+                      return (
+                        <button
+                          key={t}
+                          type="button"
+                          onClick={() => {
+                            setType(t);
+                            if (t === 'SPLIT') {
+                              setRatioNumerator('2');
+                              setRatioDenominator('1');
+                            } else if (t === 'BONUS') {
+                              setRatioNumerator('1');
+                              setRatioDenominator('1');
+                            }
+                          }}
+                          className={`py-2 rounded-xl font-semibold text-xs transition ${
+                            active
+                              ? t === 'SELL'
+                                ? 'bg-rose-500/25 border border-rose-500/35 text-rose-200'
+                                : t === 'BONUS' || t === 'SPLIT' || t === 'DIVIDEND'
+                                  ? 'bg-purple-500/25 border border-purple-500/35 text-purple-200'
+                                  : 'bg-gradient-to-br from-blue-500 to-purple-600 text-white shadow'
+                              : 'text-zinc-500 hover:text-zinc-300'
+                          }`}
+                        >
+                          {TYPE_META[t].short}
+                        </button>
+                      );
+                    }
+                  )}
+                </div>
 
-                {/* Buy / Sell Toggle */}
-                <div className="flex gap-1.5 p-1 bg-black/30 border border-white/8 rounded-2xl">
-                  <button type="button" onClick={() => setType('BUY')}
-                    className={`flex-1 py-2.5 rounded-xl font-semibold text-sm transition active:scale-[0.98] flex items-center justify-center gap-1.5 ${type === 'BUY' ? 'bg-gradient-to-br from-blue-500 to-purple-600 text-white shadow-lg' : 'text-zinc-500 hover:text-zinc-300'}`}>
-                    <TrendingUp className="h-4 w-4" />Buy
-                  </button>
-                  <button type="button" onClick={() => setType('SELL')}
-                    className={`flex-1 py-2.5 rounded-xl font-semibold text-sm transition active:scale-[0.98] flex items-center justify-center gap-1.5 ${type === 'SELL' ? 'bg-rose-500/20 border border-rose-500/30 text-rose-300' : 'text-zinc-500 hover:text-zinc-300'}`}>
-                    <TrendingDown className="h-4 w-4" />Sell
-                  </button>
+                {/* Exchange Selector */}
+                <div className="flex items-center justify-between gap-3">
+                  <label className="text-xs font-semibold text-zinc-400 uppercase tracking-wider">
+                    Exchange
+                  </label>
+                  <div className="flex gap-1.5 bg-black/30 border border-white/8 p-1 rounded-xl">
+                    {(['NSE', 'BSE'] as Exchange[]).map((ex) => (
+                      <button
+                        key={ex}
+                        type="button"
+                        onClick={() => setExchange(ex)}
+                        className={`px-3.5 py-1 rounded-lg text-xs font-bold transition ${
+                          exchange === ex
+                            ? 'bg-blue-600 text-white'
+                            : 'text-zinc-500 hover:text-zinc-300'
+                        }`}
+                      >
+                        {ex}
+                      </button>
+                    ))}
+                  </div>
                 </div>
 
                 {/* Symbol Picker */}
                 <div>
-                  <div className="flex items-center justify-between mb-2.5">
-                    <label className="text-sm font-semibold text-zinc-200">Stock / ETF Symbol *</label>
-                    {type === 'BUY' && (
-                      <button type="button" onClick={() => { setCustomMode(v => !v); setSelectedStock(null); setSearchQuery(''); setCustomSymbol(''); }}
-                        className="text-xs text-blue-400 hover:text-blue-300 transition">
+                  <div className="flex items-center justify-between mb-2">
+                    <label className="text-sm font-semibold text-zinc-200">
+                      Stock / ETF Symbol *
+                    </label>
+                    {!requiresHeldSymbol && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCustomMode((v) => !v);
+                          setSelectedStock(null);
+                          setSearchQuery('');
+                          setCustomSymbol('');
+                        }}
+                        className="text-xs text-blue-400 hover:text-blue-300 transition"
+                      >
                         {customMode ? '← Search list' : '+ Custom symbol'}
                       </button>
                     )}
                   </div>
 
                   {customMode ? (
-                    <input type="text" value={customSymbol} onChange={(e) => setCustomSymbol(e.target.value.toUpperCase())}
-                      placeholder="e.g., TATAMOTORS" autoFocus
-                      className="w-full bg-black/30 border border-white/10 rounded-2xl px-4 py-3 text-white font-mono placeholder-zinc-500 focus:outline-none focus:ring-2 focus:ring-blue-500" />
+                    <input
+                      type="text"
+                      value={customSymbol}
+                      onChange={(e) => setCustomSymbol(e.target.value.toUpperCase())}
+                      placeholder="e.g., RELIANCE"
+                      autoFocus
+                      className="w-full bg-black/30 border border-white/10 rounded-2xl px-4 py-3 text-white font-mono placeholder-zinc-500 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    />
                   ) : (
                     <>
-                      {/* Type filter — only for BUY mode */}
-                      {type === 'BUY' ? (
-                        <div className="flex items-center gap-1.5 mb-2.5">
+                      {!requiresHeldSymbol && (
+                        <div className="flex items-center gap-1.5 mb-2">
                           {(['all', 'STOCK', 'ETF'] as const).map((t) => (
-                            <button key={t} type="button" onClick={() => { setSymbolType(t); setActiveIndex(0); }}
-                              className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition ${symbolType === t ? 'bg-blue-600 text-white' : 'bg-black/30 border border-white/8 text-zinc-500 hover:text-zinc-300'}`}>
+                            <button
+                              key={t}
+                              type="button"
+                              onClick={() => {
+                                setSymbolType(t);
+                                setActiveIndex(0);
+                              }}
+                              className={`px-3 py-1 rounded-xl text-xs font-semibold transition ${
+                                symbolType === t
+                                  ? 'bg-blue-600 text-white'
+                                  : 'bg-black/30 border border-white/8 text-zinc-500 hover:text-zinc-300'
+                              }`}
+                            >
                               {t === 'all' ? 'All' : t === 'STOCK' ? 'Stocks' : 'ETFs'}
                             </button>
                           ))}
                           <span className="ml-auto text-xs text-zinc-600">
-                            {loadingStocks ? '…' : `${symbolCount} symbols`}
-                          </span>
-                        </div>
-                      ) : (
-                        <div className="flex items-center mb-2.5">
-                          <span className="text-xs text-zinc-500">
-                            {symbolCount === 0 ? 'No holdings to sell' : `${symbolCount} holding${symbolCount !== 1 ? 's' : ''} available`}
+                            {loadingStocks
+                              ? '…'
+                              : `${availableStocks.filter((s) => symbolType === 'all' || s.type === symbolType).length} symbols`}
                           </span>
                         </div>
                       )}
 
-                      {/* Selected chip */}
                       {selectedStock ? (
-                        <div className={`flex items-center gap-3 p-3 rounded-2xl ${
-                          type === 'SELL'
-                            ? 'bg-rose-500/10 border border-rose-500/25'
-                            : 'bg-emerald-500/10 border border-emerald-500/25'
-                        }`}>
-                          <CheckCircle2 className={`h-5 w-5 shrink-0 ${type === 'SELL' ? 'text-rose-400' : 'text-emerald-400'}`} />
+                        <div className="flex items-center gap-3 p-3 rounded-2xl bg-emerald-500/10 border border-emerald-500/25">
+                          <CheckCircle2 className="h-5 w-5 text-emerald-400 shrink-0" />
                           <div className="flex-1 min-w-0">
                             <div className="flex items-center gap-2 flex-wrap">
-                              <span className="text-white font-bold text-sm">{selectedStock.symbol}</span>
-                              {selectedStock.type === 'ETF' && (
-                                <span className="text-[10px] px-1.5 py-0.5 bg-purple-500/20 text-purple-300 border border-purple-500/25 rounded-md font-bold">ETF</span>
+                              <span className="text-white font-bold text-sm">
+                                {selectedStock.symbol}
+                              </span>
+                              <span className="text-[10px] px-1.5 py-0.5 bg-white/10 text-zinc-300 rounded font-semibold">
+                                {exchange}
+                              </span>
+                              {selectedHolding && (
+                                <span className="text-[10px] px-1.5 py-0.5 bg-blue-500/20 text-blue-300 rounded font-semibold">
+                                  Held: {selectedHolding.totalUnits}
+                                </span>
                               )}
-                              {type === 'SELL' && (() => {
-                                const h = sellableStocks.find(s => s.symbol === selectedStock.symbol);
-                                return h ? (
-                                  <span className="text-[10px] px-1.5 py-0.5 bg-rose-500/15 text-rose-300 border border-rose-500/20 rounded-md font-semibold">
-                                    {h.totalUnits.toLocaleString('en-IN', { maximumFractionDigits: 4 })} units
-                                  </span>
-                                ) : null;
-                              })()}
                             </div>
-                            <p className="text-xs text-zinc-400 truncate mt-0.5">{selectedStock.name}</p>
+                            <p className="text-xs text-zinc-400 truncate mt-0.5">
+                              {selectedStock.name}
+                            </p>
                           </div>
-                          <button type="button" onClick={() => { setSelectedStock(null); setSearchQuery(''); setTimeout(() => searchRef.current?.focus(), 50); }}
-                            className="p-1.5 rounded-xl hover:bg-white/8 text-zinc-400 hover:text-white transition shrink-0">
+                          {selectedStock.price && selectedStock.price > 0 && isTrade && (
+                            <button
+                              type="button"
+                              onClick={() => setPrice(selectedStock.price!.toFixed(2))}
+                              className="text-[11px] px-2 py-1 rounded-lg bg-blue-500/20 text-blue-300 border border-blue-500/30 font-mono shrink-0 hover:bg-blue-500/30"
+                            >
+                              LTP ₹{selectedStock.price.toFixed(2)}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedStock(null);
+                              setSearchQuery('');
+                              setTimeout(() => searchRef.current?.focus(), 50);
+                            }}
+                            className="p-1.5 rounded-xl hover:bg-white/8 text-zinc-400 hover:text-white transition shrink-0"
+                          >
                             <X className="h-4 w-4" />
                           </button>
                         </div>
                       ) : (
-                        /* Combobox */
                         <div className="relative" ref={dropdownRef}>
                           <div className="relative">
-                            {loadingStocks
-                              ? <Loader2 className="absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-zinc-500 animate-spin" />
-                              : <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-zinc-500" />
-                            }
-                            <input ref={searchRef} type="text" value={searchQuery}
-                              onChange={(e) => { setSearchQuery(e.target.value); setDropdownOpen(true); setActiveIndex(0); }}
+                            {loadingStocks ? (
+                              <Loader2 className="absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-zinc-500 animate-spin" />
+                            ) : (
+                              <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-zinc-500" />
+                            )}
+                            <input
+                              ref={searchRef}
+                              type="text"
+                              value={searchQuery}
+                              onChange={(e) => {
+                                setSearchQuery(e.target.value);
+                                setDropdownOpen(true);
+                                setActiveIndex(0);
+                              }}
                               onFocus={() => setDropdownOpen(true)}
                               onKeyDown={handleKeyDown}
-                              placeholder={loadingStocks ? 'Loading symbols…' : 'Search symbol or company name…'}
-                              className="w-full bg-black/30 border border-white/10 rounded-2xl pl-10 pr-9 py-3 text-white placeholder-zinc-500 focus:outline-none focus:ring-2 focus:ring-blue-500" />
-                            <ChevronDown className={`absolute right-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-zinc-500 transition ${dropdownOpen ? 'rotate-180' : ''}`} />
+                              placeholder={
+                                requiresHeldSymbol
+                                  ? heldStocks.length === 0
+                                    ? 'No holdings available'
+                                    : 'Search your holdings…'
+                                  : loadingStocks
+                                    ? 'Loading symbols…'
+                                    : 'Search symbol or company name…'
+                              }
+                              className="w-full bg-black/30 border border-white/10 rounded-2xl pl-10 pr-9 py-3 text-white placeholder-zinc-500 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                            />
+                            <ChevronDown
+                              className={`absolute right-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-zinc-500 transition ${
+                                dropdownOpen ? 'rotate-180' : ''
+                              }`}
+                            />
                           </div>
 
                           <AnimatePresence>
@@ -397,47 +660,57 @@ export default function StockTransactionModal({
                                 initial={{ opacity: 0, y: -6, scale: 0.98 }}
                                 animate={{ opacity: 1, y: 0, scale: 1 }}
                                 exit={{ opacity: 0, y: -4, scale: 0.98 }}
-                                transition={{ duration: 0.12 }}>
+                                transition={{ duration: 0.12 }}
+                              >
                                 <div className="max-h-52 overflow-y-auto overscroll-contain">
                                   {displayedDropdown.length === 0 ? (
                                     <div className="px-4 py-6 text-center text-sm text-zinc-500">
-                                      {searchQuery ? `No results for "${searchQuery}"` : 'No symbols available'}
+                                      {searchQuery
+                                        ? `No results for "${searchQuery}"`
+                                        : 'No symbols available'}
                                     </div>
                                   ) : (
                                     displayedDropdown.map((stock, idx) => (
-                                      <button key={stock.symbol} type="button"
+                                      <button
+                                        key={`${stock.exchange}_${stock.symbol}`}
+                                        type="button"
                                         onMouseEnter={() => setActiveIndex(idx)}
-                                        onMouseDown={(e) => { e.preventDefault(); setSelectedStock(stock); setDropdownOpen(false); setSearchQuery(''); }}
-                                        className={`w-full text-left px-4 py-2.5 flex items-center gap-3 border-b border-white/4 last:border-0 transition ${idx === activeIndex ? (type === 'SELL' ? 'bg-rose-600/15' : 'bg-blue-600/20') : 'hover:bg-white/5'}`}>
+                                        onMouseDown={(e) => {
+                                          e.preventDefault();
+                                          setSelectedStock(stock);
+                                          setExchange(stock.exchange);
+                                          setDropdownOpen(false);
+                                          setSearchQuery('');
+                                        }}
+                                        className={`w-full text-left px-4 py-2.5 flex items-center gap-3 border-b border-white/5 last:border-0 transition ${
+                                          idx === activeIndex ? 'bg-blue-600/20' : 'hover:bg-white/5'
+                                        }`}
+                                      >
                                         <div className="flex-1 min-w-0">
                                           <div className="flex items-center gap-1.5 flex-wrap">
-                                            <span className="text-white font-bold text-sm leading-snug">
+                                            <span className="text-white font-bold text-sm">
                                               <HighlightMatch text={stock.symbol} query={searchQuery} />
                                             </span>
+                                            <span className="text-[9px] px-1 py-0.5 bg-white/10 text-zinc-300 rounded font-semibold">
+                                              {stock.exchange}
+                                            </span>
                                             {stock.type === 'ETF' && (
-                                              <span className="text-[9px] px-1 py-0.5 bg-purple-500/20 text-purple-300 rounded-md font-bold tracking-wide shrink-0">ETF</span>
+                                              <span className="text-[9px] px-1 py-0.5 bg-purple-500/20 text-purple-300 rounded font-bold">
+                                                ETF
+                                              </span>
                                             )}
-                                            {type === 'SELL' && (() => {
-                                              const h = sellableStocks.find(s => s.symbol === stock.symbol);
-                                              return h ? (
-                                                <span className="text-[9px] px-1.5 py-0.5 bg-rose-500/15 text-rose-300 border border-rose-500/20 rounded-md font-semibold shrink-0">
-                                                  {h.totalUnits.toLocaleString('en-IN', { maximumFractionDigits: 4 })} units
-                                                </span>
-                                              ) : null;
-                                            })()}
                                           </div>
-                                          <p className="text-xs text-zinc-400 truncate leading-snug">
+                                          <p className="text-xs text-zinc-400 truncate">
                                             <HighlightMatch text={stock.name} query={searchQuery} />
                                           </p>
                                         </div>
-                                        {idx === activeIndex && <CheckCircle2 className={`h-4 w-4 shrink-0 ${type === 'SELL' ? 'text-rose-400' : 'text-blue-400'}`} />}
+                                        {stock.price && stock.price > 0 && (
+                                          <span className="text-xs font-mono text-zinc-300 shrink-0">
+                                            ₹{stock.price.toFixed(2)}
+                                          </span>
+                                        )}
                                       </button>
                                     ))
-                                  )}
-                                  {!searchQuery && type === 'BUY' && filteredStocks.length > 10 && (
-                                    <div className="px-4 py-2 text-xs text-zinc-600 text-center border-t border-white/5">
-                                      Type to search all {filteredStocks.length} symbols
-                                    </div>
                                   )}
                                 </div>
                               </motion.div>
@@ -449,94 +722,328 @@ export default function StockTransactionModal({
                   )}
                 </div>
 
-                {/* Quantity & Price */}
-                <div className="grid grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-xs font-semibold text-zinc-400 uppercase tracking-wider mb-2">Quantity *</label>
-                    <input type="number" value={quantity} onChange={(e) => setQuantity(e.target.value)}
-                      placeholder="0" step="0.001" min="0" required
-                      className="w-full bg-black/30 border border-white/10 rounded-2xl px-4 py-3 text-white placeholder-zinc-500 focus:outline-none focus:ring-2 focus:ring-blue-500" />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-semibold text-zinc-400 uppercase tracking-wider mb-2">Price / Share *</label>
-                    <div className="relative">
-                      <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-zinc-500">₹</span>
-                      <input type="number" value={price} onChange={(e) => setPrice(e.target.value)}
-                        placeholder="0.00" step="0.01" min="0" required
-                        className="w-full bg-black/30 border border-white/10 rounded-2xl pl-8 pr-4 py-3 text-white placeholder-zinc-500 focus:outline-none focus:ring-2 focus:ring-blue-500" />
+                {/* TRADE FIELDS (BUY / SELL / RIGHTS) */}
+                {isTrade && (
+                  <>
+                    <div className="grid grid-cols-2 gap-3">
+                      <div>
+                        <div className="flex items-center justify-between mb-1.5">
+                          <label className="text-xs font-semibold text-zinc-400 uppercase tracking-wider">
+                            Quantity *
+                          </label>
+                          {type === 'SELL' && selectedHolding && (
+                            <button
+                              type="button"
+                              onClick={() => setQuantity(String(selectedHolding.totalUnits))}
+                              className="text-[10px] text-rose-400 hover:underline font-semibold"
+                            >
+                              Sell all ({selectedHolding.totalUnits})
+                            </button>
+                          )}
+                        </div>
+                        <input
+                          type="number"
+                          value={quantity}
+                          onChange={(e) => setQuantity(e.target.value)}
+                          placeholder="0"
+                          step="0.0001"
+                          min="0"
+                          required
+                          className="w-full bg-black/30 border border-white/10 rounded-2xl px-4 py-3 text-white font-mono placeholder-zinc-500 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-zinc-400 uppercase tracking-wider mb-1.5">
+                          Price / Share *
+                        </label>
+                        <div className="relative">
+                          <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-zinc-500">
+                            ₹
+                          </span>
+                          <input
+                            type="number"
+                            value={price}
+                            onChange={(e) => setPrice(e.target.value)}
+                            placeholder="0.00"
+                            step="0.01"
+                            min="0"
+                            required
+                            className="w-full bg-black/30 border border-white/10 rounded-2xl pl-8 pr-4 py-3 text-white font-mono placeholder-zinc-500 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                          />
+                        </div>
+                      </div>
                     </div>
-                  </div>
-                </div>
 
-                {/* Total */}
-                {totalAmount > 0 && (
-                  <div className="flex items-center justify-between bg-black/30 border border-white/8 rounded-2xl px-4 py-3">
-                    <span className="text-sm text-zinc-400">Total</span>
-                    <span className="text-xl font-bold text-white font-mono">
-                      ₹{totalAmount.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
-                    </span>
+                    {/* Brokerage & Indian Statutory Charges */}
+                    <div className="bg-black/25 border border-white/8 rounded-2xl p-3.5 space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <Receipt className="h-4 w-4 text-amber-400" />
+                          <span className="text-xs font-semibold text-zinc-200">
+                            Charges & Taxes
+                          </span>
+                        </div>
+                        <label className="flex items-center gap-1.5 text-[11px] text-zinc-400 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={autoCharges}
+                            onChange={(e) => setAutoCharges(e.target.checked)}
+                            className="accent-blue-500"
+                          />
+                          Auto (Indian CNC)
+                        </label>
+                      </div>
+
+                      {autoCharges ? (
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between text-sm">
+                            <button
+                              type="button"
+                              onClick={() => setShowChargeDetails((v) => !v)}
+                              className="text-xs text-blue-400 hover:text-blue-300"
+                            >
+                              {showChargeDetails ? 'Hide breakdown' : 'Show breakdown'}
+                            </button>
+                            <span className="font-mono font-semibold text-amber-300">
+                              ₹{effectiveCharges.toFixed(2)}
+                            </span>
+                          </div>
+                          {showChargeDetails && estimatedBreakdown && (
+                            <div className="grid grid-cols-2 gap-x-4 gap-y-1 pt-1.5 border-t border-white/5 text-[11px] font-mono text-zinc-400">
+                              <span>STT: ₹{estimatedBreakdown.stt.toFixed(2)}</span>
+                              <span>Stamp: ₹{estimatedBreakdown.stampDuty.toFixed(2)}</span>
+                              <span>Exch: ₹{estimatedBreakdown.exchangeTxnCharge.toFixed(2)}</span>
+                              <span>SEBI: ₹{estimatedBreakdown.sebiCharge.toFixed(2)}</span>
+                              <span>GST: ₹{estimatedBreakdown.gst.toFixed(2)}</span>
+                              <span>DP: ₹{estimatedBreakdown.dpCharge.toFixed(2)}</span>
+                            </div>
+                          )}
+                        </div>
+                      ) : (
+                        <div className="relative">
+                          <span className="absolute left-3 top-1/2 -translate-y-1/2 text-zinc-500 text-sm">
+                            ₹
+                          </span>
+                          <input
+                            type="number"
+                            value={manualCharges}
+                            onChange={(e) => setManualCharges(e.target.value)}
+                            placeholder="0.00 (match contract note)"
+                            step="0.01"
+                            min="0"
+                            className="w-full bg-black/30 border border-white/10 rounded-xl pl-7 pr-3 py-2 text-white font-mono text-sm placeholder-zinc-600 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                          />
+                        </div>
+                      )}
+                    </div>
+
+                    {turnover > 0 && (
+                      <div className="flex items-center justify-between bg-black/30 border border-white/8 rounded-2xl px-4 py-3 text-sm">
+                        <div>
+                          <p className="text-zinc-400 text-xs">
+                            {type === 'SELL' ? 'Net Proceeds' : 'Total Outflow'}
+                          </p>
+                          <p className="text-[11px] text-zinc-500 font-mono">
+                            Trade ₹{turnover.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
+                          </p>
+                        </div>
+                        <span className="text-xl font-bold text-white font-mono">
+                          ₹{netCashImpact.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
+                        </span>
+                      </div>
+                    )}
+                  </>
+                )}
+
+                {/* CORPORATE ACTION: BONUS / SPLIT */}
+                {isCorpRatio && (
+                  <div className="bg-purple-500/8 border border-purple-500/25 rounded-2xl p-4 space-y-3">
+                    <p className="text-xs text-purple-200 font-semibold">
+                      {type === 'BONUS'
+                        ? 'Bonus Ratio (Free shares : Held shares) — e.g. 1 : 1 adds 1 free share per share held'
+                        : 'Split Ratio (New shares : Old shares) — e.g. 10 : 1 turns 1 share into 10 (cost & date preserved)'}
+                    </p>
+                    <div className="flex items-center gap-3">
+                      <input
+                        type="number"
+                        value={ratioNumerator}
+                        onChange={(e) => setRatioNumerator(e.target.value)}
+                        min="1"
+                        step="1"
+                        className="flex-1 bg-black/30 border border-white/10 rounded-xl px-3 py-2.5 text-white font-mono text-center focus:outline-none focus:ring-2 focus:ring-purple-500"
+                      />
+                      <span className="text-zinc-400 font-bold">:</span>
+                      <input
+                        type="number"
+                        value={ratioDenominator}
+                        onChange={(e) => setRatioDenominator(e.target.value)}
+                        min="1"
+                        step="1"
+                        className="flex-1 bg-black/30 border border-white/10 rounded-xl px-3 py-2.5 text-white font-mono text-center focus:outline-none focus:ring-2 focus:ring-purple-500"
+                      />
+                    </div>
+                    {selectedHolding &&
+                      parseFloat(ratioNumerator) > 0 &&
+                      parseFloat(ratioDenominator) > 0 && (
+                        <p className="text-xs text-zinc-300 font-mono">
+                          Preview:{' '}
+                          {type === 'BONUS'
+                            ? `+${Math.floor(
+                                (selectedHolding.totalUnits * parseFloat(ratioNumerator)) /
+                                  parseFloat(ratioDenominator)
+                              )} bonus shares`
+                            : `${selectedHolding.totalUnits} → ${
+                                (selectedHolding.totalUnits * parseFloat(ratioNumerator)) /
+                                parseFloat(ratioDenominator)
+                              } shares`}
+                        </p>
+                      )}
+                  </div>
+                )}
+
+                {/* CORPORATE ACTION: DIVIDEND */}
+                {type === 'DIVIDEND' && (
+                  <div className="space-y-3">
+                    <div className="grid grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-xs font-semibold text-zinc-400 uppercase tracking-wider mb-1.5">
+                          Per Share (₹)
+                        </label>
+                        <input
+                          type="number"
+                          value={price}
+                          onChange={(e) => setPrice(e.target.value)}
+                          placeholder="0.00"
+                          step="0.01"
+                          min="0"
+                          className="w-full bg-black/30 border border-white/10 rounded-2xl px-4 py-3 text-white font-mono placeholder-zinc-500 focus:outline-none focus:ring-2 focus:ring-amber-500"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-zinc-400 uppercase tracking-wider mb-1.5">
+                          Or Total (₹)
+                        </label>
+                        <input
+                          type="number"
+                          value={dividendAmount}
+                          onChange={(e) => setDividendAmount(e.target.value)}
+                          placeholder="0.00"
+                          step="0.01"
+                          min="0"
+                          className="w-full bg-black/30 border border-white/10 rounded-2xl px-4 py-3 text-white font-mono placeholder-zinc-500 focus:outline-none focus:ring-2 focus:ring-amber-500"
+                        />
+                      </div>
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-zinc-400 uppercase tracking-wider mb-1.5">
+                        TDS Deducted (₹, optional)
+                      </label>
+                      <input
+                        type="number"
+                        value={manualCharges}
+                        onChange={(e) => setManualCharges(e.target.value)}
+                        placeholder="0.00"
+                        step="0.01"
+                        min="0"
+                        className="w-full bg-black/30 border border-white/10 rounded-2xl px-4 py-3 text-white font-mono placeholder-zinc-500 focus:outline-none focus:ring-2 focus:ring-amber-500"
+                      />
+                    </div>
                   </div>
                 )}
 
                 {/* Date */}
                 <div>
-                  <label className="block text-xs font-semibold text-zinc-400 uppercase tracking-wider mb-2">Transaction Date *</label>
-                  <input type="date" value={date} onChange={(e) => setDate(e.target.value)}
+                  <label className="block text-xs font-semibold text-zinc-400 uppercase tracking-wider mb-1.5">
+                    {type === 'DIVIDEND' ? 'Ex / Credit Date *' : 'Transaction Date *'}
+                  </label>
+                  <input
+                    type="date"
+                    value={date}
+                    onChange={(e) => setDate(e.target.value)}
                     className="w-full box-border bg-black/30 border border-white/10 rounded-2xl px-4 py-3 text-white focus:outline-none focus:ring-2 focus:ring-blue-500 appearance-none"
-                    style={{ colorScheme: 'dark' }} required />
+                    style={{ colorScheme: 'dark' }}
+                    required
+                  />
                 </div>
 
                 {/* Link to Account */}
-                <div className="flex items-center justify-between p-4 bg-black/25 border border-white/8 rounded-2xl">
+                <div className="flex items-center justify-between p-3.5 bg-black/25 border border-white/8 rounded-2xl">
                   <div>
                     <p className="text-sm font-medium text-zinc-200">Link to Account</p>
-                    <p className="text-xs text-zinc-500 mt-0.5">Track in expense accounts</p>
+                    <p className="text-xs text-zinc-500 mt-0.5">Reference expense account</p>
                   </div>
-                  <button type="button" onClick={() => setLinkToAccount(!linkToAccount)}
-                    className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors shrink-0 ${linkToAccount ? 'bg-blue-600' : 'bg-zinc-700'}`}>
-                    <span className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${linkToAccount ? 'translate-x-6' : 'translate-x-1'}`} />
+                  <button
+                    type="button"
+                    onClick={() => setLinkToAccount(!linkToAccount)}
+                    className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors shrink-0 ${
+                      linkToAccount ? 'bg-blue-600' : 'bg-zinc-700'
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
+                        linkToAccount ? 'translate-x-6' : 'translate-x-1'
+                      }`}
+                    />
                   </button>
                 </div>
 
                 {linkToAccount && (
-                  <div>
-                    <label className="block text-xs font-semibold text-zinc-400 uppercase tracking-wider mb-2">Account *</label>
-                    <select value={accountId} onChange={(e) => setAccountId(e.target.value)} required={linkToAccount}
-                      className="w-full bg-black/30 border border-white/10 rounded-2xl px-4 py-3 text-white focus:outline-none focus:ring-2 focus:ring-blue-500">
-                      <option value="">Select account</option>
-                      {accounts.map((account) => (
-                        <option key={account.id} value={account.id}>{account.name} ({account.currency})</option>
-                      ))}
-                    </select>
-                  </div>
+                  <select
+                    value={accountId}
+                    onChange={(e) => setAccountId(e.target.value)}
+                    required={linkToAccount}
+                    className="w-full bg-black/30 border border-white/10 rounded-2xl px-4 py-3 text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                  >
+                    <option value="">Select account</option>
+                    {accounts.map((account) => (
+                      <option key={account.id} value={account.id}>
+                        {account.name} ({account.currency})
+                      </option>
+                    ))}
+                  </select>
                 )}
 
                 {/* Notes */}
-                <div>
-                  <label className="block text-xs font-semibold text-zinc-400 uppercase tracking-wider mb-2">Notes (Optional)</label>
-                  <textarea value={notes} onChange={(e) => setNotes(e.target.value)}
-                    placeholder="Add any notes…" rows={2}
-                    className="w-full bg-black/30 border border-white/10 rounded-2xl px-4 py-3 text-white placeholder-zinc-500 focus:outline-none focus:ring-2 focus:ring-blue-500 resize-none" />
-                </div>
+                <textarea
+                  value={notes}
+                  onChange={(e) => setNotes(e.target.value)}
+                  placeholder="Optional notes (broker order ID, remark…)"
+                  rows={2}
+                  className="w-full bg-black/30 border border-white/10 rounded-2xl px-4 py-3 text-white placeholder-zinc-500 focus:outline-none focus:ring-2 focus:ring-blue-500 resize-none"
+                />
 
-                {/* Error */}
                 {error && (
                   <div className="bg-rose-500/10 border border-rose-500/30 rounded-2xl px-4 py-3 text-sm text-rose-400">
                     {error}
                   </div>
                 )}
 
-                {/* Actions */}
+                {/* Submit */}
                 <div className="flex gap-3 pt-1 pb-2">
-                  <button type="button" onClick={onClose}
-                    className="flex-1 py-3.5 bg-black/30 border border-white/10 text-zinc-300 rounded-2xl font-semibold transition active:scale-[0.98] hover:bg-white/5">
+                  <button
+                    type="button"
+                    onClick={onClose}
+                    className="flex-1 py-3.5 bg-black/30 border border-white/10 text-zinc-300 rounded-2xl font-semibold transition active:scale-[0.98] hover:bg-white/5"
+                  >
                     Cancel
                   </button>
-                  <button type="submit" disabled={loading}
-                    className={`flex-1 py-3.5 rounded-2xl font-semibold transition active:scale-[0.98] disabled:opacity-50 flex items-center justify-center gap-2 ${type === 'BUY' ? 'bg-gradient-to-br from-blue-500 to-purple-600 text-white' : 'bg-rose-500/20 border border-rose-500/30 text-rose-300'}`}>
-                    {loading ? <><Loader2 className="h-4 w-4 animate-spin" />Processing…</>
-                      : type === 'BUY' ? <><TrendingUp className="h-4 w-4" />Buy Stock</>
-                      : <><TrendingDown className="h-4 w-4" />Sell Stock</>}
+                  <button
+                    type="submit"
+                    disabled={loading}
+                    className={`flex-1 py-3.5 rounded-2xl font-semibold transition active:scale-[0.98] disabled:opacity-50 flex items-center justify-center gap-2 ${
+                      type === 'SELL'
+                        ? 'bg-rose-500/20 border border-rose-500/35 text-rose-200'
+                        : 'bg-gradient-to-br from-blue-500 to-purple-600 text-white'
+                    }`}
+                  >
+                    {loading ? (
+                      <>
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                        Saving…
+                      </>
+                    ) : (
+                      <>Save {meta.short}</>
+                    )}
                   </button>
                 </div>
               </form>
