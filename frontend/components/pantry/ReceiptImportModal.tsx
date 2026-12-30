@@ -8,12 +8,16 @@ import {
   Loader2,
   CheckCircle2,
   Receipt,
+  Cpu,
 } from 'lucide-react';
 import {
   formatPantryQuantity,
   PANTRY_CATEGORY_META,
-  parseGroceryDescription,
 } from '@/lib/pantry-parser';
+import {
+  parseReceiptTextWasm,
+  warmReceiptWasm,
+} from '@/lib/wasm/receipt-wasm';
 import { pantryService, type IngestItemInput } from '@/lib/pantry-service';
 import { getHouseholdId, transactionService } from '@/lib/localdb-services';
 import { events, EVENTS } from '@/lib/events';
@@ -45,6 +49,8 @@ export default function ReceiptImportModal({
   const [parsing, setParsing] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
+  const [wasmReady, setWasmReady] = useState(false);
+  const [parseEngine, setParseEngine] = useState<'wasm' | 'ts-fallback' | null>(null);
 
   const [items, setItems] = useState<PreviewItem[]>([]);
   const [storeName, setStoreName] = useState('');
@@ -66,15 +72,24 @@ export default function ReceiptImportModal({
     setError('');
     setItems([]);
     setRawText('');
+    setParseEngine(null);
     setStoreName('');
     setReceiptDate(new Date().toISOString().split('T')[0]);
     setTotalAmount('');
+
+    let active = true;
+    warmReceiptWasm().then(({ pantryReady, smartAddReady }) => {
+      if (active) setWasmReady(pantryReady || smartAddReady);
+    });
 
     const groceryCat = expenseCategories.find((c) =>
       /grocer|veg|kirana|provision|supermarket/i.test(c.name),
     );
     setSelectedCategoryId(groceryCat?.id || expenseCategories[0]?.id || '');
     setSelectedAccountId(paymentOptions[0]?.id || '');
+    return () => {
+      active = false;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen]);
 
@@ -90,25 +105,15 @@ export default function ReceiptImportModal({
 
     setParsing(true);
     try {
-      const offline = parseGroceryDescription(rawText);
-      if (offline.items.length > 0) {
-        setItems(
-          offline.items.map((p) => ({
-            canonicalName: p.canonicalName,
-            pantryCategory: p.pantryCategory,
-            quantity: p.quantity,
-            baseUnit: p.baseUnit,
-            rawQuantity: p.rawQuantity,
-            rawText: p.rawText,
-            price: p.price,
-            shelfLifeDays: p.shelfLifeDays,
-            confidence: p.confidence,
-            isStaple: p.isStaple,
-            selected: true,
-          })),
-        );
-        const sumPrices = offline.items.reduce((s, i) => s + (i.price || 0), 0);
-        if (sumPrices > 0) setTotalAmount(String(Math.round(sumPrices * 100) / 100));
+      const parsed = await parseReceiptTextWasm(rawText);
+      if (parsed.items.length > 0) {
+        setParseEngine(parsed.engine);
+        setItems(parsed.items.map((p) => ({ ...p, selected: true })));
+        if (parsed.storeName) setStoreName(parsed.storeName);
+        if (parsed.date) setReceiptDate(parsed.date);
+        if (parsed.totalAmount && parsed.totalAmount > 0) {
+          setTotalAmount(String(parsed.totalAmount));
+        }
         return;
       }
 
@@ -212,8 +217,9 @@ export default function ReceiptImportModal({
             <div>
               <div className="flex items-center gap-2">
                 <h2 className="text-lg font-bold text-white">Import Grocery Bill</h2>
-                <span className="px-2 py-0.5 rounded-full text-[10px] font-bold border bg-emerald-500/10 text-emerald-300 border-emerald-500/25">
-                  Offline Parser
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold border bg-emerald-500/10 text-emerald-300 border-emerald-500/25">
+                  <Cpu className="w-3 h-3" />
+                  {wasmReady ? 'Blood Wasm · Offline' : 'Local Parser · Offline'}
                 </span>
               </div>
               <p className="text-xs text-gray-400">
@@ -279,7 +285,7 @@ export default function ReceiptImportModal({
                   Extracted Items ({selectedCount}/{items.length} selected)
                 </h3>
                 <span className="text-[10px] text-gray-400">
-                  Parsed via Offline Dictionary
+                  Parsed via {parseEngine === 'wasm' ? 'Blood Wasm (pantry + smart_add)' : 'Offline Dictionary'}
                 </span>
               </div>
 

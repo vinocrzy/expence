@@ -800,6 +800,21 @@ export async function parseTransactionSmart(
 }
 
 /**
+ * Extracts a single monetary amount (in rupees) using Blood Wasm `sa_extract_amount_paise`
+ * with TS fallback. Automatically ignores grocery quantities (e.g. 2kg, 500ml) and dates.
+ */
+export function extractAmountLocal(
+  text: string,
+  wasmOverride?: SmartAddWasmExports | null,
+): number | undefined {
+  const cleaned = text.trim();
+  if (!cleaned) return undefined;
+  const wasm = wasmOverride !== undefined ? wasmOverride : loader.get();
+  const paise = extractAmountPaiseWithWasmOrTS(wasm, cleaned);
+  return paise > BigInt(0) ? fromPaiseRound2(paise) : undefined;
+}
+
+/**
  * Local Wasm-first category suggestion for a transaction description.
  * Used by TransactionModal on blur without any network call.
  */
