@@ -1,7 +1,7 @@
 'use client';
 
 import { useState, useEffect, useMemo, memo } from 'react';
-import { X, Split, Tag, PiggyBank } from 'lucide-react';
+import { X, Split, Tag, PiggyBank, ShoppingBasket } from 'lucide-react';
 import { Category, Transaction, TransactionSplit } from '../lib/db-types';
 import { categoryService, transactionService, budgetService, getHouseholdId } from '../lib/localdb-services';
 import { buildDefaultSplitDescription, createEmptySplit, normalizeSplits } from '../lib/split-utils';
@@ -9,7 +9,14 @@ import { events, EVENTS } from '../lib/events';
 import { usePiggyWithdrawalGuard } from './piggy/PiggyWithdrawalGuard';
 import SplitTransactionForm from './SplitTransactionForm';
 import SmartTransactionInput from './SmartTransactionInput';
-import { isGeminiConfigured } from '../app/actions/gemini-transaction';
+import { isGeminiConfigured, type ExtractedPantryItem, type ParseResult } from '../app/actions/gemini-transaction';
+import {
+  classifyGroceryTransaction,
+  formatPantryQuantity,
+  PANTRY_CATEGORY_META,
+  parseGroceryDescription,
+} from '../lib/pantry-parser';
+import { pantryService, type IngestItemInput } from '../lib/pantry-service';
 
 interface Account {
   id: string;
@@ -21,7 +28,7 @@ interface Account {
 interface TransactionModalProps {
   isOpen: boolean;
   onClose: () => void;
-  onSubmit?: (data: any) => Promise<void>;
+  onSubmit?: (data: any) => Promise<any>;
   onSuccess?: () => void;
   initialData?: any;
   initialType?: string;
@@ -83,25 +90,29 @@ function TransactionModal({
   const [showSmartAdd, setShowSmartAdd] = useState(false);
   const [smartAddAvailable, setSmartAddAvailable] = useState(false);
 
+  // Virtual Pantry live capture
+  const [aiPantryItems, setAiPantryItems] = useState<ExtractedPantryItem[] | null>(null);
+  const [syncToPantry, setSyncToPantry] = useState(true);
+
   useEffect(() => {
     isGeminiConfigured().then(setSmartAddAvailable);
   }, []);
 
-  const handleSmartParsed = (data: any) => {
+  const handleSmartParsed = (data: ParseResult) => {
     if (data.amount) setAmount(data.amount.toString());
     if (data.date) setDate(data.date);
     if (data.description) setDescription(data.description);
     if (data.type) setType(data.type);
 
     if (data.accountName) {
-        const acc = accounts.find(a => a.name.toLowerCase() === data.accountName.toLowerCase());
+        const acc = accounts.find(a => a.name.toLowerCase() === data.accountName!.toLowerCase());
         if (acc) setAccountId(acc.id);
     }
     
     if (data.categoryName) {
         // Try exact match first, then partial
-        const cat = categories.find(c => c.name.toLowerCase() === data.categoryName.toLowerCase()) ||
-                    categories.find(c => c.name.toLowerCase().includes(data.categoryName.toLowerCase()));
+        const cat = categories.find(c => c.name.toLowerCase() === data.categoryName!.toLowerCase()) ||
+                    categories.find(c => c.name.toLowerCase().includes(data.categoryName!.toLowerCase()));
         if (cat) {
             setCategoryId(cat.id);
             if (cat.type && cat.type !== data.type) setType(cat.type); // Trust category type over AI type if conflict? Or vice versa. AI usually right on context.
@@ -110,12 +121,19 @@ function TransactionModal({
 
     if (data.isSplit && data.splits) {
         setIsSplit(true);
-        const mappedSplits: TransactionSplit[] = data.splits.map((s: any) => {
+        const mappedSplits: TransactionSplit[] = data.splits.map((s) => {
             const splitCat = categories.find(c => c.name.toLowerCase() === (s.categoryName || '').toLowerCase());
             return createEmptySplit(s.amount, splitCat?.id || '', s.note || '');
         });
         setSplits(mappedSplits);
-        setSplitTotal(data.amount);
+        setSplitTotal(data.amount || 0);
+    }
+
+    if (data.pantryItems && data.pantryItems.length > 0) {
+        setAiPantryItems(data.pantryItems);
+        setSyncToPantry(true);
+    } else {
+        setAiPantryItems(null);
     }
     
     // Auto-hide smart add after successful parse to show populated form
@@ -231,9 +249,80 @@ function TransactionModal({
             setIsSplit(initialSplitMode && initialType !== 'TRANSFER');
             setSplits(initialSplitMode && initialType !== 'TRANSFER' ? [createEmptySplit(), createEmptySplit()] : []);
             setSplitTotal(0);
+            setAiPantryItems(null);
+            setSyncToPantry(true);
         }
     }
   }, [initialData, isOpen, initialType, initialSplitMode, defaultTransferAccountId]);
+
+  // Live pantry item detection (AI items take priority, otherwise instant offline parser)
+  const detectedPantryItems = useMemo<IngestItemInput[]>(() => {
+    if (isEditMode || type !== 'EXPENSE') return [];
+    if (aiPantryItems && aiPantryItems.length > 0) {
+      return aiPantryItems.map((i) => ({
+        canonicalName: i.canonicalName,
+        pantryCategory: i.pantryCategory,
+        quantity: i.quantity,
+        baseUnit: i.baseUnit,
+        rawQuantity: i.rawQuantity,
+        price: i.price,
+        confidence: 0.92,
+      }));
+    }
+
+    const trimmed = description.trim();
+    if (!trimmed && !(isSplit && splits.some((s) => s.note?.trim()))) return [];
+
+    const previewTx: Transaction = {
+      id: '__preview__',
+      amount: isSplit ? splitTotal : parseFloat(amount) || 0,
+      type: 'EXPENSE',
+      description: trimmed,
+      date: date || new Date().toISOString().split('T')[0],
+      categoryId: isSplit ? undefined : categoryId || undefined,
+      subCategoryId: isSplit ? undefined : subCategoryId || undefined,
+      accountId: accountId || '__preview__',
+      householdId: '__preview__',
+      isSplit,
+      splits: isSplit ? splits : undefined,
+    };
+
+    const classified = classifyGroceryTransaction(previewTx, categories);
+    if (classified && classified.parsedItems.length > 0) {
+      return classified.parsedItems.map((p) => ({
+        canonicalName: p.canonicalName,
+        pantryCategory: p.pantryCategory,
+        quantity: p.quantity,
+        baseUnit: p.baseUnit,
+        rawQuantity: p.rawQuantity,
+        rawText: p.rawText,
+        price: p.price,
+        shelfLifeDays: p.shelfLifeDays,
+        confidence: p.confidence,
+        isStaple: p.isStaple,
+      }));
+    }
+
+    if (trimmed.length >= 3) {
+      const direct = parseGroceryDescription(trimmed);
+      if (direct.items.length > 0 && direct.items.some((i) => i.matchedCatalog)) {
+        return direct.items.map((p) => ({
+          canonicalName: p.canonicalName,
+          pantryCategory: p.pantryCategory,
+          quantity: p.quantity,
+          baseUnit: p.baseUnit,
+          rawQuantity: p.rawQuantity,
+          rawText: p.rawText,
+          price: p.price,
+          shelfLifeDays: p.shelfLifeDays,
+          confidence: p.confidence,
+          isStaple: p.isStaple,
+        }));
+      }
+    }
+
+    return [];
+  }, [isEditMode, type, aiPantryItems, description, isSplit, splits, splitTotal, amount, date, categoryId, subCategoryId, accountId, categories]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -292,18 +381,35 @@ function TransactionModal({
     }
 
     try {
+      let savedTx: Transaction | undefined;
       if (onSubmit) {
-        await onSubmit(transactionData);
+        const result = await onSubmit(transactionData);
+        if (result && typeof result === 'object' && 'id' in result) {
+          savedTx = result as Transaction;
+        }
       } else {
         if (isSplit) {
-            await transactionService.saveSplitTransaction(transactionData);
+            savedTx = await transactionService.saveSplitTransaction(transactionData);
         } else {
-            await transactionService.create(transactionData);
+            savedTx = await transactionService.create(transactionData);
         }
         events.emit(EVENTS.TRANSACTIONS_CHANGED);
         events.emit(EVENTS.ACCOUNTS_CHANGED);
         events.emit(EVENTS.CREDIT_CARDS_CHANGED);
       }
+
+      // Seamlessly stock detected grocery items in Virtual Pantry when saving a new expense
+      if (!isEditMode && syncToPantry && detectedPantryItems.length > 0 && savedTx?.id) {
+        try {
+          const householdId = savedTx.householdId || (await getHouseholdId());
+          await pantryService.ingestTransactionItems(householdId, savedTx, detectedPantryItems, {
+            source: aiPantryItems ? 'AI_RECEIPT' : 'AUTO_TX',
+          });
+        } catch (pantryErr) {
+          console.warn('Could not auto-stock pantry items:', pantryErr);
+        }
+      }
+
       onSuccess?.();
       onClose();
     } catch (err: any) {
@@ -533,12 +639,52 @@ function TransactionModal({
                 <input
                   type="text"
                   value={description}
-                  onChange={(e) => setDescription(e.target.value)}
+                  onChange={(e) => {
+                    setDescription(e.target.value);
+                    if (aiPantryItems) setAiPantryItems(null);
+                  }}
                   onBlur={handleDescriptionBlur}
                   className="block w-full px-4 py-2 bg-black/50 border border-white/10 rounded-xl text-white placeholder-gray-500 focus:outline-none focus:ring-2 focus:ring-purple-500/50 focus:border-purple-500"
-                  placeholder="What is this for? (e.g. Uber, Netflix)"
+                  placeholder="What is this for? (e.g. 2kg onion, 1L milk)"
                 />
               </div>
+
+              {/* Live Virtual Pantry Capture Banner */}
+              {!isEditMode && detectedPantryItems.length > 0 && (
+                <div className="rounded-xl bg-emerald-500/10 border border-emerald-500/20 p-3 space-y-2">
+                  <label className="flex items-center justify-between gap-2 cursor-pointer select-none">
+                    <div className="flex items-center gap-2 text-xs font-semibold text-emerald-300">
+                      <ShoppingBasket className="w-3.5 h-3.5" />
+                      <span>
+                        Stock {detectedPantryItems.length} item{detectedPantryItems.length === 1 ? '' : 's'} in Virtual Pantry
+                      </span>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={syncToPantry}
+                      onChange={(e) => setSyncToPantry(e.target.checked)}
+                      className="w-4 h-4 rounded accent-emerald-500"
+                    />
+                  </label>
+                  {syncToPantry && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {detectedPantryItems.map((item) => {
+                        const qty = formatPantryQuantity(item.quantity, item.baseUnit);
+                        const meta = PANTRY_CATEGORY_META[item.pantryCategory];
+                        return (
+                          <span
+                            key={item.canonicalName}
+                            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium border ${meta.badgeClass}`}
+                          >
+                            {item.canonicalName}
+                            {qty && <span className="font-mono opacity-80">{qty}</span>}
+                          </span>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
 
               {/* Tags */}
               <div className="space-y-2">

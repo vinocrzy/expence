@@ -578,6 +578,25 @@ export const transactionService = {
       _rev: oldTxDoc._rev
     };
     const response = await transactionsDB.put(updatedDoc);
+
+    // Clear stale auto-ingested pantry entries if grocery-relevant fields changed
+    const pantryFieldsChanged =
+      data.description !== undefined ||
+      data.categoryId !== undefined ||
+      data.subCategoryId !== undefined ||
+      data.isSplit !== undefined ||
+      data.splits !== undefined ||
+      (data.type !== undefined && data.type !== oldTx.type);
+
+    if (pantryFieldsChanged && oldTx.type === 'EXPENSE' && oldTx.householdId) {
+      try {
+        const { pantryService } = await import('./pantry-service');
+        await pantryService.removeEntriesForTransaction(oldTx.householdId, id);
+      } catch (err) {
+        console.warn('Skipped pantry sync cleanup on transaction update:', err);
+      }
+    }
+
     return { ...updatedDoc, _rev: response.rev } as Transaction;
   },
 
@@ -654,6 +673,16 @@ export const transactionService = {
     }
 
     await transactionsDB.remove(txDoc);
+
+    // Reverse any linked pantry ledger entries so deleted purchases don't leave ghost stock
+    if (tx.type === 'EXPENSE' && tx.householdId) {
+      try {
+        const { pantryService } = await import('./pantry-service');
+        await pantryService.removeEntriesForTransaction(tx.householdId, id);
+      } catch (err) {
+        console.warn('Skipped pantry cleanup on transaction delete:', err);
+      }
+    }
   },
 
   async getTotalIncome(householdId: string, startDate: Date, endDate: Date): Promise<number> {

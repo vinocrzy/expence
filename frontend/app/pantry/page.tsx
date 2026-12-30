@@ -10,6 +10,7 @@ import {
   Minus,
   Package,
   Plus,
+  Receipt,
   Search,
   Settings2,
   ShoppingBasket,
@@ -24,8 +25,9 @@ import Navbar from '@/components/Navbar';
 import NativeHeader from '@/components/dashboard/NativeHeader';
 import AddPantryItemModal from '@/components/pantry/AddPantryItemModal';
 import PantrySettingsModal from '@/components/pantry/PantrySettingsModal';
+import ReceiptImportModal from '@/components/pantry/ReceiptImportModal';
 import ReviewTransactionsModal from '@/components/pantry/ReviewTransactionsModal';
-import { useCategories, useTransactions } from '@/hooks/useLocalData';
+import { useAccounts, useCategories, useCreditCards, useTransactions } from '@/hooks/useLocalData';
 import { usePantry } from '@/hooks/usePantry';
 import { useToast } from '@/context/ToastContext';
 import {
@@ -60,6 +62,8 @@ const fmtINR = (n: number) => `₹${Math.round(n).toLocaleString('en-IN')}`;
 export default function PantryPage() {
   const { transactions } = useTransactions();
   const { categories } = useCategories();
+  const { accounts } = useAccounts();
+  const { creditCards } = useCreditCards();
   const { showToast } = useToast();
   const {
     items,
@@ -85,6 +89,7 @@ export default function PantryPage() {
   const [isAddOpen, setIsAddOpen] = useState(false);
   const [editingItem, setEditingItem] = useState<PantryItem | undefined>(undefined);
   const [isReviewOpen, setIsReviewOpen] = useState(false);
+  const [isImportOpen, setIsImportOpen] = useState(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
 
   const filteredItems = useMemo(() => {
@@ -207,6 +212,14 @@ export default function PantryPage() {
                   {stats.pendingReview}
                 </span>
               )}
+            </button>
+
+            <button
+              onClick={() => setIsImportOpen(true)}
+              className="inline-flex items-center gap-2 px-3.5 py-2.5 rounded-xl bg-purple-500/15 hover:bg-purple-500/25 border border-purple-500/30 text-purple-200 text-sm font-semibold transition-all"
+            >
+              <Receipt className="w-4 h-4" />
+              Import Bill
             </button>
 
             <button
@@ -597,6 +610,22 @@ export default function PantryPage() {
         onBatchAutoIngest={handleBatchAutoIngest}
         onIngestTransaction={ingestTransaction}
         onSkipTransaction={skipTransaction}
+      />
+
+      <ReceiptImportModal
+        isOpen={isImportOpen}
+        onClose={() => setIsImportOpen(false)}
+        categories={categories}
+        accounts={accounts}
+        creditCards={creditCards}
+        onImported={({ itemCount, recordedExpense }) => {
+          showToast(
+            recordedExpense
+              ? `Stocked ${itemCount} items & recorded expense`
+              : `Stocked ${itemCount} items from bill`,
+            'success',
+          );
+        }}
       />
 
       <PantrySettingsModal
