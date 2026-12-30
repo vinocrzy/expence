@@ -53,6 +53,12 @@ import {
   loadSmartBudgetWasm,
   runSmartBudgetStressLab,
 } from '@/lib/wasm/smart-budget-wasm';
+import { loadPantryWasm } from '@/lib/wasm/pantry-wasm';
+import {
+  suggestBudgetAdjustmentsFromPantry,
+  type BudgetInflationSuggestion,
+} from '@/lib/wasm/pantry-budget-bridge';
+import { pantryService } from '@/lib/pantry-service';
 
 const fmtINR = (n: number) => `₹${Math.round(n).toLocaleString('en-IN')}`;
 const fmtShortINR = (n: number) => {
@@ -92,6 +98,7 @@ export default function SmartBudgetDashboard({
   const [extraGoal, setExtraGoal] = useState(0);
   const [wasmReady, setWasmReady] = useState(false);
   const [mcSeed, setMcSeed] = useState(20261230);
+  const [inflationSuggestions, setInflationSuggestions] = useState<BudgetInflationSuggestion[]>([]);
 
   useEffect(() => {
     let active = true;
@@ -102,6 +109,35 @@ export default function SmartBudgetDashboard({
       active = false;
     };
   }, []);
+
+  // Cross-feature Blood Wasm bridge: Pantry price inflation -> Smart Budget suggestions
+  useEffect(() => {
+    if (tab !== 'simulator' || !budget.householdId) return;
+    let active = true;
+    (async () => {
+      try {
+        const [pantryWasm, items, ledger] = await Promise.all([
+          loadPantryWasm(),
+          pantryService.getItems(budget.householdId),
+          pantryService.getLedger(budget.householdId),
+        ]);
+        if (!active) return;
+        const suggestions = suggestBudgetAdjustmentsFromPantry(
+          budget,
+          items,
+          ledger,
+          { minInflationPct: 5 },
+          pantryWasm,
+        );
+        setInflationSuggestions(suggestions);
+      } catch {
+        if (active) setInflationSuggestions([]);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [tab, budget]);
 
   const stressLab = useMemo(
     () =>
@@ -1163,6 +1199,38 @@ export default function SmartBudgetDashboard({
                   <p className="text-[10px] text-gray-400 text-right font-mono">
                     {stressLab.positiveRatePct.toFixed(1)}% months cashflow-positive
                   </p>
+                </div>
+              )}
+
+              {inflationSuggestions.length > 0 && (
+                <div className="rounded-xl bg-amber-500/10 border border-amber-500/20 p-3 space-y-2">
+                  <div className="flex items-center justify-between text-[10px]">
+                    <span className="font-semibold text-amber-300 flex items-center gap-1">
+                      <TrendingUp className="w-3 h-3" /> Pantry Price Drift
+                    </span>
+                    <span className="font-mono text-amber-300/70">
+                      {inflationSuggestions[0].engine === 'wasm' ? 'Pantry Wasm' : 'TS'}
+                    </span>
+                  </div>
+                  {inflationSuggestions.slice(0, 3).map((s) => (
+                    <div
+                      key={s.smartItemId}
+                      className="flex items-center justify-between gap-2 text-[11px]"
+                    >
+                      <span className="text-gray-200 truncate">
+                        {s.smartItemName}{' '}
+                        <span className="text-amber-300 font-mono">
+                          +{s.inflationPct.toFixed(1)}%
+                        </span>
+                      </span>
+                      <span className="font-mono text-gray-300 whitespace-nowrap tabular-nums">
+                        {fmtShortINR(s.currentMaxAmount)} →{' '}
+                        <strong className="text-amber-200">
+                          {fmtShortINR(s.suggestedMaxAmount)}
+                        </strong>
+                      </span>
+                    </div>
+                  ))}
                 </div>
               )}
             </div>
