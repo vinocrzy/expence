@@ -6,17 +6,25 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 OUT_DIR="$ROOT_DIR/../frontend/public/wasm"
 mkdir -p "$OUT_DIR"
 
-echo "==> Checking & testing Blood smart_budget..."
-cd "$ROOT_DIR/smart-budget"
-blood check
-blood test --engine vm
+build_module() {
+  local dir="$1"
+  local pkg="$2"
+  echo ""
+  echo "==> Checking & testing Blood $pkg..."
+  cd "$ROOT_DIR/$dir"
+  blood check
+  blood test --engine vm
 
-echo "==> Building smart_budget.wasm (wasm32-unknown-unknown)..."
-blood build smart_budget \
-  --target wasm32-unknown-unknown \
-  --emit cdylib \
-  --release \
-  -o "$OUT_DIR/smart_budget.wasm"
+  echo "==> Building $pkg.wasm (wasm32-unknown-unknown)..."
+  blood build "$pkg" \
+    --target wasm32-unknown-unknown \
+    --emit cdylib \
+    --release \
+    -o "$OUT_DIR/$pkg.wasm"
 
-ls -lh "$OUT_DIR/smart_budget.wasm"
-gzip -c "$OUT_DIR/smart_budget.wasm" | wc -c | awk '{printf "    gzipped: %.2f KB\n", $1/1024}'
+  ls -lh "$OUT_DIR/$pkg.wasm"
+  gzip -c "$OUT_DIR/$pkg.wasm" | wc -c | awk '{printf "    gzipped: %.2f KB\n", $1/1024}'
+}
+
+build_module "smart-budget" "smart_budget"
+build_module "pantry" "pantry"

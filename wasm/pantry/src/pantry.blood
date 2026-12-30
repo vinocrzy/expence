@@ -1,0 +1,553 @@
+namespace pantry
+
+// Virtual Pantry Blood -> WebAssembly kernel.
+// Combines:
+//   1. Exact numeric/date insights (freshness, snooze check-ins, shopping priority, unit price inflation)
+//   2. Zero-GC UTF-8 string algorithms (case-insensitive Levenshtein fuzzy matcher & quantity/unit parser)
+//
+// `householdId` remains untouched on the TypeScript/PouchDB side.
+
+// ── Constants matching frontend/lib/wasm/pantry-wasm.ts ──────────────────────
+
+pub const STATUS_IN_STOCK: u8 = 0
+pub const STATUS_LOW: u8 = 1
+pub const STATUS_OUT: u8 = 2
+
+pub const FRESH_FRESH: u8 = 0
+pub const FRESH_CHECK_SOON: u8 = 1
+pub const FRESH_LIKELY_OUT: u8 = 2
+pub const FRESH_UNKNOWN: u8 = 3
+
+pub const UNIT_G: u8 = 0
+pub const UNIT_ML: u8 = 1
+pub const UNIT_PCS: u8 = 2
+pub const UNIT_PACK: u8 = 3
+
+pub const SHOP_SKIP: u8 = 0
+pub const SHOP_OUT: u8 = 1
+pub const SHOP_LOW: u8 = 2
+pub const SHOP_OVERDUE: u8 = 3
+
+// PantryItemInput struct stride: 24 bytes (little-endian)
+//   0..3   i32 daysSince (-1 if unknown)
+//   4..7   i32 expectedDays
+//   8..11  i32 daysSinceCheck (-1 if never checked)
+//   12     u8  status (0=IN_STOCK, 1=LOW, 2=OUT)
+//   13     u8  isStaple (0|1)
+//   14     u8  hasLearnedCadence (0|1)
+//   15     u8  baseUnit (0=g, 1=ml, 2=pcs, 3=pack)
+//   16..23 i64 lastPricePaise
+pub const ITEM_INPUT_STRIDE: u64 = 24
+
+// ── Little-Endian Helpers (Zero Unsafe!) ─────────────────────────────────────
+
+fn read_u32_le(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1].to_u32() << 8)
+        | (buf[off + 2].to_u32() << 16)
+        | (buf[off + 3].to_u32() << 24)
+}
+
+fn read_i32_le(buf: [u8], off: u64) -> i32 {
+    read_u32_le(buf, off).to_i32()
+}
+
+fn write_i32_le(mut buf: [u8], off: u64, value: i32) {
+    let u = value.to_u32()
+    buf[off] = (u & 0xff).to_u8()
+    buf[off + 1] = ((u >> 8) & 0xff).to_u8()
+    buf[off + 2] = ((u >> 16) & 0xff).to_u8()
+    buf[off + 3] = ((u >> 24) & 0xff).to_u8()
+}
+
+fn round_div_signed(num: i64, den: i64) -> i64 {
+    if den <= 0 {
+        return 0
+    }
+    if num >= 0 {
+        (num + den / 2) / den
+    } else {
+        (num - den / 2) / den
+    }
+}
+
+fn ascii_lower(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+fn is_space(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+fn is_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+fn is_alpha(b: u8) -> bool {
+    let c = ascii_lower(b)
+    c >= 97 && c <= 122
+}
+
+// ── Phase 2A: Freshness, Check-Ins, Shopping Priority & Unit Price ───────────
+
+pub fn freshness_state(status: u8, days_since: i32, expected_days: i32) -> u8 {
+    let exp = if expected_days > 0 { expected_days } else { 1 }
+    if status == STATUS_OUT {
+        return FRESH_LIKELY_OUT
+    }
+    if days_since < 0 {
+        return FRESH_UNKNOWN
+    }
+    if days_since >= exp {
+        return FRESH_LIKELY_OUT
+    }
+    // Exact integer equivalent of Math.max(1, Math.floor(expectedDays * 0.7))
+    let raw_thresh = (exp * 7) / 10
+    let thresh = if raw_thresh >= 1 { raw_thresh } else { 1 }
+    if days_since >= thresh {
+        FRESH_CHECK_SOON
+    } else {
+        FRESH_FRESH
+    }
+}
+
+@export("pn_freshness_state")
+pub fn pn_freshness_state(status: u8, days_since: i32, expected_days: i32) -> u8 {
+    freshness_state(status, days_since, expected_days)
+}
+
+@export("pn_shopping_priority")
+pub fn pn_shopping_priority(
+    status: u8,
+    freshness: u8,
+    is_staple: u8,
+    has_learned: u8,
+    days_since_check: i32,
+) -> u8 {
+    if status == STATUS_OUT {
+        return SHOP_OUT
+    }
+    if status == STATUS_LOW {
+        return SHOP_LOW
+    }
+    if status == STATUS_IN_STOCK && (is_staple == 1 || has_learned == 1) && freshness == FRESH_LIKELY_OUT {
+        if days_since_check >= 0 && days_since_check < 3 {
+            return SHOP_SKIP
+        }
+        return SHOP_OVERDUE
+    }
+    SHOP_SKIP
+}
+
+@export("pn_normalize_unit_price_paise")
+pub fn pn_normalize_unit_price_paise(unit_price_paise: i64, base_unit: u8) -> i64 {
+    if base_unit == UNIT_G || base_unit == UNIT_ML {
+        unit_price_paise * 1000
+    } else {
+        unit_price_paise
+    }
+}
+
+@export("pn_price_change_bps")
+pub fn pn_price_change_bps(earliest_paise: i64, latest_paise: i64) -> i64 {
+    if earliest_paise <= 0 {
+        return 0
+    }
+    round_div_signed((latest_paise - earliest_paise) * 10000, earliest_paise)
+}
+
+// Ranks IN_STOCK check-in candidates by urgency ratio desc, then daysSince desc.
+// Uses exact integer cross-multiplication (no floating-point precision loss!).
+@export("pn_rank_checkins")
+pub fn pn_rank_checkins(items: [u8], max_out: i32, mut out_indices: [u8]) -> i32 {
+    if items.len() % ITEM_INPUT_STRIDE != 0 || max_out <= 0 {
+        return -1
+    }
+    let count = items.len() / ITEM_INPUT_STRIDE
+    let cap = out_indices.len() / 4
+    let limit = if max_out.to_u64() < cap { max_out.to_u64() } else { cap }
+
+    let c_idx: Vec<i32> = Vec.new()
+    let c_days: Vec<i64> = Vec.new()
+    let c_exp: Vec<i64> = Vec.new()
+
+    for i in 0..count {
+        let base = i * ITEM_INPUT_STRIDE
+        let days_since = read_i32_le(items, base)
+        let raw_exp = read_i32_le(items, base + 4)
+        let exp = if raw_exp > 0 { raw_exp } else { 1 }
+        let days_since_check = read_i32_le(items, base + 8)
+        let status = items[base + 12]
+
+        if status != STATUS_IN_STOCK || days_since < 0 {
+            continue
+        }
+        let state = freshness_state(status, days_since, exp)
+        if state != FRESH_CHECK_SOON && state != FRESH_LIKELY_OUT {
+            continue
+        }
+
+        // Exact snooze rule: max(2, min(5, floor(expectedDays * 0.5)))
+        if days_since_check >= 0 {
+            let half = exp / 2
+            let capped = if half > 5 { 5 } else { half }
+            let snooze = if capped < 2 { 2 } else { capped }
+            if days_since_check < snooze {
+                continue
+            }
+        }
+
+        c_idx.push(i.to_i32())
+        c_days.push(days_since.to_i64())
+        c_exp.push(exp.to_i64())
+    }
+
+    // Insertion sort (tiny N, stable, compact Wasm code size)
+    let n = c_idx.len()
+    for i in 1..n {
+        let key_idx = c_idx[i]
+        let key_days = c_days[i]
+        let key_exp = c_exp[i]
+        let j = i
+        while j > 0 {
+            let lhs = c_days[j - 1] * key_exp
+            let rhs = key_days * c_exp[j - 1]
+            let prev_worse = lhs < rhs || (lhs == rhs && c_days[j - 1] < key_days)
+            if !prev_worse {
+                break
+            }
+            c_idx[j] = c_idx[j - 1]
+            c_days[j] = c_days[j - 1]
+            c_exp[j] = c_exp[j - 1]
+            j -= 1
+        }
+        c_idx[j] = key_idx
+        c_days[j] = key_days
+        c_exp[j] = key_exp
+    }
+
+    let out_n = if n < limit { n } else { limit }
+    for i in 0..out_n {
+        write_i32_le(mut out_indices, i * 4, c_idx[i])
+    }
+    out_n.to_i32()
+}
+
+// ── Phase 2B: UTF-8 Fuzzy Matcher & Quantity/Unit Parser ─────────────────────
+
+fn edit_distance_slice(a: [u8], a_start: u64, a_len: u64, b: [u8], b_start: u64, b_len: u64) -> i32 {
+    if a_len == 0 {
+        return b_len.to_i32()
+    }
+    if b_len == 0 {
+        return a_len.to_i32()
+    }
+
+    let prev: Vec<i32> = Vec.filled(b_len + 1, 0)
+    let curr: Vec<i32> = Vec.filled(b_len + 1, 0)
+    for j in 0..(b_len + 1) {
+        prev[j] = j.to_i32()
+    }
+
+    for i in 0..a_len {
+        let ca = ascii_lower(a[a_start + i])
+        curr[0] = (i + 1).to_i32()
+        for j in 0..b_len {
+            let cb = ascii_lower(b[b_start + j])
+            let cost: i32 = if ca == cb { 0 } else { 1 }
+            let del_cost = prev[j + 1] + 1
+            let ins_cost = curr[j] + 1
+            let sub_cost = prev[j] + cost
+            let best = if del_cost < ins_cost { del_cost } else { ins_cost }
+            curr[j + 1] = if sub_cost < best { sub_cost } else { best }
+        }
+        for j in 0..(b_len + 1) {
+            prev[j] = curr[j]
+        }
+    }
+
+    prev[b_len]
+}
+
+@export("pn_edit_distance")
+pub fn pn_edit_distance(a: [u8], b: [u8]) -> i32 {
+    edit_distance_slice(a, 0, a.len(), b, 0, b.len())
+}
+
+// Searches newline-delimited ('\n') UTF-8 candidate aliases in ONE Wasm call.
+// Returns the 0-based index of the closest candidate with distance <= max_dist,
+// or -1 if none qualifies. Writes the winning distance (i32 LE) into `out_dist`.
+@export("pn_best_fuzzy_match")
+pub fn pn_best_fuzzy_match(
+    query: [u8],
+    candidates_blob: [u8],
+    max_dist: i32,
+    mut out_dist: [u8],
+) -> i32 {
+    if out_dist.len() < 4 {
+        return -2
+    }
+    if query.len() == 0 || candidates_blob.len() == 0 {
+        write_i32_le(mut out_dist, 0, -1)
+        return -1
+    }
+
+    let best_idx: i32 = -1
+    let best_dist: i32 = max_dist + 1
+    let cand_idx: i32 = 0
+    let start: u64 = 0
+    let blob_len = candidates_blob.len()
+
+    let i: u64 = 0
+    while i <= blob_len {
+        let at_end = i == blob_len
+        let is_sep = !at_end && candidates_blob[i] == 10 // '\n'
+        if at_end || is_sep {
+            let seg_len = i - start
+            if seg_len > 0 {
+                // Trim trailing '\r' if present
+                let clean_len = if candidates_blob[start + seg_len - 1] == 13 {
+                    seg_len - 1
+                } else {
+                    seg_len
+                }
+                if clean_len > 0 {
+                    let d = edit_distance_slice(query, 0, query.len(), candidates_blob, start, clean_len)
+                    if d < best_dist {
+                        best_dist = d
+                        best_idx = cand_idx
+                        if d == 0 {
+                            break
+                        }
+                    }
+                }
+            }
+            cand_idx += 1
+            start = i + 1
+        }
+        i += 1
+    }
+
+    if best_idx >= 0 {
+        write_i32_le(mut out_dist, 0, best_dist)
+    } else {
+        write_i32_le(mut out_dist, 0, -1)
+    }
+    best_idx
+}
+
+fn eq_word_ci(buf: [u8], start: u64, len: u64, target: str) -> bool {
+    if len != target.len() {
+        return false
+    }
+    for i in 0..len {
+        if ascii_lower(buf[start + i]) != ascii_lower(target.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+// Parses a leading grocery quantity & unit from UTF-8 text:
+//   "2kg", "half kg", "500g", "1.5L", "250 ml", "1 dozen", "3 packs"
+// Returns normalized base quantity (integer g / ml / pcs / pack), or -1 if unparsed.
+// Writes unit code (0=g, 1=ml, 2=pcs, 3=pack) into `out_unit[0]`.
+@export("pn_parse_qty_unit")
+pub fn pn_parse_qty_unit(text: [u8], mut out_unit: [u8]) -> i64 {
+    if out_unit.len() < 1 || text.len() == 0 {
+        return -1
+    }
+
+    let n = text.len()
+    let pos: u64 = 0
+    while pos < n && is_space(text[pos]) {
+        pos += 1
+    }
+    if pos >= n {
+        return -1
+    }
+
+    // Parse numeric value in milli-units (e.g. 1.5 -> 1500, "half" -> 500)
+    let qty_milli: i64 = 0
+    let has_num = false
+
+    // Handle "half" / "quarter" prefixes
+    let word_start = pos
+    if is_alpha(text[pos]) {
+        while pos < n && is_alpha(text[pos]) {
+            pos += 1
+        }
+        let wlen = pos - word_start
+        if eq_word_ci(text, word_start, wlen, "half") {
+            qty_milli = 500
+            has_num = true
+        } else if eq_word_ci(text, word_start, wlen, "quarter") {
+            qty_milli = 250
+            has_num = true
+        } else {
+            return -1
+        }
+    } else if is_digit(text[pos]) {
+        let int_part: i64 = 0
+        while pos < n && is_digit(text[pos]) {
+            int_part = int_part * 10 + (text[pos] - 48).to_i64()
+            pos += 1
+        }
+        let frac_milli: i64 = 0
+        if pos < n && text[pos] == 46 { // '.'
+            pos += 1
+            let place: i64 = 100
+            while pos < n && is_digit(text[pos]) && place > 0 {
+                frac_milli += (text[pos] - 48).to_i64() * place
+                place = place / 10
+                pos += 1
+            }
+            while pos < n && is_digit(text[pos]) {
+                pos += 1
+            }
+        }
+        qty_milli = int_part * 1000 + frac_milli
+        has_num = true
+    }
+
+    if !has_num || qty_milli <= 0 {
+        return -1
+    }
+
+    while pos < n && is_space(text[pos]) {
+        pos += 1
+    }
+
+    // Parse optional unit token
+    let u_start = pos
+    while pos < n && is_alpha(text[pos]) {
+        pos += 1
+    }
+    let u_len = pos - u_start
+
+    if u_len == 0 {
+        out_unit[0] = UNIT_PCS
+        return round_div_signed(qty_milli, 1000)
+    }
+
+    if eq_word_ci(text, u_start, u_len, "kg") || eq_word_ci(text, u_start, u_len, "kgs") || eq_word_ci(text, u_start, u_len, "kilo") {
+        out_unit[0] = UNIT_G
+        return qty_milli // 1.5 kg = 1500 g
+    }
+    if eq_word_ci(text, u_start, u_len, "g") || eq_word_ci(text, u_start, u_len, "gm") || eq_word_ci(text, u_start, u_len, "gms") || eq_word_ci(text, u_start, u_len, "gram") || eq_word_ci(text, u_start, u_len, "grams") {
+        out_unit[0] = UNIT_G
+        return round_div_signed(qty_milli, 1000)
+    }
+    if eq_word_ci(text, u_start, u_len, "l") || eq_word_ci(text, u_start, u_len, "ltr") || eq_word_ci(text, u_start, u_len, "liter") || eq_word_ci(text, u_start, u_len, "litre") || eq_word_ci(text, u_start, u_len, "litres") {
+        out_unit[0] = UNIT_ML
+        return qty_milli // 1.5 L = 1500 ml
+    }
+    if eq_word_ci(text, u_start, u_len, "ml") {
+        out_unit[0] = UNIT_ML
+        return round_div_signed(qty_milli, 1000)
+    }
+    if eq_word_ci(text, u_start, u_len, "dozen") || eq_word_ci(text, u_start, u_len, "doz") {
+        out_unit[0] = UNIT_PCS
+        return round_div_signed(qty_milli * 12, 1000)
+    }
+    if eq_word_ci(text, u_start, u_len, "pack") || eq_word_ci(text, u_start, u_len, "packs") || eq_word_ci(text, u_start, u_len, "pkt") || eq_word_ci(text, u_start, u_len, "packet") || eq_word_ci(text, u_start, u_len, "packets") {
+        out_unit[0] = UNIT_PACK
+        return round_div_signed(qty_milli, 1000)
+    }
+    if eq_word_ci(text, u_start, u_len, "pc") || eq_word_ci(text, u_start, u_len, "pcs") || eq_word_ci(text, u_start, u_len, "piece") || eq_word_ci(text, u_start, u_len, "pieces") {
+        out_unit[0] = UNIT_PCS
+        return round_div_signed(qty_milli, 1000)
+    }
+
+    // Unknown trailing word (e.g. "2 onions") -> count as pcs
+    out_unit[0] = UNIT_PCS
+    round_div_signed(qty_milli, 1000)
+}
+
+// ── Blood Unit Tests ─────────────────────────────────────────────────────────
+
+test "freshness state thresholds match TS getFreshnessState" {
+    // Expected 10 days -> threshold 7 days
+    assert freshness_state(STATUS_IN_STOCK, 0, 10) == FRESH_FRESH
+    assert freshness_state(STATUS_IN_STOCK, 6, 10) == FRESH_FRESH
+    assert freshness_state(STATUS_IN_STOCK, 7, 10) == FRESH_CHECK_SOON
+    assert freshness_state(STATUS_IN_STOCK, 10, 10) == FRESH_LIKELY_OUT
+    assert freshness_state(STATUS_OUT, 1, 10) == FRESH_LIKELY_OUT
+    assert freshness_state(STATUS_IN_STOCK, -1, 10) == FRESH_UNKNOWN
+}
+
+test "unit price normalization and inflation bps" {
+    // Rs 0.08/g -> Rs 80/kg (8000 paise)
+    assert pn_normalize_unit_price_paise(8, UNIT_G) == 8000
+    assert pn_normalize_unit_price_paise(6000, UNIT_PCS) == 6000
+    // Rs 80 -> Rs 90 = +12.50% = +1250 bps
+    assert pn_price_change_bps(8000, 9000) == 1250
+    assert pn_price_change_bps(10000, 8000) == -2000
+}
+
+test "check-in ranking respects snooze and urgency order" {
+    let items: Vec<u8> = Vec.filled(ITEM_INPUT_STRIDE * 3, 0)
+    // Item 0: 8 / 10 days (ratio 0.8), never checked
+    write_i32_le(mut items[0..items.len()], 0, 8)
+    write_i32_le(mut items[0..items.len()], 4, 10)
+    write_i32_le(mut items[0..items.len()], 8, -1)
+    // Item 1: 12 / 10 days (ratio 1.2), checked 1 day ago (snoozed! snooze=5)
+    let b1 = ITEM_INPUT_STRIDE
+    write_i32_le(mut items[0..items.len()], b1, 12)
+    write_i32_le(mut items[0..items.len()], b1 + 4, 10)
+    write_i32_le(mut items[0..items.len()], b1 + 8, 1)
+    // Item 2: 11 / 10 days (ratio 1.1), never checked
+    let b2 = ITEM_INPUT_STRIDE * 2
+    write_i32_le(mut items[0..items.len()], b2, 11)
+    write_i32_le(mut items[0..items.len()], b2 + 4, 10)
+    write_i32_le(mut items[0..items.len()], b2 + 8, -1)
+
+    let out: Vec<u8> = Vec.filled(12, 0)
+    let count = pn_rank_checkins(items.view_of(), 6, mut out[0..out.len()])
+    assert count == 2
+    assert read_i32_le(out.view_of(), 0) == 2 // item 2 (1.1) first
+    assert read_i32_le(out.view_of(), 4) == 0 // item 0 (0.8) second
+}
+
+test "fuzzy matching recovers Indian grocery typos offline" {
+    let catalog = std.bytes.of_str("onion\ntomato\ntamatar\nchicken\npotato\nmilk\neggs\n")
+    let out_dist: Vec<u8> = Vec.filled(4, 0)
+
+    let q1 = std.bytes.of_str("tamator")
+    let idx1 = pn_best_fuzzy_match(q1.view_of(), catalog.view_of(), 2, mut out_dist[0..out_dist.len()])
+    assert idx1 == 2 // "tamatar"
+    assert read_i32_le(out_dist.view_of(), 0) == 1
+
+    let q2 = std.bytes.of_str("chiken")
+    let idx2 = pn_best_fuzzy_match(q2.view_of(), catalog.view_of(), 2, mut out_dist[0..out_dist.len()])
+    assert idx2 == 3 // "chicken"
+    assert read_i32_le(out_dist.view_of(), 0) == 1
+
+    let q3 = std.bytes.of_str("ONION")
+    let idx3 = pn_best_fuzzy_match(q3.view_of(), catalog.view_of(), 2, mut out_dist[0..out_dist.len()])
+    assert idx3 == 0 // exact case-insensitive match
+    assert read_i32_le(out_dist.view_of(), 0) == 0
+}
+
+test "quantity and unit parser handles common grocery expressions" {
+    let u: Vec<u8> = Vec.filled(1, 0)
+    let s1 = std.bytes.of_str("2kg onions")
+    assert pn_parse_qty_unit(s1.view_of(), mut u[0..u.len()]) == 2000
+    assert u[0] == UNIT_G
+
+    let s2 = std.bytes.of_str("half kg tamatar")
+    assert pn_parse_qty_unit(s2.view_of(), mut u[0..u.len()]) == 500
+    assert u[0] == UNIT_G
+
+    let s3 = std.bytes.of_str("1.5L milk")
+    assert pn_parse_qty_unit(s3.view_of(), mut u[0..u.len()]) == 1500
+    assert u[0] == UNIT_ML
+
+    let s4 = std.bytes.of_str("1 dozen eggs")
+    assert pn_parse_qty_unit(s4.view_of(), mut u[0..u.len()]) == 12
+    assert u[0] == UNIT_PCS
+
+    let s5 = std.bytes.of_str("500g sugar")
+    assert pn_parse_qty_unit(s5.view_of(), mut u[0..u.len()]) == 500
+    assert u[0] == UNIT_G
+}

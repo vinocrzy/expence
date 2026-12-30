@@ -1,0 +1,6 @@
+Package {
+    name: "pantry"
+    ffi: Ffi {
+        symbols: ["pn_*"]
+    }
+}
