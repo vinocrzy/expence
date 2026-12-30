@@ -11,6 +11,7 @@ import {
     RefreshCw, Flag, CheckCircle2, ChevronRight, X, Sparkles,
 } from 'lucide-react';
 import { BudgetCategoryLimit, EnvelopeConfig } from '@/lib/db-types';
+import Select from '@/components/ui/Select';
 
 export default function CreateBudgetPage() {
     const router = useRouter();
@@ -325,26 +326,24 @@ export default function CreateBudgetPage() {
                                                 </div>
 
                                                 <div className="flex-1 min-w-0">
-                                                    <select
+                                                    <Select
                                                         value={limit.categoryId}
-                                                        onChange={e =>
-                                                            handleUpdateRow(index, 'categoryId', e.target.value)
+                                                        onChange={val =>
+                                                            handleUpdateRow(index, 'categoryId', val)
                                                         }
-                                                        className="w-full bg-transparent text-white text-sm focus:outline-none appearance-none truncate"
-                                                    >
-                                                        <option value="" className="bg-[#1c1c1e]">
-                                                            Select category…
-                                                        </option>
-                                                        {expenseCategories.map((c: any) => (
-                                                            <option
-                                                                key={c.id}
-                                                                value={c.id}
-                                                                className="bg-[#1c1c1e]"
-                                                            >
-                                                                {c.icon} {c.name}
-                                                            </option>
-                                                        ))}
-                                                    </select>
+                                                        placeholder="Select category…"
+                                                        hideSelectedIcon
+                                                        minMenuWidth={220}
+                                                        options={[
+                                                            { value: '', label: 'Select category…' },
+                                                            ...expenseCategories.map((c: any) => ({
+                                                                value: c.id,
+                                                                label: c.name,
+                                                                icon: c.icon,
+                                                            })),
+                                                        ]}
+                                                        className="w-full bg-transparent text-white text-sm focus:outline-none py-0.5"
+                                                    />
                                                     <div className="flex items-center mt-1">
                                                         <span className="text-gray-600 text-xs mr-1">₹</span>
                                                         <input
@@ -405,24 +404,28 @@ export default function CreateBudgetPage() {
                                                 const months = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
                                                 return (
                                                     <div className="flex items-center gap-2 px-4 pb-3 pl-[52px]">
-                                                        <select
+                                                        <Select
                                                             value={selMonth || '01'}
-                                                            onChange={e => handleUpdateRow(index, 'activeUntil', `${selYear || curYear}-${e.target.value}`)}
-                                                            className="bg-[#2c2c2e] text-amber-400 text-xs rounded-lg px-2 py-1.5 border border-amber-500/30 focus:outline-none"
-                                                        >
-                                                            {months.map((m, i) => (
-                                                                <option key={m} value={String(i + 1).padStart(2, '0')} className="bg-[#1c1c1e]">{m}</option>
-                                                            ))}
-                                                        </select>
-                                                        <select
+                                                            onChange={val => handleUpdateRow(index, 'activeUntil', `${selYear || curYear}-${val}`)}
+                                                            searchable={false}
+                                                            minMenuWidth={100}
+                                                            options={months.map((m, i) => ({
+                                                                value: String(i + 1).padStart(2, '0'),
+                                                                label: m,
+                                                            }))}
+                                                            className="bg-[#2c2c2e] text-amber-400 text-xs rounded-lg px-2.5 py-1.5 border border-amber-500/30 focus:outline-none"
+                                                        />
+                                                        <Select
                                                             value={selYear || String(curYear)}
-                                                            onChange={e => handleUpdateRow(index, 'activeUntil', `${e.target.value}-${selMonth || '01'}`)}
-                                                            className="bg-[#2c2c2e] text-amber-400 text-xs rounded-lg px-2 py-1.5 border border-amber-500/30 focus:outline-none"
-                                                        >
-                                                            {Array.from({ length: 5 }, (_, i) => curYear + i).map(y => (
-                                                                <option key={y} value={String(y)} className="bg-[#1c1c1e]">{y}</option>
-                                                            ))}
-                                                        </select>
+                                                            onChange={val => handleUpdateRow(index, 'activeUntil', `${val}-${selMonth || '01'}`)}
+                                                            searchable={false}
+                                                            minMenuWidth={100}
+                                                            options={Array.from({ length: 5 }, (_, i) => curYear + i).map(y => ({
+                                                                value: String(y),
+                                                                label: String(y),
+                                                            }))}
+                                                            className="bg-[#2c2c2e] text-amber-400 text-xs rounded-lg px-2.5 py-1.5 border border-amber-500/30 focus:outline-none"
+                                                        />
                                                         <button
                                                             type="button"
                                                             onClick={() => handleUpdateRow(index, 'activeUntil', '')}

@@ -4,6 +4,7 @@ import { useState, useEffect, useMemo } from 'react';
 import { X, Calculator, Plus, Trash2, Coins, AlertTriangle } from 'lucide-react';
 import { v4 as uuidv4 } from 'uuid';
 import GoldRateField from './GoldRateField';
+import Select from './ui/Select';
 import type { GoldItem, LoanRepaymentMode } from '../lib/db-types';
 import {
   calculateGoldValue,
@@ -234,22 +235,30 @@ export default function LoanModal({ isOpen, onClose, onSubmit, accounts }: LoanM
           <div className="grid grid-cols-2 gap-4">
             <div className="space-y-2">
               <label className={labelCls}>Type</label>
-              <select value={type} onChange={e => setType(e.target.value)} className={inputCls}>
-                <option value="PERSONAL">Personal Loan</option>
-                <option value="HOME">Home Loan</option>
-                <option value="AUTO">Auto Loan</option>
-                <option value="EDUCATION">Education Loan</option>
-                <option value="GOLD">Gold Loan</option>
-                <option value="OTHER">Other</option>
-              </select>
+              <Select
+                value={type}
+                onChange={val => setType(val)}
+                searchable={false}
+                options={[
+                  { value: 'PERSONAL', label: 'Personal Loan' },
+                  { value: 'HOME', label: 'Home Loan' },
+                  { value: 'AUTO', label: 'Auto Loan' },
+                  { value: 'EDUCATION', label: 'Education Loan' },
+                  { value: 'GOLD', label: 'Gold Loan' },
+                  { value: 'OTHER', label: 'Other' },
+                ]}
+                className={inputCls}
+              />
             </div>
             <div className="space-y-2">
               <label className={labelCls}>Linked Account</label>
-              <select value={linkedAccountId} onChange={e => setLinkedAccountId(e.target.value)} className={inputCls}>
-                {accounts.map(acc => (
-                  <option key={acc.id} value={acc.id}>{acc.name}</option>
-                ))}
-              </select>
+              <Select
+                value={linkedAccountId}
+                onChange={val => setLinkedAccountId(val)}
+                placeholder="Select account"
+                options={accounts.map(acc => ({ value: acc.id, label: acc.name }))}
+                className={inputCls}
+              />
             </div>
           </div>
 
@@ -306,15 +315,14 @@ export default function LoanModal({ isOpen, onClose, onSubmit, accounts }: LoanM
                       placeholder="Net g"
                       className="col-span-3 bg-white/5 border border-white/10 rounded-xl px-3 py-2 text-white text-sm font-mono"
                     />
-                    <select
-                      value={item.karat}
-                      onChange={e => updateItem(item.id, { karat: parseInt(e.target.value) })}
-                      className="col-span-3 bg-white/5 border border-white/10 rounded-xl px-2 py-2 text-white text-sm"
-                    >
-                      {KARATS.map(k => (
-                        <option key={k} value={k}>{k}K</option>
-                      ))}
-                    </select>
+                    <Select
+                      value={String(item.karat)}
+                      onChange={val => updateItem(item.id, { karat: parseInt(val) })}
+                      searchable={false}
+                      minMenuWidth={95}
+                      options={KARATS.map(k => ({ value: String(k), label: `${k}K` }))}
+                      className="col-span-3 w-full bg-white/5 border border-white/10 rounded-xl px-2.5 py-2 text-white text-sm"
+                    />
                     <button
                       type="button"
                       onClick={() => setItems(prev => (prev.length > 1 ? prev.filter(i => i.id !== item.id) : prev))}

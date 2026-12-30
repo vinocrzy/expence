@@ -13,6 +13,7 @@ import {
   Merge,
 } from 'lucide-react';
 import clsx from 'clsx';
+import Select from './ui/Select';
 import type { Category, Transaction, TransactionSplit } from '../lib/db-types';
 import {
   allocateRemainder,
@@ -406,21 +407,26 @@ export default function SplitTransactionForm({
                     className="w-2.5 h-2.5 rounded-full shrink-0 border border-white/10"
                     style={{ backgroundColor: selectedCat?.color || '#52525b' }}
                   />
-                  <select
+                  <Select
                     value={split.categoryId}
-                    onChange={(e) =>
-                      updateSplit(split.id, { categoryId: e.target.value, subCategoryId: undefined })
+                    onChange={(val) =>
+                      updateSplit(split.id, { categoryId: val, subCategoryId: undefined })
                     }
                     aria-label={`Split ${index + 1} category`}
+                    placeholder="Select Category"
+                    minMenuWidth={200}
+                    options={[
+                      { value: '', label: 'Select Category' },
+                      ...activeCategories.map((c) => ({
+                        value: c.id,
+                        label: c.name,
+                        color: c.color || undefined,
+                        icon: c.icon || undefined,
+                      })),
+                    ]}
+                    hideSelectedIcon
                     className="flex-1 min-w-0 bg-black/50 border border-white/10 rounded-xl px-2.5 py-2 text-xs text-white focus:outline-none focus:border-purple-500/70"
-                  >
-                    <option value="">Select Category</option>
-                    {activeCategories.map((c) => (
-                      <option key={c.id} value={c.id} className="bg-[#1c1c1e] text-white">
-                        {c.name}
-                      </option>
-                    ))}
-                  </select>
+                  />
                 </div>
 
                 <div className="relative w-28 sm:w-32 shrink-0">
@@ -453,23 +459,22 @@ export default function SplitTransactionForm({
 
               {/* Optional Sub-category selector */}
               {subCategories.length > 0 && (
-                <select
+                <Select
                   value={split.subCategoryId || ''}
-                  onChange={(e) =>
-                    updateSplit(split.id, { subCategoryId: e.target.value || undefined })
+                  onChange={(val) =>
+                    updateSplit(split.id, { subCategoryId: val || undefined })
                   }
                   aria-label={`Split ${index + 1} sub-category`}
+                  placeholder="Sub-category (optional)"
+                  options={[
+                    { value: '', label: 'Sub-category (optional)' },
+                    ...subCategories.map((sc) => ({
+                      value: sc.id,
+                      label: sc.name,
+                    })),
+                  ]}
                   className="w-full bg-black/40 border border-white/10 rounded-xl px-2.5 py-1.5 text-xs text-gray-200 focus:outline-none focus:border-purple-500/60"
-                >
-                  <option value="" className="bg-[#1c1c1e] text-gray-400">
-                    Sub-category (optional)
-                  </option>
-                  {subCategories.map((sc) => (
-                    <option key={sc.id} value={sc.id} className="bg-[#1c1c1e] text-white">
-                      {sc.name}
-                    </option>
-                  ))}
-                </select>
+                />
               )}
 
               {/* Row 2: Item note + % share + Fill Rest helper */}

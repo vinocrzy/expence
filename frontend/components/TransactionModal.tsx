@@ -9,6 +9,7 @@ import { events, EVENTS } from '../lib/events';
 import { usePiggyWithdrawalGuard } from './piggy/PiggyWithdrawalGuard';
 import SplitTransactionForm from './SplitTransactionForm';
 import SmartTransactionInput from './SmartTransactionInput';
+import Select from './ui/Select';
 import { isGeminiConfigured, type ExtractedPantryItem, type ParseResult } from '../app/actions/gemini-transaction';
 import {
   classifyGroceryTransaction,
@@ -600,29 +601,37 @@ function TransactionModal({
                       <div className="space-y-2">
                         <label className="text-sm font-medium text-gray-300">Category</label>
                         <div className="flex flex-col sm:flex-row gap-2">
-                            <select
+                            <Select
                               value={categoryId}
-                              onChange={(e) => { setCategoryId(e.target.value); setSubCategoryId(''); }}
-                              className="block w-full px-4 py-2 bg-black/50 border border-white/10 rounded-xl text-white focus:outline-none focus:ring-2 focus:ring-purple-500/50 focus:border-purple-500"
+                              onChange={(val) => { setCategoryId(val); setSubCategoryId(''); }}
                               required={!isSplit}
-                            >
-                              <option value="">Uncategorized</option>
-                              {filteredCategories.map(cat => (
-                                  <option key={cat.id} value={cat.id}>{cat.name}</option>
-                              ))}
-                            </select>
+                              containerClassName="w-full"
+                              placeholder="Uncategorized"
+                              options={[
+                                { value: '', label: 'Uncategorized' },
+                                ...filteredCategories.map(cat => ({
+                                  value: cat.id,
+                                  label: cat.name,
+                                  icon: cat.icon || undefined,
+                                })),
+                              ]}
+                              className="w-full px-4 py-2 bg-black/50 border border-white/10 rounded-xl text-white focus:outline-none focus:ring-2 focus:ring-purple-500/50 focus:border-purple-500"
+                            />
                             
                             {activeSubCategories.length > 0 && (
-                                 <select
+                                 <Select
                                     value={subCategoryId}
-                                    onChange={(e) => setSubCategoryId(e.target.value)}
-                                    className="block w-full sm:w-1/2 px-4 py-2 bg-black/50 border border-white/10 rounded-xl text-white focus:outline-none focus:ring-2 focus:ring-purple-500/50 focus:border-purple-500"
-                                  >
-                                    <option value="">Sub-category</option>
-                                    {activeSubCategories.map(sub => (
-                                        <option key={sub.id} value={sub.id}>{sub.name}</option>
-                                    ))}
-                                  </select>
+                                    onChange={(val) => setSubCategoryId(val)}
+                                    placeholder="Sub-category"
+                                    options={[
+                                      { value: '', label: 'Sub-category' },
+                                      ...activeSubCategories.map(sub => ({
+                                        value: sub.id,
+                                        label: sub.name,
+                                      })),
+                                    ]}
+                                    className="w-full sm:w-1/2 px-4 py-2 bg-black/50 border border-white/10 rounded-xl text-white focus:outline-none focus:ring-2 focus:ring-purple-500/50 focus:border-purple-500"
+                                  />
                             )}
                         </div>
                       </div>
@@ -731,16 +740,18 @@ function TransactionModal({
               {activeEvents.length > 0 && (
                  <div className="space-y-2">
                     <label className="text-sm font-medium text-gray-300">Tag Event (Optional)</label>
-                    <select
+                    <Select
                         value={selectedEventId}
-                        onChange={(e) => setSelectedEventId(e.target.value)}
-                        className="block w-full px-4 py-2 bg-black/50 border border-white/10 rounded-xl text-white focus:outline-none focus:ring-2 focus:ring-purple-500/50 focus:border-purple-500"
-                    >
-                        <option value="">None (Regular Budget)</option>
-                        {activeEvents.map(evt => (
-                            <option key={evt.id} value={evt.id}>{evt.name}</option>
-                        ))}
-                    </select>
+                        onChange={(val) => setSelectedEventId(val)}
+                        options={[
+                            { value: '', label: 'None (Regular Budget)' },
+                            ...activeEvents.map(evt => ({
+                                value: evt.id,
+                                label: evt.name,
+                            })),
+                        ]}
+                        className="w-full px-4 py-2 bg-black/50 border border-white/10 rounded-xl text-white focus:outline-none focus:ring-2 focus:ring-purple-500/50 focus:border-purple-500"
+                    />
                 </div>
               )}
 
@@ -750,18 +761,19 @@ function TransactionModal({
                     <label className="text-sm font-medium text-gray-300">
                         {type === 'TRANSFER' ? 'From Account' : 'Account'}
                     </label>
-                    <select
-                    value={accountId}
-                    onChange={(e) => setAccountId(e.target.value)}
-                    className={`block w-full px-4 py-2 bg-black/50 border border-white/10 rounded-xl text-white focus:outline-none focus:ring-2 focus:ring-purple-500/50 focus:border-purple-500 ${isEditMode ? 'opacity-50 cursor-not-allowed bg-gray-800' : ''}`}
-                    required
-                    disabled={isEditMode}
-                    >
-                    <option value="" disabled>Select Account</option>
-                    {accounts.map(acc => (
-                        <option key={acc.id} value={acc.id}>{acc.name} ({acc.currency}){acc.isPiggyBank ? ' · Piggy bank' : ''}</option>
-                    ))}
-                    </select>
+                    <Select
+                      value={accountId}
+                      onChange={(val) => setAccountId(val)}
+                      required
+                      disabled={isEditMode}
+                      containerClassName="w-full"
+                      placeholder="Select Account"
+                      options={accounts.map(acc => ({
+                        value: acc.id,
+                        label: `${acc.name} (${acc.currency})${acc.isPiggyBank ? ' · Piggy bank' : ''}`,
+                      }))}
+                      className={`w-full px-4 py-2 bg-black/50 border border-white/10 rounded-xl text-white focus:outline-none focus:ring-2 focus:ring-purple-500/50 focus:border-purple-500 ${isEditMode ? 'opacity-50 cursor-not-allowed bg-gray-800' : ''}`}
+                    />
                     {piggyWithdrawalSelected && (
                         <p className="flex items-start gap-1.5 text-xs text-pink-300 bg-pink-500/10 border border-pink-500/20 rounded-xl px-3 py-2">
                             <PiggyBank className="w-4 h-4 flex-shrink-0" />
@@ -773,18 +785,19 @@ function TransactionModal({
                 {type === 'TRANSFER' && (
                     <div className="space-y-2">
                         <label className="text-sm font-medium text-gray-300">To Account</label>
-                        <select
-                        value={transferAccountId}
-                        onChange={(e) => setTransferAccountId(e.target.value)}
-                        className={`block w-full px-4 py-2 bg-black/50 border border-white/10 rounded-xl text-white focus:outline-none focus:ring-2 focus:ring-purple-500/50 focus:border-purple-500 ${isEditMode ? 'opacity-50 cursor-not-allowed bg-gray-800' : ''}`}
-                        required
-                        disabled={isEditMode}
-                        >
-                        <option value="" disabled>Select Destination</option>
-                        {accounts.filter(a => a.id !== accountId).map(acc => (
-                            <option key={acc.id} value={acc.id}>{acc.name} ({acc.currency}){acc.isPiggyBank ? ' · Piggy bank' : ''}</option>
-                        ))}
-                        </select>
+                        <Select
+                          value={transferAccountId}
+                          onChange={(val) => setTransferAccountId(val)}
+                          required
+                          disabled={isEditMode}
+                          containerClassName="w-full"
+                          placeholder="Select Destination"
+                          options={accounts.filter(a => a.id !== accountId).map(acc => ({
+                            value: acc.id,
+                            label: `${acc.name} (${acc.currency})${acc.isPiggyBank ? ' · Piggy bank' : ''}`,
+                          }))}
+                          className={`w-full px-4 py-2 bg-black/50 border border-white/10 rounded-xl text-white focus:outline-none focus:ring-2 focus:ring-purple-500/50 focus:border-purple-500 ${isEditMode ? 'opacity-50 cursor-not-allowed bg-gray-800' : ''}`}
+                        />
                     </div>
                 )}
                 

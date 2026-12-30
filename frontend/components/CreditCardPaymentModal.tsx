@@ -2,6 +2,7 @@
 
 import { useState, useEffect } from 'react';
 import { X, ArrowRight } from 'lucide-react';
+import Select from './ui/Select';
 
 interface CreditCardPaymentModalProps {
   isOpen: boolean;
@@ -106,13 +107,16 @@ export default function CreditCardPaymentModal({ isOpen, onClose, onSubmit, acco
 
             <div className="space-y-2">
                  <label className="text-sm font-medium text-gray-300">Pay From (Bank Account)</label>
-                 <select value={sourceAccountId} onChange={e => setSourceAccountId(e.target.value)} className="w-full bg-gray-900 border border-gray-700 rounded-xl px-4 py-2 text-white">
-                    {accounts.map(acc => (
-                         <option key={acc.id} value={acc.id}>
-                            {acc.name} (₹{Number(acc.balance).toLocaleString()})
-                         </option>
-                    ))}
-                 </select>
+                 <Select
+                    value={sourceAccountId}
+                    onChange={(val) => setSourceAccountId(val)}
+                    placeholder="Select account"
+                    options={accounts.map(acc => ({
+                        value: acc.id,
+                        label: `${acc.name} (₹${Number(acc.balance).toLocaleString()})`,
+                    }))}
+                    className="w-full bg-gray-900 border border-gray-700 rounded-xl px-4 py-2 text-white"
+                 />
             </div>
 
             <div className="space-y-2">

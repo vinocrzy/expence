@@ -6,6 +6,7 @@ import { X, ArrowRight, Repeat2 } from 'lucide-react';
 import { budgetService } from '@/lib/localdb-services';
 import { events, EVENTS } from '@/lib/events';
 import type { EnvelopeState } from '@/lib/db-types';
+import Select from './ui/Select';
 
 interface Props {
   isOpen: boolean;
@@ -119,20 +120,23 @@ export default function EnvelopeTransferModal({
             <form onSubmit={handleSubmit} className="space-y-4">
               {/* From / Swap / To */}
               <div className="flex items-end gap-2">
-                <div className="flex-1">
+                <div className="flex-1 min-w-0">
                   <label className="block text-xs text-gray-400 mb-1">From envelope</label>
-                  <select
+                  <Select
                     value={fromId}
-                    onChange={(e) => setFromId(e.target.value)}
-                    className="w-full bg-[#2c2c2e] border border-white/10 rounded-xl p-3 text-sm appearance-none"
-                  >
-                    <option value="">Select…</option>
-                    {fundedEnvelopes.map((e) => (
-                      <option key={e.categoryId} value={e.categoryId}>
-                        {e.categoryName} (₹{e.available.toLocaleString()} avail.)
-                      </option>
-                    ))}
-                  </select>
+                    onChange={(val) => setFromId(val)}
+                    placeholder="Select…"
+                    minMenuWidth={200}
+                    options={[
+                      { value: '', label: 'Select…' },
+                      ...fundedEnvelopes.map((e) => ({
+                        value: e.categoryId,
+                        label: e.categoryName,
+                        description: `₹${e.available.toLocaleString()} avail.`,
+                      })),
+                    ]}
+                    className="w-full bg-[#2c2c2e] border border-white/10 rounded-xl p-3 text-sm text-white"
+                  />
                 </div>
 
                 <button
@@ -143,22 +147,24 @@ export default function EnvelopeTransferModal({
                   <ArrowRight className="h-4 w-4" />
                 </button>
 
-                <div className="flex-1">
+                <div className="flex-1 min-w-0">
                   <label className="block text-xs text-gray-400 mb-1">To envelope</label>
-                  <select
+                  <Select
                     value={toId}
-                    onChange={(e) => setToId(e.target.value)}
-                    className="w-full bg-[#2c2c2e] border border-white/10 rounded-xl p-3 text-sm appearance-none"
-                  >
-                    <option value="">Select…</option>
-                    {fundedEnvelopes
-                      .filter((e) => e.categoryId !== fromId)
-                      .map((e) => (
-                        <option key={e.categoryId} value={e.categoryId}>
-                          {e.categoryName}
-                        </option>
-                      ))}
-                  </select>
+                    onChange={(val) => setToId(val)}
+                    placeholder="Select…"
+                    minMenuWidth={200}
+                    options={[
+                      { value: '', label: 'Select…' },
+                      ...fundedEnvelopes
+                        .filter((e) => e.categoryId !== fromId)
+                        .map((e) => ({
+                          value: e.categoryId,
+                          label: e.categoryName,
+                        })),
+                    ]}
+                    className="w-full bg-[#2c2c2e] border border-white/10 rounded-xl p-3 text-sm text-white"
+                  />
                 </div>
               </div>
 

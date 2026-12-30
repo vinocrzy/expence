@@ -20,6 +20,7 @@ import { addStockTransaction } from '../lib/portfolio/repository';
 import { calculateIndianDeliveryCharges } from '../lib/portfolio/charges';
 import type { TransactionType, Exchange } from '../lib/portfolio/types';
 import { getHouseholdId } from '../lib/localdb-services';
+import Select from './ui/Select';
 
 interface Account {
   id: string;
@@ -988,19 +989,21 @@ export default function StockTransactionModal({
                 </div>
 
                 {linkToAccount && (
-                  <select
+                  <Select
                     value={accountId}
-                    onChange={(e) => setAccountId(e.target.value)}
+                    onChange={(val) => setAccountId(val)}
                     required={linkToAccount}
+                    placeholder="Select account"
+                    containerClassName="w-full"
+                    options={[
+                      { value: '', label: 'Select account' },
+                      ...accounts.map((account) => ({
+                        value: account.id,
+                        label: `${account.name} (${account.currency})`,
+                      })),
+                    ]}
                     className="w-full bg-black/30 border border-white/10 rounded-2xl px-4 py-3 text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
-                  >
-                    <option value="">Select account</option>
-                    {accounts.map((account) => (
-                      <option key={account.id} value={account.id}>
-                        {account.name} ({account.currency})
-                      </option>
-                    ))}
-                  </select>
+                  />
                 )}
 
                 {/* Notes */}

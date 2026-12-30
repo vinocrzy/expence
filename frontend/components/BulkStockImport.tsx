@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { addStockTransaction } from '../lib/portfolio/repository';
+import Select from './ui/Select';
 import type { Exchange, TransactionType } from '../lib/portfolio/types';
 import { getHouseholdId } from '../lib/localdb-services';
 
@@ -321,23 +322,29 @@ SELL,NSE,RELIANCE,3,2900.00,25.20,2025-03-10,Partial profit booking`;
                         <span className="shrink-0 h-6 w-6 rounded-lg bg-blue-600/20 text-blue-400 text-xs font-bold flex items-center justify-center">
                           {idx + 1}
                         </span>
-                        <select
+                        <Select
                           value={row.type}
-                          onChange={(e) => update(row.id, 'type', e.target.value)}
-                          className="bg-black/40 border border-white/10 rounded-xl px-2 py-2 text-xs text-white font-semibold"
-                        >
-                          <option value="BUY">BUY</option>
-                          <option value="SELL">SELL</option>
-                          <option value="RIGHTS">RIGHTS</option>
-                        </select>
-                        <select
+                          onChange={(val) => update(row.id, 'type', val)}
+                          searchable={false}
+                          minMenuWidth={110}
+                          options={[
+                            { value: 'BUY', label: 'BUY' },
+                            { value: 'SELL', label: 'SELL' },
+                            { value: 'RIGHTS', label: 'RIGHTS' },
+                          ]}
+                          className="bg-black/40 border border-white/10 rounded-xl px-2.5 py-2 text-xs text-white font-semibold shrink-0"
+                        />
+                        <Select
                           value={row.exchange}
-                          onChange={(e) => update(row.id, 'exchange', e.target.value)}
-                          className="bg-black/40 border border-white/10 rounded-xl px-2 py-2 text-xs text-white font-semibold"
-                        >
-                          <option value="NSE">NSE</option>
-                          <option value="BSE">BSE</option>
-                        </select>
+                          onChange={(val) => update(row.id, 'exchange', val)}
+                          searchable={false}
+                          minMenuWidth={95}
+                          options={[
+                            { value: 'NSE', label: 'NSE' },
+                            { value: 'BSE', label: 'BSE' },
+                          ]}
+                          className="bg-black/40 border border-white/10 rounded-xl px-2.5 py-2 text-xs text-white font-semibold shrink-0"
+                        />
                         <input
                           type="text"
                           value={row.symbol}

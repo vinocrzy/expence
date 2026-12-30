@@ -3,6 +3,7 @@ import { X, Calendar, DollarSign, RefreshCw, Tag, CreditCard } from 'lucide-reac
 import { RecurringTransaction, Category, Account } from '@/lib/db-types';
 import { recurringService, categoryService, accountService, getHouseholdId } from '@/lib/localdb-services';
 import { motion, AnimatePresence } from 'framer-motion';
+import Select from '@/components/ui/Select';
 
 interface Props {
   isOpen: boolean;
@@ -180,18 +181,20 @@ export default function RecurringModal({ isOpen, onClose, onSave, editingItem }:
                  <div>
                     <label className="block text-xs font-medium text-gray-400 mb-1 ml-1">Frequency</label>
                     <div className="relative">
-                        <div className="absolute left-4 top-1/2 -translate-y-1/2 text-gray-500">
+                        <div className="absolute left-4 top-1/2 -translate-y-1/2 text-gray-500 pointer-events-none z-10">
                             <RefreshCw className="w-4 h-4" />
                         </div>
-                        <select
+                        <Select
                             value={frequency}
-                            onChange={e => setFrequency(e.target.value as any)}
-                            className="w-full bg-black/20 border border-white/5 rounded-xl pl-10 pr-4 py-3 text-white appearance-none focus:outline-none focus:border-blue-500/50 transition-colors"
-                        >
-                            <option value="MONTHLY">Monthly</option>
-                            <option value="QUARTERLY">Quarterly</option>
-                            <option value="YEARLY">Yearly</option>
-                        </select>
+                            onChange={val => setFrequency(val as any)}
+                            searchable={false}
+                            options={[
+                                { value: 'MONTHLY', label: 'Monthly' },
+                                { value: 'QUARTERLY', label: 'Quarterly' },
+                                { value: 'YEARLY', label: 'Yearly' },
+                            ]}
+                            className="w-full bg-black/20 border border-white/5 rounded-xl pl-10 pr-4 py-3 text-white focus:outline-none focus:border-blue-500/50 transition-colors"
+                        />
                     </div>
                  </div>
                  <div>
@@ -217,32 +220,42 @@ export default function RecurringModal({ isOpen, onClose, onSave, editingItem }:
                     <label className="block text-xs font-medium text-gray-400 mb-1 ml-1">
                       {type === 'INCOME' ? 'Income Category (optional)' : 'Category'}
                     </label>
-                    <div className="relative">
-                        <div className="absolute left-4 top-1/2 -translate-y-1/2 text-gray-500">
-                            <Tag className="w-4 h-4" />
+                    <div>
+                        <div className="relative">
+                            <div className="absolute left-4 top-1/2 -translate-y-1/2 text-gray-500 pointer-events-none z-10">
+                                <Tag className="w-4 h-4" />
+                            </div>
+                            <Select
+                                value={categoryId}
+                                onChange={val => { setCategoryId(val); setSubCategoryId(''); }}
+                                required={type !== 'INCOME'}
+                                placeholder="Select Category"
+                                containerClassName="w-full"
+                                options={[
+                                    { value: '', label: 'Select Category' },
+                                    ...filteredCategories.map(c => ({
+                                        value: c.id,
+                                        label: c.name,
+                                        icon: c.icon || undefined,
+                                    })),
+                                ]}
+                                className="w-full bg-black/20 border border-white/5 rounded-xl pl-10 pr-4 py-3 text-white focus:outline-none focus:border-blue-500/50 transition-colors"
+                            />
                         </div>
-                        <select
-                            value={categoryId}
-                            onChange={e => { setCategoryId(e.target.value); setSubCategoryId(''); }}
-                            className="w-full bg-black/20 border border-white/5 rounded-xl pl-10 pr-4 py-3 text-white appearance-none focus:outline-none focus:border-blue-500/50 transition-colors"
-                            required={type !== 'INCOME'}
-                        >
-                            <option value="">Select Category</option>
-                            {filteredCategories.map(c => (
-                                <option key={c.id} value={c.id}>{c.icon} {c.name}</option>
-                            ))}
-                        </select>
                         {activeSubCategories.length > 0 && (
-                          <select
+                          <Select
                             value={subCategoryId}
-                            onChange={e => setSubCategoryId(e.target.value)}
-                            className="w-full mt-2 bg-black/20 border border-white/5 rounded-xl pl-4 pr-4 py-3 text-white appearance-none focus:outline-none focus:border-blue-500/50 transition-colors"
-                          >
-                            <option value="">Sub-category (optional)</option>
-                            {activeSubCategories.map(sub => (
-                              <option key={sub.id} value={sub.id}>{sub.name}</option>
-                            ))}
-                          </select>
+                            onChange={val => setSubCategoryId(val)}
+                            placeholder="Sub-category (optional)"
+                            options={[
+                              { value: '', label: 'Sub-category (optional)' },
+                              ...activeSubCategories.map(sub => ({
+                                value: sub.id,
+                                label: sub.name,
+                              })),
+                            ]}
+                            className="w-full mt-2 bg-black/20 border border-white/5 rounded-xl pl-4 pr-4 py-3 text-white focus:outline-none focus:border-blue-500/50 transition-colors"
+                          />
                         )}
                     </div>
                  </div>
@@ -251,19 +264,22 @@ export default function RecurringModal({ isOpen, onClose, onSave, editingItem }:
                       {type === 'INCOME' ? 'Credit To Account' : 'Pay From'}
                     </label>
                     <div className="relative">
-                         <div className="absolute left-4 top-1/2 -translate-y-1/2 text-gray-500">
+                         <div className="absolute left-4 top-1/2 -translate-y-1/2 text-gray-500 pointer-events-none z-10">
                             <CreditCard className="w-4 h-4" />
                         </div>
-                        <select
+                        <Select
                             value={accountId}
-                            onChange={e => setAccountId(e.target.value)}
-                            className="w-full bg-black/20 border border-white/5 rounded-xl pl-10 pr-4 py-3 text-white appearance-none focus:outline-none focus:border-blue-500/50 transition-colors"
-                        >
-                            <option value="">Select Account (Optional)</option>
-                            {accounts.map(a => (
-                                <option key={a.id} value={a.id}>{a.name} ({a.currency})</option>
-                            ))}
-                        </select>
+                            onChange={val => setAccountId(val)}
+                            placeholder="Select Account (Optional)"
+                            options={[
+                                { value: '', label: 'Select Account (Optional)' },
+                                ...accounts.map(a => ({
+                                    value: a.id,
+                                    label: `${a.name} (${a.currency})`,
+                                })),
+                            ]}
+                            className="w-full bg-black/20 border border-white/5 rounded-xl pl-10 pr-4 py-3 text-white focus:outline-none focus:border-blue-500/50 transition-colors"
+                        />
                     </div>
                  </div>
             </div>

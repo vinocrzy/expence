@@ -21,6 +21,7 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
+import Select from '@/components/ui/Select';
 import {
   computeItemPriceHistory,
   formatUnitPriceLabel,
@@ -488,29 +489,34 @@ export default function ItemInsightsModal({
                           />
                         </div>
 
-                        <select
+                        <Select
                           value={txCategoryFilter}
-                          onChange={(e) => {
-                            setTxCategoryFilter(e.target.value);
+                          onChange={(val) => {
+                            setTxCategoryFilter(val);
                             setSelectedTxId('');
                           }}
                           aria-label="Filter transactions by category"
-                          className="sm:w-44 px-3 py-2 rounded-xl bg-black/50 border border-white/10 text-xs text-white focus:outline-none focus:ring-1 focus:ring-sky-500/40 shrink-0"
-                        >
-                          <option value="ALL" className="bg-[#18181b]">
-                            All Categories ({unlinkedExpenseTransactions.length})
-                          </option>
-                          {txCategoryOptions.opts.map((opt) => (
-                            <option key={opt.id} value={opt.id} className="bg-[#18181b]">
-                              {opt.name} ({opt.count})
-                            </option>
-                          ))}
-                          {txCategoryOptions.uncategorizedCount > 0 && (
-                            <option value="UNCATEGORIZED" className="bg-[#18181b]">
-                              Uncategorized ({txCategoryOptions.uncategorizedCount})
-                            </option>
-                          )}
-                        </select>
+                          minMenuWidth={200}
+                          options={[
+                            {
+                              value: 'ALL',
+                              label: `All Categories (${unlinkedExpenseTransactions.length})`,
+                            },
+                            ...txCategoryOptions.opts.map((opt) => ({
+                              value: opt.id,
+                              label: `${opt.name} (${opt.count})`,
+                            })),
+                            ...(txCategoryOptions.uncategorizedCount > 0
+                              ? [
+                                  {
+                                    value: 'UNCATEGORIZED',
+                                    label: `Uncategorized (${txCategoryOptions.uncategorizedCount})`,
+                                  },
+                                ]
+                              : []),
+                          ]}
+                          className="w-full sm:w-44 px-3 py-2 rounded-xl bg-black/50 border border-white/10 text-xs text-white focus:outline-none focus:ring-1 focus:ring-sky-500/40 shrink-0"
+                        />
                       </div>
 
                       <div className="max-h-40 overflow-y-auto space-y-1 pr-1">
@@ -596,18 +602,21 @@ export default function ItemInsightsModal({
                               <label className="block text-[10px] font-semibold text-gray-400 mb-1">
                                 Unit
                               </label>
-                              <select
+                              <Select
                                 value={unitInput}
-                                onChange={(e) => setUnitInput(e.target.value as DisplayUnit)}
+                                onChange={(val) => setUnitInput(val as DisplayUnit)}
+                                searchable={false}
+                                minMenuWidth={100}
+                                options={[
+                                  { value: 'kg', label: 'kg' },
+                                  { value: 'g', label: 'g' },
+                                  { value: 'L', label: 'L' },
+                                  { value: 'ml', label: 'ml' },
+                                  { value: 'pcs', label: 'pcs' },
+                                  { value: 'pack', label: 'pack' },
+                                ]}
                                 className="w-full px-2 py-1.5 rounded-xl bg-black/50 border border-white/10 text-xs text-white focus:outline-none focus:ring-1 focus:ring-sky-500/40"
-                              >
-                                <option value="kg" className="bg-[#18181b]">kg</option>
-                                <option value="g" className="bg-[#18181b]">g</option>
-                                <option value="L" className="bg-[#18181b]">L</option>
-                                <option value="ml" className="bg-[#18181b]">ml</option>
-                                <option value="pcs" className="bg-[#18181b]">pcs</option>
-                                <option value="pack" className="bg-[#18181b]">pack</option>
-                              </select>
+                              />
                             </div>
                           </div>
 

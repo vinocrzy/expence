@@ -2,6 +2,7 @@
 
 import { useState, useEffect } from 'react';
 import { X, EyeOff } from 'lucide-react';
+import Select from './ui/Select';
 
 interface AccountModalProps {
   isOpen: boolean;
@@ -96,17 +97,19 @@ export default function AccountModal({ isOpen, onClose, onSubmit, initialData }:
 
           <div className="space-y-2">
             <label className="text-sm font-medium text-gray-300">Account Type</label>
-            <select
+            <Select
               value={type}
-              onChange={(e) => setType(e.target.value)}
-              className="block w-full px-4 py-2 bg-gray-900 border border-gray-700 rounded-xl text-white focus:outline-none focus:ring-2 focus:ring-purple-500/50 focus:border-purple-500"
-            >
-              <option value="BANK">Bank Account</option>
-              <option value="CREDIT_CARD">Credit Card</option>
-              <option value="CASH_RESERVE">Cash Reserve</option>
-              <option value="INVESTMENT">Investment</option>
-              <option value="LOAN">Loan</option>
-            </select>
+              onChange={(val) => setType(val)}
+              searchable={false}
+              options={[
+                { value: 'BANK', label: 'Bank Account' },
+                { value: 'CREDIT_CARD', label: 'Credit Card' },
+                { value: 'CASH_RESERVE', label: 'Cash Reserve' },
+                { value: 'INVESTMENT', label: 'Investment' },
+                { value: 'LOAN', label: 'Loan' },
+              ]}
+              className="w-full px-4 py-2 bg-gray-900 border border-gray-700 rounded-xl text-white focus:outline-none focus:ring-2 focus:ring-purple-500/50 focus:border-purple-500"
+            />
           </div>
 
           <div className="grid grid-cols-2 gap-4">
@@ -124,16 +127,18 @@ export default function AccountModal({ isOpen, onClose, onSubmit, initialData }:
             </div>
             <div className="space-y-2">
                 <label className="text-sm font-medium text-gray-300">Currency</label>
-                <select
-                value={currency}
-                onChange={(e) => setCurrency(e.target.value)}
-                className="block w-full px-4 py-2 bg-gray-900 border border-gray-700 rounded-xl text-white focus:outline-none focus:ring-2 focus:ring-purple-500/50 focus:border-purple-500"
-                >
-                <option value="INR">INR (₹)</option>
-                <option value="USD">USD ($)</option>
-                <option value="EUR">EUR (€)</option>
-                <option value="GBP">GBP (£)</option>
-                </select>
+                <Select
+                  value={currency}
+                  onChange={(val) => setCurrency(val)}
+                  searchable={false}
+                  options={[
+                    { value: 'INR', label: 'INR (₹)' },
+                    { value: 'USD', label: 'USD ($)' },
+                    { value: 'EUR', label: 'EUR (€)' },
+                    { value: 'GBP', label: 'GBP (£)' },
+                  ]}
+                  className="w-full px-4 py-2 bg-gray-900 border border-gray-700 rounded-xl text-white focus:outline-none focus:ring-2 focus:ring-purple-500/50 focus:border-purple-500"
+                />
             </div>
           </div>
 

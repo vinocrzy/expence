@@ -2,6 +2,7 @@
 
 import { useState, useEffect, useMemo } from 'react';
 import { X, PackagePlus, Save, Sparkles } from 'lucide-react';
+import Select from '@/components/ui/Select';
 import {
   PANTRY_CATEGORIES,
   PANTRY_CATEGORY_META,
@@ -310,17 +311,13 @@ export default function AddPantryItemModal({
               <label className="block text-xs font-semibold text-gray-400 mb-1.5">
                 Unit
               </label>
-              <select
+              <Select
                 value={unit}
-                onChange={(e) => setUnit(e.target.value as PantryBaseUnit)}
+                onChange={(val) => setUnit(val as PantryBaseUnit)}
+                searchable={false}
+                options={UNITS.map((u) => ({ value: u.value, label: u.label }))}
                 className="w-full px-3 py-2.5 rounded-xl bg-black/40 border border-white/10 text-sm text-white focus:outline-none focus:ring-2 focus:ring-emerald-500/40"
-              >
-                {UNITS.map((u) => (
-                  <option key={u.value} value={u.value} className="bg-[#18181b]">
-                    {u.label}
-                  </option>
-                ))}
-              </select>
+              />
             </div>
           </div>
 

@@ -23,6 +23,7 @@ import {
 } from 'lucide-react';
 import Navbar from '@/components/Navbar';
 import NativeHeader from '@/components/dashboard/NativeHeader';
+import Select from '@/components/ui/Select';
 import { useCategories, useBudgets } from '@/hooks/useLocalData';
 import { budgetService } from '@/lib/localdb-services';
 import type {
@@ -436,21 +437,21 @@ function SmartBudgetBuilderInner() {
               </div>
 
               {isSinking && (
-                <select
-                  value={item.cadenceMonths}
-                  onChange={(e) =>
+                <Select
+                  value={String(item.cadenceMonths)}
+                  onChange={(val) =>
                     updateItem(item.id, {
-                      cadenceMonths: Number(e.target.value) as SmartCadenceMonths,
+                      cadenceMonths: Number(val) as SmartCadenceMonths,
                     })
                   }
+                  searchable={false}
+                  minMenuWidth={150}
+                  options={([2, 3, 6, 12] as SmartCadenceMonths[]).map((c) => ({
+                    value: String(c),
+                    label: CADENCE_LABELS[c],
+                  }))}
                   className="bg-[#1c1c1e] border border-white/10 rounded-lg px-2 py-1 text-[11px] text-purple-300 font-semibold focus:outline-none"
-                >
-                  {([2, 3, 6, 12] as SmartCadenceMonths[]).map((c) => (
-                    <option key={c} value={c} className="bg-[#1c1c1e]">
-                      {CADENCE_LABELS[c]}
-                    </option>
-                  ))}
-                </select>
+                />
               )}
 
               <span className="text-[11px] font-mono text-gray-400">
@@ -544,25 +545,30 @@ function SmartBudgetBuilderInner() {
                   <label className="text-[10px] font-bold uppercase tracking-wider text-gray-500 block mb-1">
                     Planning Mode
                   </label>
-                  <select
+                  <Select
                     value={item.rangeStrategy || (isSinking ? 'CONSERVATIVE' : 'AVERAGE')}
-                    onChange={(e) =>
+                    onChange={(val) =>
                       updateItem(item.id, {
-                        rangeStrategy: e.target.value as SmartRangeStrategy,
+                        rangeStrategy: val as SmartRangeStrategy,
                       })
                     }
-                    className="w-full bg-[#1c1c1e] border border-white/10 rounded-xl px-2.5 py-2 text-white focus:outline-none"
-                  >
-                    <option value="CONSERVATIVE" className="bg-[#1c1c1e]">
-                      Conservative (Plan Max ₹{(item.maxAmount ?? 0).toLocaleString('en-IN')})
-                    </option>
-                    <option value="AVERAGE" className="bg-[#1c1c1e]">
-                      Average (Midpoint ₹{Math.round(((item.minAmount ?? 0) + (item.maxAmount ?? 0)) / 2).toLocaleString('en-IN')})
-                    </option>
-                    <option value="MINIMUM" className="bg-[#1c1c1e]">
-                      Minimum (Plan Min ₹{(item.minAmount ?? 0).toLocaleString('en-IN')})
-                    </option>
-                  </select>
+                    searchable={false}
+                    options={[
+                      {
+                        value: 'CONSERVATIVE',
+                        label: `Conservative (Plan Max ₹${(item.maxAmount ?? 0).toLocaleString('en-IN')})`,
+                      },
+                      {
+                        value: 'AVERAGE',
+                        label: `Average (Midpoint ₹${Math.round(((item.minAmount ?? 0) + (item.maxAmount ?? 0)) / 2).toLocaleString('en-IN')})`,
+                      },
+                      {
+                        value: 'MINIMUM',
+                        label: `Minimum (Plan Min ₹${(item.minAmount ?? 0).toLocaleString('en-IN')})`,
+                      },
+                    ]}
+                    className="w-full bg-[#1c1c1e] border border-white/10 rounded-xl px-2.5 py-2 text-white text-xs focus:outline-none"
+                  />
                 </div>
               )}
 
@@ -605,26 +611,24 @@ function SmartBudgetBuilderInner() {
                 <label className="text-[10px] font-bold uppercase tracking-wider text-gray-500 block mb-1">
                   Link Expense Category
                 </label>
-                <select
+                <Select
                   value={item.categoryId || ''}
-                  onChange={(e) =>
+                  onChange={(val) =>
                     updateItem(item.id, {
-                      categoryId: e.target.value || undefined,
+                      categoryId: val || undefined,
                       subCategoryId: undefined,
                     })
                   }
-                  className="w-full bg-[#1c1c1e] border border-white/10 rounded-xl px-2.5 py-2 text-white focus:outline-none"
-                >
-                  <option value="" className="bg-[#1c1c1e]">
-                    Auto-match by keywords
-                  </option>
-                  {expenseCategories.map((c: Category) => (
-                    <option key={c.id} value={c.id} className="bg-[#1c1c1e]">
-                      {c.icon ? `${c.icon} ` : ''}
-                      {c.name}
-                    </option>
-                  ))}
-                </select>
+                  options={[
+                    { value: '', label: 'Auto-match by keywords' },
+                    ...expenseCategories.map((c: Category) => ({
+                      value: c.id,
+                      label: c.name,
+                      icon: c.icon || undefined,
+                    })),
+                  ]}
+                  className="w-full bg-[#1c1c1e] border border-white/10 rounded-xl px-2.5 py-2 text-white text-xs focus:outline-none"
+                />
               </div>
 
               {selectedCat?.subCategories && selectedCat.subCategories.length > 0 && (
@@ -632,24 +636,22 @@ function SmartBudgetBuilderInner() {
                   <label className="text-[10px] font-bold uppercase tracking-wider text-gray-500 block mb-1">
                     Sub-Category (Optional)
                   </label>
-                  <select
+                  <Select
                     value={item.subCategoryId || ''}
-                    onChange={(e) =>
+                    onChange={(val) =>
                       updateItem(item.id, {
-                        subCategoryId: e.target.value || undefined,
+                        subCategoryId: val || undefined,
                       })
                     }
-                    className="w-full bg-[#1c1c1e] border border-white/10 rounded-xl px-2.5 py-2 text-white focus:outline-none"
-                  >
-                    <option value="" className="bg-[#1c1c1e]">
-                      Any sub-category
-                    </option>
-                    {selectedCat.subCategories.map((sub) => (
-                      <option key={sub.id} value={sub.id} className="bg-[#1c1c1e]">
-                        {sub.name}
-                      </option>
-                    ))}
-                  </select>
+                    options={[
+                      { value: '', label: 'Any sub-category' },
+                      ...selectedCat.subCategories.map((sub) => ({
+                        value: sub.id,
+                        label: sub.name,
+                      })),
+                    ]}
+                    className="w-full bg-[#1c1c1e] border border-white/10 rounded-xl px-2.5 py-2 text-white text-xs focus:outline-none"
+                  />
                 </div>
               )}
 
@@ -922,21 +924,24 @@ function SmartBudgetBuilderInner() {
                             </>
                           )}
                         </button>
-                        <select
+                        <Select
                           value={src.frequency}
-                          onChange={(e) =>
+                          onChange={(val) =>
                             updateIncome(src.id, {
-                              frequency: e.target.value as SmartIncomeFrequency,
+                              frequency: val as SmartIncomeFrequency,
                             })
                           }
+                          searchable={false}
+                          minMenuWidth={130}
+                          options={[
+                            { value: 'MONTHLY', label: 'Monthly' },
+                            { value: 'BI_MONTHLY', label: 'Bi-monthly' },
+                            { value: 'QUARTERLY', label: 'Quarterly' },
+                            { value: 'HALF_YEARLY', label: 'Half-yearly' },
+                            { value: 'YEARLY', label: 'Yearly' },
+                          ]}
                           className="bg-[#1c1c1e] border border-white/10 rounded-lg px-2 py-0.5 text-[11px] text-gray-300 focus:outline-none"
-                        >
-                          <option value="MONTHLY" className="bg-[#1c1c1e]">Monthly</option>
-                          <option value="BI_MONTHLY" className="bg-[#1c1c1e]">Bi-monthly</option>
-                          <option value="QUARTERLY" className="bg-[#1c1c1e]">Quarterly</option>
-                          <option value="HALF_YEARLY" className="bg-[#1c1c1e]">Half-yearly</option>
-                          <option value="YEARLY" className="bg-[#1c1c1e]">Yearly</option>
-                        </select>
+                        />
                       </div>
                     </div>
 
@@ -979,23 +984,23 @@ function SmartBudgetBuilderInner() {
                         <label className="text-[10px] font-bold uppercase tracking-wider text-gray-500 block mb-1">
                           Link Income Category
                         </label>
-                        <select
+                        <Select
                           value={src.categoryId || ''}
-                          onChange={(e) =>
+                          onChange={(val) =>
                             updateIncome(src.id, {
-                              categoryId: e.target.value || undefined,
+                              categoryId: val || undefined,
                             })
                           }
-                          className="w-full bg-[#1c1c1e] border border-white/10 rounded-xl px-2.5 py-2 text-white focus:outline-none"
-                        >
-                          <option value="" className="bg-[#1c1c1e]">Auto-match by keywords</option>
-                          {incomeCategories.map((c: Category) => (
-                            <option key={c.id} value={c.id} className="bg-[#1c1c1e]">
-                              {c.icon ? `${c.icon} ` : ''}
-                              {c.name}
-                            </option>
-                          ))}
-                        </select>
+                          options={[
+                            { value: '', label: 'Auto-match by keywords' },
+                            ...incomeCategories.map((c: Category) => ({
+                              value: c.id,
+                              label: c.name,
+                              icon: c.icon || undefined,
+                            })),
+                          ]}
+                          className="w-full bg-[#1c1c1e] border border-white/10 rounded-xl px-2.5 py-2 text-white text-xs focus:outline-none"
+                        />
                       </div>
                       <div>
                         <label className="text-[10px] font-bold uppercase tracking-wider text-gray-500 block mb-1">

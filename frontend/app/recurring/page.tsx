@@ -22,6 +22,7 @@ import { events, EVENTS } from '@/lib/events';
 import { RecurringTransaction, Account } from '@/lib/db-types';
 import RecurringModal from '@/components/RecurringModal';
 import NativeHeader from '@/components/dashboard/NativeHeader';
+import Select from '@/components/ui/Select';
 import { useSearchParams } from 'next/navigation';
 import Navbar from '@/components/Navbar';
 import { fadeInUp, staggerContainer } from '@/lib/motion';
@@ -356,20 +357,19 @@ export default function RecurringPage() {
               <label className="block text-[11px] font-bold uppercase tracking-wider text-gray-400 mb-1.5">
                 Pay From Account
               </label>
-              <select
+              <Select
                 value={selectedPayAccount}
-                onChange={(e) => setSelectedPayAccount(e.target.value)}
+                onChange={(val) => setSelectedPayAccount(val)}
+                placeholder="Select Account"
+                options={[
+                  { value: '', label: 'Select Account' },
+                  ...accounts.map((acc) => ({
+                    value: acc.id,
+                    label: `${acc.name} (${acc.currency})`,
+                  })),
+                ]}
                 className="w-full bg-white/5 border border-white/10 rounded-2xl px-4 py-3 text-white text-sm focus:outline-none focus:border-blue-500 transition-colors"
-              >
-                <option value="" className="bg-[#1c1c1e]">
-                  Select Account
-                </option>
-                {accounts.map((acc) => (
-                  <option key={acc.id} value={acc.id} className="bg-[#1c1c1e]">
-                    {acc.name} ({acc.currency})
-                  </option>
-                ))}
-              </select>
+              />
             </div>
 
             <div className="flex gap-2.5">

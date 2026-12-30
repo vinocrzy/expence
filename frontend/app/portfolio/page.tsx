@@ -27,6 +27,7 @@ import BulkStockImport from '../../components/BulkStockImport';
 import StockCard from '../../components/StockCard';
 import PortfolioSummaryWidget from '../../components/PortfolioSummaryWidget';
 import LoadingScreen from '../../components/ui/LoadingScreen';
+import Select from '../../components/ui/Select';
 import NativeHeader from '../../components/dashboard/NativeHeader';
 import type { TransactionType } from '../../lib/portfolio/types';
 
@@ -407,25 +408,29 @@ export default function PortfolioPage() {
                   />
                 </div>
                 <div className="grid grid-cols-2 gap-3">
-                  <select
+                  <Select
                     value={sortBy}
-                    onChange={(e) => setSortBy(e.target.value as typeof sortBy)}
-                    className="bg-black/30 border border-white/10 rounded-2xl px-4 py-3 text-white focus:outline-none focus:ring-2 focus:ring-blue-500 text-sm"
-                  >
-                    <option value="value">Sort by Value</option>
-                    <option value="pnl">Sort by Overall P&amp;L</option>
-                    <option value="day">Sort by Day&apos;s P&amp;L</option>
-                    <option value="symbol">Sort by Symbol</option>
-                  </select>
-                  <select
+                    onChange={(val) => setSortBy(val as typeof sortBy)}
+                    searchable={false}
+                    options={[
+                      { value: 'value', label: 'Sort by Value' },
+                      { value: 'pnl', label: 'Sort by Overall P&L' },
+                      { value: 'day', label: "Sort by Day's P&L" },
+                      { value: 'symbol', label: 'Sort by Symbol' },
+                    ]}
+                    className="w-full bg-black/30 border border-white/10 rounded-2xl px-4 py-3 text-white focus:outline-none focus:ring-2 focus:ring-blue-500 text-sm"
+                  />
+                  <Select
                     value={filterProfit}
-                    onChange={(e) => setFilterProfit(e.target.value as typeof filterProfit)}
-                    className="bg-black/30 border border-white/10 rounded-2xl px-4 py-3 text-white focus:outline-none focus:ring-2 focus:ring-blue-500 text-sm"
-                  >
-                    <option value="all">All Holdings</option>
-                    <option value="profit">Profit Only</option>
-                    <option value="loss">Loss Only</option>
-                  </select>
+                    onChange={(val) => setFilterProfit(val as typeof filterProfit)}
+                    searchable={false}
+                    options={[
+                      { value: 'all', label: 'All Holdings' },
+                      { value: 'profit', label: 'Profit Only' },
+                      { value: 'loss', label: 'Loss Only' },
+                    ]}
+                    className="w-full bg-black/30 border border-white/10 rounded-2xl px-4 py-3 text-white focus:outline-none focus:ring-2 focus:ring-blue-500 text-sm"
+                  />
                 </div>
               </div>
             )}

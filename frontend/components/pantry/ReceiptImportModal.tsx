@@ -23,6 +23,7 @@ import {
 import { pantryService, type IngestItemInput } from '@/lib/pantry-service';
 import { getHouseholdId, transactionService } from '@/lib/localdb-services';
 import { events, EVENTS } from '@/lib/events';
+import Select from '@/components/ui/Select';
 import type { Account, Category, CreditCard, Transaction } from '@/lib/db-types';
 
 interface ReceiptImportModalProps {
@@ -524,30 +525,31 @@ export default function ReceiptImportModal({
                       placeholder="Total ₹ amount"
                       className="px-3 py-2 rounded-xl bg-black/40 border border-white/10 text-xs text-white font-mono placeholder-gray-500 focus:outline-none focus:ring-1 focus:ring-emerald-500/40"
                     />
-                    <select
+                    <Select
                       value={selectedAccountId}
-                      onChange={(e) => setSelectedAccountId(e.target.value)}
-                      className="px-3 py-2 rounded-xl bg-black/40 border border-white/10 text-xs text-white focus:outline-none focus:ring-1 focus:ring-emerald-500/40"
-                    >
-                      <option value="">Select Account</option>
-                      {paymentOptions.map((opt) => (
-                        <option key={opt.id} value={opt.id} className="bg-[#18181b]">
-                          {opt.label}
-                        </option>
-                      ))}
-                    </select>
-                    <select
+                      onChange={(val) => setSelectedAccountId(val)}
+                      options={[
+                        { value: '', label: 'Select Account' },
+                        ...paymentOptions.map((opt) => ({
+                          value: opt.id,
+                          label: opt.label,
+                        })),
+                      ]}
+                      className="w-full px-3 py-2 rounded-xl bg-black/40 border border-white/10 text-xs text-white focus:outline-none focus:ring-1 focus:ring-emerald-500/40"
+                    />
+                    <Select
                       value={selectedCategoryId}
-                      onChange={(e) => setSelectedCategoryId(e.target.value)}
-                      className="px-3 py-2 rounded-xl bg-black/40 border border-white/10 text-xs text-white focus:outline-none focus:ring-1 focus:ring-emerald-500/40"
-                    >
-                      <option value="">Uncategorized</option>
-                      {expenseCategories.map((c) => (
-                        <option key={c.id} value={c.id} className="bg-[#18181b]">
-                          {c.name}
-                        </option>
-                      ))}
-                    </select>
+                      onChange={(val) => setSelectedCategoryId(val)}
+                      options={[
+                        { value: '', label: 'Uncategorized' },
+                        ...expenseCategories.map((c) => ({
+                          value: c.id,
+                          label: c.name,
+                          icon: c.icon || undefined,
+                        })),
+                      ]}
+                      className="w-full px-3 py-2 rounded-xl bg-black/40 border border-white/10 text-xs text-white focus:outline-none focus:ring-1 focus:ring-emerald-500/40"
+                    />
                     <input
                       type="date"
                       value={receiptDate}

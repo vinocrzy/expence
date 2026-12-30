@@ -6,6 +6,7 @@ import { Transaction, Category } from '../lib/db-types';
 import { transactionService } from '../lib/localdb-services';
 import { events, EVENTS } from '../lib/events';
 import { getSplitPreviewLabel } from '../lib/split-utils';
+import Select from './ui/Select';
 
 interface QuickEditModalProps {
   isOpen: boolean;
@@ -121,32 +122,37 @@ export default function QuickEditModal({
                 {/* Category */}
                 <div className="space-y-1.5">
                     <label className="text-xs font-semibold text-gray-400 uppercase tracking-wider">Category</label>
-                    <select
+                    <Select
                         value={categoryId}
-                        onChange={(e) => { setCategoryId(e.target.value); setSubCategoryId(''); }}
-                        className="block w-full px-3.5 py-2.5 bg-white/5 border border-white/10 rounded-2xl text-white focus:outline-none focus:ring-2 focus:ring-purple-500/40"
-                    >
-                        <option value="" className="bg-[#1c1c1e]">Uncategorized</option>
-                        {filteredCategories.map(c => (
-                            <option key={c.id} value={c.id} className="bg-[#1c1c1e]">{c.name}</option>
-                        ))}
-                    </select>
+                        onChange={(val) => { setCategoryId(val); setSubCategoryId(''); }}
+                        options={[
+                            { value: '', label: 'Uncategorized' },
+                            ...filteredCategories.map(c => ({
+                                value: c.id,
+                                label: c.name,
+                                icon: c.icon || undefined,
+                            })),
+                        ]}
+                        className="w-full px-3.5 py-2.5 bg-white/5 border border-white/10 rounded-2xl text-white focus:outline-none focus:ring-2 focus:ring-purple-500/40"
+                    />
                 </div>
 
                 {/* Sub-Category */}
                 {activeSubCategories.length > 0 && (
                     <div className="space-y-1.5 animate-in slide-in-from-top-2 fade-in">
                         <label className="text-xs font-semibold text-gray-400 uppercase tracking-wider">Sub-Category</label>
-                        <select
+                        <Select
                             value={subCategoryId}
-                            onChange={(e) => setSubCategoryId(e.target.value)}
-                            className="block w-full px-3.5 py-2.5 bg-white/5 border border-white/10 rounded-2xl text-white focus:outline-none focus:ring-2 focus:ring-purple-500/40"
-                        >
-                            <option value="" className="bg-[#1c1c1e]">None</option>
-                            {activeSubCategories.map(s => (
-                                <option key={s.id} value={s.id} className="bg-[#1c1c1e]">{s.name}</option>
-                            ))}
-                        </select>
+                            onChange={(val) => setSubCategoryId(val)}
+                            options={[
+                                { value: '', label: 'None' },
+                                ...activeSubCategories.map(s => ({
+                                    value: s.id,
+                                    label: s.name,
+                                })),
+                            ]}
+                            className="w-full px-3.5 py-2.5 bg-white/5 border border-white/10 rounded-2xl text-white focus:outline-none focus:ring-2 focus:ring-purple-500/40"
+                        />
                     </div>
                 )}
               </>

@@ -19,6 +19,7 @@ import { getHouseholdId, transactionService } from '@/lib/localdb-services';
 import { pantryService } from '@/lib/pantry-service';
 import { events, EVENTS } from '@/lib/events';
 import type { Account, Category, CreditCard, Transaction } from '@/lib/db-types';
+import Select from '@/components/ui/Select';
 
 interface ShoppingListModalProps {
   isOpen: boolean;
@@ -305,30 +306,31 @@ export default function ShoppingListModal({
                       placeholder={selectedEstimate > 0 ? `Est. ${Math.round(selectedEstimate)}` : 'Total ₹'}
                       className="px-3 py-2 rounded-xl bg-black/40 border border-white/10 text-xs font-mono text-white placeholder-gray-500 focus:outline-none focus:ring-1 focus:ring-emerald-500/40"
                     />
-                    <select
+                    <Select
                       value={accountId}
-                      onChange={(e) => setAccountId(e.target.value)}
-                      className="px-3 py-2 rounded-xl bg-black/40 border border-white/10 text-xs text-white focus:outline-none focus:ring-1 focus:ring-emerald-500/40"
-                    >
-                      <option value="">Account</option>
-                      {paymentOptions.map((opt) => (
-                        <option key={opt.id} value={opt.id} className="bg-[#18181b]">
-                          {opt.label}
-                        </option>
-                      ))}
-                    </select>
-                    <select
+                      onChange={(val) => setAccountId(val)}
+                      options={[
+                        { value: '', label: 'Account' },
+                        ...paymentOptions.map((opt) => ({
+                          value: opt.id,
+                          label: opt.label,
+                        })),
+                      ]}
+                      className="w-full px-3 py-2 rounded-xl bg-black/40 border border-white/10 text-xs text-white focus:outline-none focus:ring-1 focus:ring-emerald-500/40"
+                    />
+                    <Select
                       value={categoryId}
-                      onChange={(e) => setCategoryId(e.target.value)}
-                      className="px-3 py-2 rounded-xl bg-black/40 border border-white/10 text-xs text-white focus:outline-none focus:ring-1 focus:ring-emerald-500/40"
-                    >
-                      <option value="">Category</option>
-                      {expenseCategories.map((c) => (
-                        <option key={c.id} value={c.id} className="bg-[#18181b]">
-                          {c.name}
-                        </option>
-                      ))}
-                    </select>
+                      onChange={(val) => setCategoryId(val)}
+                      options={[
+                        { value: '', label: 'Category' },
+                        ...expenseCategories.map((c) => ({
+                          value: c.id,
+                          label: c.name,
+                          icon: c.icon || undefined,
+                        })),
+                      ]}
+                      className="w-full px-3 py-2 rounded-xl bg-black/40 border border-white/10 text-xs text-white focus:outline-none focus:ring-1 focus:ring-emerald-500/40"
+                    />
                   </div>
                 )}
               </div>
