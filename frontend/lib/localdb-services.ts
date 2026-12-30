@@ -27,13 +27,12 @@ import type {
   Household,
   SharedTransaction,
   SharedAccountBalance,
-  EnvelopeConfig,
   EnvelopeTransfer,
   EnvelopeState,
   HouseholdSettings,
   SalaryCycleSettings,
 } from './db-types';
-import { buildInitialEnvelopeConfig, applyRollover, calculateEnvelopeState, getBudgetPeriodWindow } from './budget-engine';
+import { applyRollover, calculateEnvelopeState, getBudgetPeriodWindow } from './budget-engine';
 import { getSplitPreviewLabel, normalizeSplits, validateSplitPayload } from './split-utils';
 import {
   getIncognitoIds,
@@ -1301,57 +1300,7 @@ export const budgetService = {
       return result.docs as unknown as Budget[];
   },
 
-  async addPlanItem(budgetId: string, item: any): Promise<any> {
-    const doc = await budgetsDB.get(budgetId) as any;
-    const planItems = doc.planItems || [];
-    const newItem = { ...item, id: generateId() };
-    const updated = {
-        ...doc,
-        planItems: [...planItems, newItem],
-        updatedAt: new Date().toISOString(),
-        _rev: doc._rev
-    };
-    await budgetsDB.put(updated);
-    return newItem;
-  },
-
-  async removePlanItem(budgetId: string, itemId: string): Promise<void> {
-    const doc = await budgetsDB.get(budgetId) as any;
-    const planItems = (doc.planItems || []).filter((i: any) => i.id !== itemId);
-    const updated = {
-        ...doc,
-        planItems: planItems,
-        updatedAt: new Date().toISOString(),
-        _rev: doc._rev
-    };
-    await budgetsDB.put(updated);
-  },
-
-  async activate(budgetId: string): Promise<Budget> {
-      return this.update(budgetId, { status: 'ACTIVE' });
-  },
-
   // ── Envelope Strategy Methods ────────────────────────────────────────────
-
-  /**
-   * Turns on the envelope strategy for an existing budget.
-   * Mirrors the current budgetLimitConfig into envelopeConfig with safe defaults.
-   * Safe to call more than once – only overwrites if envelopeConfig is not yet set.
-   */
-  async enableEnvelopeStrategy(budgetId: string): Promise<Budget> {
-    const doc = await budgetsDB.get(budgetId) as any;
-    const existingEnvConfig: EnvelopeConfig[] = doc.envelopeConfig ?? [];
-    const envelopeConfig =
-      existingEnvConfig.length > 0
-        ? existingEnvConfig
-        : buildInitialEnvelopeConfig(doc.budgetLimitConfig ?? []);
-    return this.update(budgetId, { budgetStrategy: 'ENVELOPE', envelopeConfig });
-  },
-
-  /** Persists the full envelopeConfig array (replaces previous value). */
-  async updateEnvelopeConfig(budgetId: string, config: EnvelopeConfig[]): Promise<Budget> {
-    return this.update(budgetId, { envelopeConfig: config });
-  },
 
   /** Appends a new envelope-to-envelope transfer to the budget document. */
   async addEnvelopeTransfer(
@@ -1411,21 +1360,6 @@ export const budgetService = {
     const updatedConfig = applyRollover(budget.envelopeConfig, periodState);
     return this.update(budgetId, { envelopeConfig: updatedConfig });
   },
-};
-
-export const creditCardTransactionService = {
-    async getAll() { return []; },
-    async getUnpaid() { return []; },
-    async markAsPaid() { throw new Error('Not implemented yet'); }
-};
-
-export const loanPaymentService = {
-    async getAll() { return []; },
-    async create() { throw new Error('Not implemented yet'); }
-};
-
-export const budgetPlanItemService = {
-    async getAll() { return []; }
 };
 
 // ============================================

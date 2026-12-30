@@ -333,18 +333,3 @@ export function applyRollover(
     return { ...cfg, rolloverAmount: carryOver };
   });
 }
-
-/**
- * Builds the initial EnvelopeConfig array when a user first enables envelope
- * strategy on an existing budget (mirrors budgetLimitConfig with defaults).
- */
-export function buildInitialEnvelopeConfig(
-  budgetLimitConfig: Budget['budgetLimitConfig'] = [],
-): EnvelopeConfig[] {
-  return (budgetLimitConfig ?? []).map((limit) => ({
-    categoryId: limit.categoryId,
-    allocated: limit.amount,
-    rolloverEnabled: false,
-    rolloverAmount: 0,
-  }));
-}

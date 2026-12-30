@@ -7,17 +7,17 @@ import NativeHeader from '@/components/dashboard/NativeHeader';
 import { budgetService, transactionService, categoryService, accountService, creditCardService, getHouseholdId, getIncognitoFilterContext } from '@/lib/localdb-services';
 import { filterVisibleAccounts, filterVisibleCreditCards } from '@/lib/incognito';
 import { events, EVENTS } from '@/lib/events';
-import { getBudgetPeriodWindow, getSalaryCycleWindow, getLastWorkingDay, filterActiveCategories } from '@/lib/budget-engine';
+import { getBudgetPeriodWindow, filterActiveCategories } from '@/lib/budget-engine';
 import { getSplitPieces } from '@/lib/split-utils';
 import { 
-    ArrowLeft, PieChart, TrendingUp, AlertCircle, 
-    Calendar, Wallet, CheckCircle2, AlertTriangle, ArrowUpRight,
+    ArrowLeft, PieChart, AlertCircle, 
+    Calendar, Wallet,
     ChevronLeft, ChevronRight, Edit2, Layers, Sparkles
 } from 'lucide-react';
 import { motion } from 'framer-motion';
 import { 
     PieChart as RePieChart, Pie, Cell, ResponsiveContainer, 
-    Tooltip as ReTooltip, BarChart, Bar, XAxis, YAxis, Legend
+    Tooltip as ReTooltip, Legend
 } from 'recharts';
 import { Transaction, Budget, Category, Account, CreditCard, BudgetCategoryLimit } from '@/lib/db-types';
 import PieChartDetailsList from '@/components/dashboard/PieChartDetailsList';

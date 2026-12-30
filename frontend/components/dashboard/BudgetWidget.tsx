@@ -3,7 +3,7 @@
 import { useState, useEffect } from 'react';
 import { useRouter } from 'next/navigation';
 import { motion } from 'framer-motion';
-import { PieChart, TrendingUp, AlertCircle, ChevronRight, Plus, Target, Sparkles } from 'lucide-react';
+import { AlertCircle, ChevronRight, Plus, Target, Sparkles } from 'lucide-react';
 import { Budget } from '@/lib/db-types';
 import { useBudgets, useTransactions } from '@/hooks/useLocalData';
 import { calculateBudgetSpent, getBudgetPeriodWindow } from '@/lib/budget-engine';
