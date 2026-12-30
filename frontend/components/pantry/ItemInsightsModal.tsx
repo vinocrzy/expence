@@ -27,6 +27,7 @@ import {
   type PantrySpendSummary,
 } from '@/lib/pantry-insights';
 import { formatPantryQuantity, PANTRY_CATEGORY_META } from '@/lib/pantry-parser';
+import { transactionMatchesCategories } from '@/lib/split-utils';
 import type {
   Category,
   PantryBaseUnit,
@@ -97,6 +98,7 @@ export default function ItemInsightsModal({
 }: ItemInsightsModalProps) {
   const [showLinker, setShowLinker] = useState(false);
   const [txSearch, setTxSearch] = useState('');
+  const [txCategoryFilter, setTxCategoryFilter] = useState<string>('ALL');
   const [selectedTxId, setSelectedTxId] = useState<string>('');
   const [priceInput, setPriceInput] = useState('');
   const [qtyInput, setQtyInput] = useState('');
@@ -109,6 +111,7 @@ export default function ItemInsightsModal({
     if (!isOpen) return;
     setShowLinker(false);
     setTxSearch('');
+    setTxCategoryFilter('ALL');
     setSelectedTxId('');
     setPriceInput('');
     setQtyInput('');
@@ -140,12 +143,58 @@ export default function ItemInsightsModal({
     );
   }, [item, ledger]);
 
+  const unlinkedExpenseTransactions = useMemo(() => {
+    return transactions.filter(
+      (tx) => tx.type === 'EXPENSE' && !linkedTxIdsForItem.has(tx.id),
+    );
+  }, [transactions, linkedTxIdsForItem]);
+
+  const txCategoryOptions = useMemo(() => {
+    const counts = new Map<string, number>();
+    let uncategorizedCount = 0;
+    for (const tx of unlinkedExpenseTransactions) {
+      if (tx.isSplit && tx.splits && tx.splits.length > 0) {
+        const seen = new Set<string>();
+        let hasUncat = false;
+        for (const s of tx.splits) {
+          if (s.categoryId) {
+            if (!seen.has(s.categoryId)) {
+              counts.set(s.categoryId, (counts.get(s.categoryId) ?? 0) + 1);
+              seen.add(s.categoryId);
+            }
+          } else {
+            hasUncat = true;
+          }
+        }
+        if (hasUncat) uncategorizedCount++;
+      } else if (tx.categoryId) {
+        counts.set(tx.categoryId, (counts.get(tx.categoryId) ?? 0) + 1);
+      } else {
+        uncategorizedCount++;
+      }
+    }
+
+    const opts = categories
+      .filter((c) => (!c.type || c.type === 'EXPENSE') && (counts.get(c.id) ?? 0) > 0)
+      .map((c) => ({ id: c.id, name: c.name, count: counts.get(c.id) ?? 0 }))
+      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+
+    return { opts, uncategorizedCount };
+  }, [unlinkedExpenseTransactions, categories]);
+
   const candidateTransactions = useMemo(() => {
     const q = txSearch.trim().toLowerCase();
-    return transactions
+    return unlinkedExpenseTransactions
       .filter((tx) => {
-        if (tx.type !== 'EXPENSE') return false;
-        if (linkedTxIdsForItem.has(tx.id)) return false;
+        if (txCategoryFilter === 'UNCATEGORIZED') {
+          if (tx.isSplit && tx.splits && tx.splits.length > 0) {
+            if (!tx.splits.some((s) => !s.categoryId)) return false;
+          } else if (tx.categoryId) {
+            return false;
+          }
+        } else if (txCategoryFilter !== 'ALL') {
+          if (!transactionMatchesCategories(tx, [txCategoryFilter])) return false;
+        }
         if (!q) return true;
         const catName = (tx.categoryId ? categoryMap.get(tx.categoryId) : '') || '';
         const haystack = `${tx.description || ''} ${catName} ${tx.amount} ${tx.date}`.toLowerCase();
@@ -153,7 +202,7 @@ export default function ItemInsightsModal({
       })
       .sort((a, b) => b.date.localeCompare(a.date))
       .slice(0, 40);
-  }, [transactions, txSearch, linkedTxIdsForItem, categoryMap]);
+  }, [unlinkedExpenseTransactions, txCategoryFilter, txSearch, categoryMap]);
 
   const selectedTx = useMemo(
     () => candidateTransactions.find((t) => t.id === selectedTxId),
@@ -427,15 +476,41 @@ export default function ItemInsightsModal({
                         </div>
                       )}
 
-                      <div className="relative">
-                        <Search className="w-3.5 h-3.5 text-gray-500 absolute left-3 top-1/2 -translate-y-1/2" />
-                        <input
-                          type="text"
-                          value={txSearch}
-                          onChange={(e) => setTxSearch(e.target.value)}
-                          placeholder="Search expense by description, category, amount..."
-                          className="w-full pl-9 pr-3 py-2 rounded-xl bg-black/50 border border-white/10 text-xs text-white placeholder-gray-500 focus:outline-none focus:ring-1 focus:ring-sky-500/40"
-                        />
+                      <div className="flex flex-col sm:flex-row gap-2">
+                        <div className="relative flex-1">
+                          <Search className="w-3.5 h-3.5 text-gray-500 absolute left-3 top-1/2 -translate-y-1/2" />
+                          <input
+                            type="text"
+                            value={txSearch}
+                            onChange={(e) => setTxSearch(e.target.value)}
+                            placeholder="Search expense by description, amount..."
+                            className="w-full pl-9 pr-3 py-2 rounded-xl bg-black/50 border border-white/10 text-xs text-white placeholder-gray-500 focus:outline-none focus:ring-1 focus:ring-sky-500/40"
+                          />
+                        </div>
+
+                        <select
+                          value={txCategoryFilter}
+                          onChange={(e) => {
+                            setTxCategoryFilter(e.target.value);
+                            setSelectedTxId('');
+                          }}
+                          aria-label="Filter transactions by category"
+                          className="sm:w-44 px-3 py-2 rounded-xl bg-black/50 border border-white/10 text-xs text-white focus:outline-none focus:ring-1 focus:ring-sky-500/40 shrink-0"
+                        >
+                          <option value="ALL" className="bg-[#18181b]">
+                            All Categories ({unlinkedExpenseTransactions.length})
+                          </option>
+                          {txCategoryOptions.opts.map((opt) => (
+                            <option key={opt.id} value={opt.id} className="bg-[#18181b]">
+                              {opt.name} ({opt.count})
+                            </option>
+                          ))}
+                          {txCategoryOptions.uncategorizedCount > 0 && (
+                            <option value="UNCATEGORIZED" className="bg-[#18181b]">
+                              Uncategorized ({txCategoryOptions.uncategorizedCount})
+                            </option>
+                          )}
+                        </select>
                       </div>
 
                       <div className="max-h-40 overflow-y-auto space-y-1 pr-1">
