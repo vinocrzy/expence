@@ -24,7 +24,7 @@ import {
   Wallet,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
-import { useState, useCallback, useMemo, useEffect } from 'react';
+import { useState, useCallback, useMemo, useEffect, useRef } from 'react';
 import QuickActionSheet from './QuickActionSheet';
 import { motion, AnimatePresence } from 'framer-motion';
 import { useAccounts, useCreditCards } from '../hooks/useLocalData';
@@ -47,8 +47,62 @@ export default function Navbar() {
 
   const [isQuickActionOpen, setIsQuickActionOpen] = useState(false);
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
+  const [openMenu, setOpenMenu] = useState<'finance' | 'more' | null>(null);
+  const [hoveredMenu, setHoveredMenu] = useState<'finance' | 'more' | null>(null);
+  const financeMenuRef = useRef<HTMLDivElement>(null);
+  const moreMenuRef = useRef<HTMLDivElement>(null);
   const { accounts } = useAccounts();
   const { creditCards } = useCreditCards();
+
+  const isFinanceOpen = openMenu === 'finance' || hoveredMenu === 'finance';
+  const isMoreOpen = openMenu === 'more' || hoveredMenu === 'more';
+
+  const closeAllMenus = useCallback(() => {
+    setOpenMenu(null);
+    setHoveredMenu(null);
+  }, []);
+
+  const toggleMenu = useCallback((menu: 'finance' | 'more') => {
+    setOpenMenu((prev) => {
+      const next = prev === menu ? null : menu;
+      if (next === null) setHoveredMenu(null);
+      return next;
+    });
+  }, []);
+
+  // Close open desktop/tablet dropdowns on navigation
+  useEffect(() => {
+    closeAllMenus();
+  }, [pathname, closeAllMenus]);
+
+  // Close open desktop/tablet dropdowns on outside tap/click or Escape
+  useEffect(() => {
+    if (!openMenu && !hoveredMenu) return;
+
+    const handlePointerDown = (e: PointerEvent) => {
+      const target = e.target as Node;
+      if (
+        financeMenuRef.current?.contains(target) ||
+        moreMenuRef.current?.contains(target)
+      ) {
+        return;
+      }
+      closeAllMenus();
+    };
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        closeAllMenus();
+      }
+    };
+
+    document.addEventListener('pointerdown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [openMenu, hoveredMenu, closeAllMenus]);
 
   const allAccounts = useMemo(() => {
     const ccs = creditCards.map((c) => ({
@@ -175,15 +229,48 @@ export default function Navbar() {
                   </Link>
 
                   {/* My Finance with sub-links dropdown */}
-                  <div className="relative group shrink-0">
-                    <Link href="/finances" className={desktopNavLinkClass(isFinanceActive)}>
+                  <div
+                    ref={financeMenuRef}
+                    className="relative shrink-0"
+                    onPointerEnter={(e) => {
+                      if (e.pointerType === 'mouse') {
+                        setHoveredMenu('finance');
+                        setOpenMenu((prev) => (prev && prev !== 'finance' ? null : prev));
+                      }
+                    }}
+                    onPointerLeave={(e) => {
+                      if (e.pointerType === 'mouse') setHoveredMenu(null);
+                    }}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => toggleMenu('finance')}
+                      aria-expanded={isFinanceOpen}
+                      aria-haspopup="menu"
+                      className={desktopNavLinkClass(isFinanceActive || isFinanceOpen)}
+                    >
                       My Finance
-                      <ChevronDown className="h-3.5 w-3.5 opacity-70 transition-transform group-hover:rotate-180" />
-                    </Link>
-                    <div className="absolute top-full left-0 pt-2 w-52 opacity-0 invisible group-hover:opacity-100 group-hover:visible transition-all duration-150">
-                      <div className="bg-[#1c1c1e]/95 backdrop-blur-xl border border-white/10 rounded-2xl shadow-2xl p-1.5 space-y-0.5">
+                      <ChevronDown
+                        className={`h-3.5 w-3.5 opacity-70 transition-transform duration-150 ${
+                          isFinanceOpen ? 'rotate-180' : ''
+                        }`}
+                      />
+                    </button>
+                    <div
+                      className={`absolute top-full left-0 pt-2 w-52 z-50 transition-all duration-150 ${
+                        isFinanceOpen
+                          ? 'opacity-100 visible pointer-events-auto'
+                          : 'opacity-0 invisible pointer-events-none'
+                      }`}
+                    >
+                      <div
+                        role="menu"
+                        className="bg-[#1c1c1e]/95 backdrop-blur-xl border border-white/10 rounded-2xl shadow-2xl p-1.5 space-y-0.5 max-h-[calc(100vh-5rem)] overflow-y-auto"
+                      >
                         <Link
+                          role="menuitem"
                           href="/finances"
+                          onClick={closeAllMenus}
                           className={`flex items-center gap-2.5 px-3 py-2 text-sm rounded-xl transition-colors ${
                             pathname === '/finances'
                               ? 'bg-white/10 text-white font-semibold'
@@ -193,7 +280,9 @@ export default function Navbar() {
                           <ChartBar className="h-4 w-4 text-blue-400" /> Overview
                         </Link>
                         <Link
+                          role="menuitem"
                           href="/accounts"
+                          onClick={closeAllMenus}
                           className={`flex items-center gap-2.5 px-3 py-2 text-sm rounded-xl transition-colors ${
                             pathname.startsWith('/accounts')
                               ? 'bg-white/10 text-white font-semibold'
@@ -203,7 +292,9 @@ export default function Navbar() {
                           <Wallet className="h-4 w-4 text-emerald-400" /> Accounts
                         </Link>
                         <Link
+                          role="menuitem"
                           href="/credit-cards"
+                          onClick={closeAllMenus}
                           className={`flex items-center gap-2.5 px-3 py-2 text-sm rounded-xl transition-colors ${
                             pathname.startsWith('/credit-cards')
                               ? 'bg-white/10 text-white font-semibold'
@@ -235,16 +326,44 @@ export default function Navbar() {
                   <div className="hidden lg:block h-5 w-px bg-white/10 mx-1" />
 
                   {/* Secondary Modules Dropdown ("More") */}
-                  <div className="relative group">
+                  <div
+                    ref={moreMenuRef}
+                    className="relative shrink-0"
+                    onPointerEnter={(e) => {
+                      if (e.pointerType === 'mouse') {
+                        setHoveredMenu('more');
+                        setOpenMenu((prev) => (prev && prev !== 'more' ? null : prev));
+                      }
+                    }}
+                    onPointerLeave={(e) => {
+                      if (e.pointerType === 'mouse') setHoveredMenu(null);
+                    }}
+                  >
                     <button
                       type="button"
-                      className={desktopNavLinkClass(isMoreActive)}
+                      onClick={() => toggleMenu('more')}
+                      aria-expanded={isMoreOpen}
+                      aria-haspopup="menu"
+                      className={desktopNavLinkClass(isMoreActive || isMoreOpen)}
                     >
                       More
-                      <ChevronDown className="h-3.5 w-3.5 opacity-70 transition-transform group-hover:rotate-180" />
+                      <ChevronDown
+                        className={`h-3.5 w-3.5 opacity-70 transition-transform duration-150 ${
+                          isMoreOpen ? 'rotate-180' : ''
+                        }`}
+                      />
                     </button>
-                    <div className="absolute top-full left-0 pt-2 w-64 opacity-0 invisible group-hover:opacity-100 group-hover:visible transition-all duration-150">
-                      <div className="bg-[#1c1c1e]/95 backdrop-blur-xl border border-white/10 rounded-2xl shadow-2xl p-2 space-y-2">
+                    <div
+                      className={`absolute top-full right-0 lg:left-0 lg:right-auto pt-2 w-64 max-w-[calc(100vw-1.5rem)] z-50 transition-all duration-150 ${
+                        isMoreOpen
+                          ? 'opacity-100 visible pointer-events-auto'
+                          : 'opacity-0 invisible pointer-events-none'
+                      }`}
+                    >
+                      <div
+                        role="menu"
+                        className="bg-[#1c1c1e]/95 backdrop-blur-xl border border-white/10 rounded-2xl shadow-2xl p-2 space-y-2 max-h-[calc(100vh-5rem)] overflow-y-auto"
+                      >
                         <div>
                           <p className="text-[10px] font-bold uppercase tracking-wider text-gray-500 px-2.5 py-1">
                             Insights & Wealth
@@ -256,7 +375,9 @@ export default function Navbar() {
                               return (
                                 <Link
                                   key={item.href}
+                                  role="menuitem"
                                   href={item.href}
+                                  onClick={closeAllMenus}
                                   className={`flex items-center gap-3 px-2.5 py-2 rounded-xl transition-colors ${
                                     active
                                       ? 'bg-white/10 text-white'
@@ -295,7 +416,9 @@ export default function Navbar() {
                               return (
                                 <Link
                                   key={item.href}
+                                  role="menuitem"
                                   href={item.href}
+                                  onClick={closeAllMenus}
                                   className={`flex items-center gap-3 px-2.5 py-2 rounded-xl transition-colors ${
                                     active
                                       ? 'bg-white/10 text-white'
