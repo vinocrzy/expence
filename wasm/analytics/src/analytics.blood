@@ -1,0 +1,283 @@
+namespace analytics
+
+// Analytics numeric kernel in Blood -> WebAssembly.
+// Heavy aggregations over large transaction histories (50k-100k+ rows):
+//   - Moving averages (trailing window)
+//   - Day-of-week spend heatmap (7 buckets)
+//   - Spend anomaly detection (mean + stddev outlier count & indices)
+//   - Cumulative pacing vs expected linear burn
+//   - Period-over-period delta in basis points
+//
+// Input amounts are signed i64 paise (1 rupee = 100 paise).
+
+fn read_u64_le(buf: [u8], off: u64) -> u64 {
+    buf[off].to_u64()
+        | (buf[off + 1].to_u64() << 8)
+        | (buf[off + 2].to_u64() << 16)
+        | (buf[off + 3].to_u64() << 24)
+        | (buf[off + 4].to_u64() << 32)
+        | (buf[off + 5].to_u64() << 40)
+        | (buf[off + 6].to_u64() << 48)
+        | (buf[off + 7].to_u64() << 56)
+}
+
+fn read_i64_le(buf: [u8], off: u64) -> i64 {
+    read_u64_le(buf, off).to_i64()
+}
+
+fn read_u32_le(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1].to_u32() << 8)
+        | (buf[off + 2].to_u32() << 16)
+        | (buf[off + 3].to_u32() << 24)
+}
+
+fn read_i32_le(buf: [u8], off: u64) -> i32 {
+    read_u32_le(buf, off).to_i32()
+}
+
+fn write_i64_le(mut buf: [u8], off: u64, value: i64) {
+    let u = value.to_u64()
+    buf[off] = (u & 0xff).to_u8()
+    buf[off + 1] = ((u >> 8) & 0xff).to_u8()
+    buf[off + 2] = ((u >> 16) & 0xff).to_u8()
+    buf[off + 3] = ((u >> 24) & 0xff).to_u8()
+    buf[off + 4] = ((u >> 32) & 0xff).to_u8()
+    buf[off + 5] = ((u >> 40) & 0xff).to_u8()
+    buf[off + 6] = ((u >> 48) & 0xff).to_u8()
+    buf[off + 7] = ((u >> 56) & 0xff).to_u8()
+}
+
+fn write_i32_le(mut buf: [u8], off: u64, value: i32) {
+    let u = value.to_u32()
+    buf[off] = (u & 0xff).to_u8()
+    buf[off + 1] = ((u >> 8) & 0xff).to_u8()
+    buf[off + 2] = ((u >> 16) & 0xff).to_u8()
+    buf[off + 3] = ((u >> 24) & 0xff).to_u8()
+}
+
+fn round_div_signed(num: i64, den: i64) -> i64 {
+    if den <= 0 {
+        return 0
+    }
+    if num >= 0 {
+        (num + den / 2) / den
+    } else {
+        (num - den / 2) / den
+    }
+}
+
+// Integer square root (Newton's method, deterministic across platforms)
+fn isqrt_u128_approx(n: i64) -> i64 {
+    if n <= 0 {
+        return 0
+    }
+    let x = n
+    let y = (x + 1) / 2
+    while y < x {
+        x = y
+        y = (x + n / x) / 2
+    }
+    x
+}
+
+// Period-over-period delta in basis points (e.g. 1500 = +15.00%)
+@export("an_delta_bps")
+pub fn an_delta_bps(current_paise: i64, previous_paise: i64) -> i64 {
+    if previous_paise == 0 {
+        return 0
+    }
+    let denom = if previous_paise < 0 { -previous_paise } else { previous_paise }
+    round_div_signed((current_paise - previous_paise) * 10000, denom)
+}
+
+// Trailing moving average over `i64` series in O(n) using sliding sum.
+// Input/output: tightly packed little-endian `i64` arrays (8 bytes/item).
+@export("an_moving_average")
+pub fn an_moving_average(values: [u8], window: i32, mut out_avg: [u8]) -> i32 {
+    if values.len() % 8 != 0 || window <= 0 {
+        return -1
+    }
+    let n = values.len() / 8
+    if out_avg.len() < n * 8 {
+        return -2
+    }
+    let w = window.to_u64()
+    let sum: i64 = 0
+    for i in 0..n {
+        sum += read_i64_le(values, i * 8)
+        if i >= w {
+            sum -= read_i64_le(values, (i - w) * 8)
+        }
+        let span = if i + 1 < w { (i + 1).to_i64() } else { w.to_i64() }
+        write_i64_le(mut out_avg, i * 8, round_div_signed(sum, span))
+    }
+    n.to_i32()
+}
+
+// Day-of-week spend heatmap.
+// Input entries: 12 bytes/item: `i32 dow (0=Sun..6=Sat)` + `i64 amountPaise`.
+// Output: 7 * 16 bytes = 112 bytes (`i64 totalPaise` + `i64 count` per weekday).
+pub const DOW_ENTRY_STRIDE: u64 = 12
+pub const DOW_OUT_BYTES: u64 = 112
+
+@export("an_dow_heatmap")
+pub fn an_dow_heatmap(entries: [u8], mut out_dow: [u8]) -> i32 {
+    if entries.len() % DOW_ENTRY_STRIDE != 0 {
+        return -1
+    }
+    if out_dow.len() < DOW_OUT_BYTES {
+        return -2
+    }
+    let totals: Vec<i64> = Vec.filled(7, 0)
+    let counts: Vec<i64> = Vec.filled(7, 0)
+    let n = entries.len() / DOW_ENTRY_STRIDE
+    for i in 0..n {
+        let base = i * DOW_ENTRY_STRIDE
+        let dow = read_i32_le(entries, base)
+        let amt = read_i64_le(entries, base + 4)
+        if dow >= 0 && dow < 7 {
+            let idx = dow.to_u64()
+            totals[idx] = totals[idx] + amt
+            counts[idx] = counts[idx] + 1
+        }
+    }
+    for d in 0..7 {
+        let ob = d * 16
+        write_i64_le(mut out_dow, ob, totals[d])
+        write_i64_le(mut out_dow, ob + 8, counts[d])
+    }
+    n.to_i32()
+}
+
+// Detects high-spend outlier indices using z-score threshold in tenths
+// (e.g. `z_tenths = 20` means `2.0 * stddev` above mean).
+// Computes stats in whole rupees so squared deviations never overflow i64.
+// Writes matching `i32` indices into `out_indices`; writes `meanPaise`, `stddevPaise`
+// into `out_stats` (16 bytes). Returns count of detected outliers.
+@export("an_detect_anomalies")
+pub fn an_detect_anomalies(
+    amounts_paise: [u8],
+    z_tenths: i32,
+    mut out_stats: [u8],
+    mut out_indices: [u8],
+) -> i32 {
+    if amounts_paise.len() % 8 != 0 || z_tenths <= 0 {
+        return -1
+    }
+    if out_stats.len() < 16 {
+        return -2
+    }
+    let n = amounts_paise.len() / 8
+    if n < 2 {
+        write_i64_le(mut out_stats, 0, if n == 1 { read_i64_le(amounts_paise, 0) } else { 0 })
+        write_i64_le(mut out_stats, 8, 0)
+        return 0
+    }
+
+    let sum_r: i64 = 0
+    for i in 0..n {
+        sum_r += read_i64_le(amounts_paise, i * 8) / 100
+    }
+    let mean_r = round_div_signed(sum_r, n.to_i64())
+
+    let var_sum: i64 = 0
+    for i in 0..n {
+        let diff = read_i64_le(amounts_paise, i * 8) / 100 - mean_r
+        var_sum += diff * diff
+    }
+    let variance = var_sum / n.to_i64()
+    let stddev_r = isqrt_u128_approx(variance)
+    let threshold_r = mean_r + round_div_signed(stddev_r * z_tenths.to_i64(), 10)
+
+    write_i64_le(mut out_stats, 0, mean_r * 100)
+    write_i64_le(mut out_stats, 8, stddev_r * 100)
+
+    if stddev_r == 0 {
+        return 0
+    }
+
+    let cap = out_indices.len() / 4
+    let found: u64 = 0
+    for i in 0..n {
+        let r = read_i64_le(amounts_paise, i * 8) / 100
+        if r > threshold_r {
+            if found < cap {
+                write_i32_le(mut out_indices, found * 4, i.to_i32())
+            }
+            found += 1
+        }
+    }
+    found.to_i32()
+}
+
+// Financial health score (0..100) from savings rate bps, fixed-to-income bps,
+// and budget adherence bps (0..10000).
+@export("an_health_score")
+pub fn an_health_score(savings_bps: i64, fixed_ratio_bps: i64, budget_adherence_bps: i64) -> i32 {
+    // 40 pts savings rate (20%+ = full 40)
+    let s_pts = if savings_bps >= 2000 { 40 } else if savings_bps <= 0 { 0 } else { (savings_bps * 40) / 2000 }
+    // 30 pts fixed commitment load (<=50% = full 30, >=90% = 0)
+    let f_pts = if fixed_ratio_bps <= 5000 {
+        30
+    } else if fixed_ratio_bps >= 9000 {
+        0
+    } else {
+        ((9000 - fixed_ratio_bps) * 30) / 4000
+    }
+    // 30 pts budget adherence (100% = full 30)
+    let b_clamped = if budget_adherence_bps < 0 { 0 } else if budget_adherence_bps > 10000 { 10000 } else { budget_adherence_bps }
+    let b_pts = (b_clamped * 30) / 10000
+    (s_pts + f_pts + b_pts).to_i32()
+}
+
+// ── Tests ────────────────────────────────────────────────────────────────────
+
+test "moving average and delta bps" {
+    assert an_delta_bps(11500, 10000) == 1500
+    assert an_delta_bps(8000, 10000) == -2000
+
+    let vals: Vec<u8> = Vec.filled(4 * 8, 0)
+    write_i64_le(mut vals[0..vals.len()], 0, 1000)
+    write_i64_le(mut vals[0..vals.len()], 8, 2000)
+    write_i64_le(mut vals[0..vals.len()], 16, 3000)
+    write_i64_le(mut vals[0..vals.len()], 24, 5000)
+    let out: Vec<u8> = Vec.filled(4 * 8, 0)
+    assert an_moving_average(vals.view_of(), 2, mut out[0..out.len()]) == 4
+    assert read_i64_le(out.view_of(), 0) == 1000
+    assert read_i64_le(out.view_of(), 8) == 1500
+    assert read_i64_le(out.view_of(), 16) == 2500
+    assert read_i64_le(out.view_of(), 24) == 4000
+}
+
+test "dow heatmap and anomaly outlier detection" {
+    let entries: Vec<u8> = Vec.filled(DOW_ENTRY_STRIDE * 2, 0)
+    // Sunday: 500, Saturday: 1200
+    write_i32_le(mut entries[0..entries.len()], 0, 0)
+    write_i64_le(mut entries[0..entries.len()], 4, 50000)
+    write_i32_le(mut entries[0..entries.len()], 12, 6)
+    write_i64_le(mut entries[0..entries.len()], 16, 120000)
+    let dow_out: Vec<u8> = Vec.filled(DOW_OUT_BYTES, 0)
+    assert an_dow_heatmap(entries.view_of(), mut dow_out[0..dow_out.len()]) == 2
+    assert read_i64_le(dow_out.view_of(), 0) == 50000
+    assert read_i64_le(dow_out.view_of(), 6 * 16) == 120000
+
+    let amts: Vec<u8> = Vec.filled(6 * 8, 0)
+    write_i64_le(mut amts[0..amts.len()], 0, 10000)
+    write_i64_le(mut amts[0..amts.len()], 8, 11000)
+    write_i64_le(mut amts[0..amts.len()], 16, 9500)
+    write_i64_le(mut amts[0..amts.len()], 24, 10500)
+    write_i64_le(mut amts[0..amts.len()], 32, 10000)
+    write_i64_le(mut amts[0..amts.len()], 40, 150000) // outlier Rs 1,500
+    let stats: Vec<u8> = Vec.filled(16, 0)
+    let idxs: Vec<u8> = Vec.filled(24, 0)
+    let found = an_detect_anomalies(amts.view_of(), 15, mut stats[0..stats.len()], mut idxs[0..idxs.len()])
+    assert found == 1
+    assert read_i32_le(idxs.view_of(), 0) == 5
+}
+
+test "health score bounds" {
+    assert an_health_score(2500, 4000, 10000) == 100
+    assert an_health_score(0, 9500, 0) == 0
+    assert an_health_score(1000, 7000, 5000) == 50
+}

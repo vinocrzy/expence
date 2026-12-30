@@ -1,0 +1,399 @@
+namespace holdings
+
+// Portfolio Holdings & Indian Equity Statutory Charges Kernel in Blood -> WebAssembly.
+// Implements:
+//   - Exact NSE/BSE CNC delivery charges (Zerodha/Groww/Upstox Oct 2024 rates)
+//   - Exact FIFO lot queue (IT Act Sec. 45(2A)): BUY, RIGHTS, BONUS, SPLIT, DIVIDEND, SELL
+//   - STCG (<= 365 days) vs LTCG (> 365 days) lot-level classification
+//   - Open qty, avg buy price (ex-charges), realized P&L (gross & net), charges, dividends
+//
+// Input amounts are f64 (for fractional split ratios / share prices) or i64 paise on output.
+// `householdId` stays untouched on the TypeScript/PouchDB side.
+
+pub const TX_BUY: u8 = 0
+pub const TX_RIGHTS: u8 = 1
+pub const TX_BONUS: u8 = 2
+pub const TX_SPLIT: u8 = 3
+pub const TX_DIVIDEND: u8 = 4
+pub const TX_SELL: u8 = 5
+
+pub const EXCH_NSE: u8 = 0
+pub const EXCH_BSE: u8 = 1
+
+pub const LTCG_DAYS: i32 = 365
+
+// StockTxRow input stride: 32 bytes (little-endian)
+//   0..3   i32 dayNumber (UTC days since epoch)
+//   4      u8  txType (0..5)
+//   5      u8  exchange (0=NSE, 1=BSE)
+//   6..7   u8[2] pad
+//   8..15  f64 quantity (for SPLIT: multiplier ratio, e.g. 2.0 for 2:1 split)
+//   16..23 f64 price (per share ex-charges; for DIVIDEND: total cash dividend)
+//   24..31 f64 charges (total charges / TDS for this trade)
+pub const STOCK_TX_STRIDE: u64 = 32
+
+// HoldingsSummaryOut: 80 bytes (10 x i64)
+//   0..7   i64 openQtyMilli (qty * 1000)
+//   8..15  i64 avgBuyPricePaise
+//   16..23 i64 openCostPaise (ex-charges)
+//   24..31 i64 realisedPnLPaise (gross)
+//   32..39 i64 realisedPnLNetPaise (after buy+sell charges)
+//   40..47 i64 totalChargesPaise
+//   48..55 i64 dividendsPaise
+//   56..63 i64 stcgQtyMilli (<= 365 days as of `as_of_day`)
+//   64..71 i64 ltcgQtyMilli (> 365 days as of `as_of_day`)
+//   72..79 i64 openLotCount
+pub const HOLDINGS_OUT_BYTES: u64 = 80
+
+// ChargeBreakdownOut: 64 bytes (8 x i64 paise)
+//   0..7   brokerage, 8..15 stt, 16..23 exchangeTxn, 24..31 sebi
+//   32..39 stampDuty, 40..47 gst, 48..55 dpCharge, 56..63 total
+pub const CHARGES_OUT_BYTES: u64 = 64
+
+// ── Binary Helpers ───────────────────────────────────────────────────────────
+
+fn read_u64_le(buf: [u8], off: u64) -> u64 {
+    buf[off].to_u64()
+        | (buf[off + 1].to_u64() << 8)
+        | (buf[off + 2].to_u64() << 16)
+        | (buf[off + 3].to_u64() << 24)
+        | (buf[off + 4].to_u64() << 32)
+        | (buf[off + 5].to_u64() << 40)
+        | (buf[off + 6].to_u64() << 48)
+        | (buf[off + 7].to_u64() << 56)
+}
+
+fn read_u32_le(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1].to_u32() << 8)
+        | (buf[off + 2].to_u32() << 16)
+        | (buf[off + 3].to_u32() << 24)
+}
+
+fn read_i32_le(buf: [u8], off: u64) -> i32 {
+    read_u32_le(buf, off).to_i32()
+}
+
+fn read_f64_le(buf: [u8], off: u64) -> f64 {
+    std.f64.from_bits(read_u64_le(buf, off))
+}
+
+fn write_i64_le(mut buf: [u8], off: u64, value: i64) {
+    let u = value.to_u64()
+    buf[off] = (u & 0xff).to_u8()
+    buf[off + 1] = ((u >> 8) & 0xff).to_u8()
+    buf[off + 2] = ((u >> 16) & 0xff).to_u8()
+    buf[off + 3] = ((u >> 24) & 0xff).to_u8()
+    buf[off + 4] = ((u >> 32) & 0xff).to_u8()
+    buf[off + 5] = ((u >> 40) & 0xff).to_u8()
+    buf[off + 6] = ((u >> 48) & 0xff).to_u8()
+    buf[off + 7] = ((u >> 56) & 0xff).to_u8()
+}
+
+fn write_f64_le(mut buf: [u8], off: u64, value: f64) {
+    let u = std.f64.to_bits(value)
+    buf[off] = (u & 0xff).to_u8()
+    buf[off + 1] = ((u >> 8) & 0xff).to_u8()
+    buf[off + 2] = ((u >> 16) & 0xff).to_u8()
+    buf[off + 3] = ((u >> 24) & 0xff).to_u8()
+    buf[off + 4] = ((u >> 32) & 0xff).to_u8()
+    buf[off + 5] = ((u >> 40) & 0xff).to_u8()
+    buf[off + 6] = ((u >> 48) & 0xff).to_u8()
+    buf[off + 7] = ((u >> 56) & 0xff).to_u8()
+}
+
+fn round2(n: f64) -> f64 {
+    let scaled = (n + 0.000000000001) * 100.0
+    if scaled >= 0.0 {
+        std.f64.floor(scaled + 0.5) / 100.0
+    } else {
+        std.f64.ceil(scaled - 0.5) / 100.0
+    }
+}
+
+fn round_rupee(n: f64) -> f64 {
+    let adj = n + 0.000000000001
+    if adj >= 0.0 { std.f64.floor(adj + 0.5) } else { std.f64.ceil(adj - 0.5) }
+}
+
+fn to_paise(n: f64) -> i64 {
+    let scaled = n * 100.0
+    if scaled >= 0.0 {
+        std.f64.floor(scaled + 0.5).to_i64()
+    } else {
+        std.f64.ceil(scaled - 0.5).to_i64()
+    }
+}
+
+fn to_milli(n: f64) -> i64 {
+    let scaled = n * 1000.0
+    if scaled >= 0.0 {
+        std.f64.floor(scaled + 0.5).to_i64()
+    } else {
+        std.f64.ceil(scaled - 0.5).to_i64()
+    }
+}
+
+// ── Export 1: Indian Equity Delivery Statutory Charges ───────────────────────
+
+@export("hl_indian_delivery_charges")
+pub fn hl_indian_delivery_charges(
+    tx_type: u8,
+    exchange: u8,
+    quantity: f64,
+    price: f64,
+    brokerage_rate_pct: f64,
+    brokerage_cap: f64,
+    dp_charge: f64,
+    is_etf: u8,
+    mut out_charges: [u8],
+) -> i32 {
+    if out_charges.len() < CHARGES_OUT_BYTES {
+        return -1
+    }
+    if (tx_type != TX_BUY && tx_type != TX_SELL && tx_type != TX_RIGHTS) || quantity <= 0.0 || price <= 0.0 {
+        for i in 0..8 {
+            write_i64_le(mut out_charges, i * 8, 0)
+        }
+        return 0
+    }
+
+    let turnover = quantity * price
+    let is_sell = tx_type == TX_SELL
+
+    let brokerage: f64 = if tx_type != TX_RIGHTS && brokerage_rate_pct > 0.0 {
+        let raw = turnover * (brokerage_rate_pct / 100.0)
+        if brokerage_cap >= 0.0 && raw > brokerage_cap { brokerage_cap } else { raw }
+    } else {
+        0.0
+    }
+    brokerage = round2(brokerage)
+
+    let stt: f64 = if tx_type != TX_RIGHTS {
+        if is_etf == 1 {
+            if is_sell { round_rupee(turnover * 0.00001) } else { 0.0 }
+        } else {
+            round_rupee(turnover * 0.001)
+        }
+    } else {
+        0.0
+    }
+
+    let txn_rate = if exchange == EXCH_BSE { 0.0000375 } else { 0.0000297 }
+    let exch_txn = if tx_type == TX_RIGHTS { 0.0 } else { round2(turnover * txn_rate) }
+    let sebi = if tx_type == TX_RIGHTS { 0.0 } else { round2(turnover * 0.000001) }
+    let stamp = if tx_type == TX_BUY { round_rupee(turnover * 0.00015) } else { 0.0 }
+    let gst = round2((brokerage + exch_txn + sebi) * 0.18)
+    let dp = if is_sell { round2(dp_charge) } else { 0.0 }
+    let total = round2(brokerage + stt + exch_txn + sebi + stamp + gst + dp)
+
+    write_i64_le(mut out_charges, 0, to_paise(brokerage))
+    write_i64_le(mut out_charges, 8, to_paise(stt))
+    write_i64_le(mut out_charges, 16, to_paise(exch_txn))
+    write_i64_le(mut out_charges, 24, to_paise(sebi))
+    write_i64_le(mut out_charges, 32, to_paise(stamp))
+    write_i64_le(mut out_charges, 40, to_paise(gst))
+    write_i64_le(mut out_charges, 48, to_paise(dp))
+    write_i64_le(mut out_charges, 56, to_paise(total))
+    0
+}
+
+// ── Export 2: FIFO Lot Queue Engine for One Symbol ───────────────────────────
+// Expects transactions sorted chronologically (or sorts by (dayNumber, typePriority) internally).
+
+@export("hl_compute_fifo_symbol")
+pub fn hl_compute_fifo_symbol(
+    txs: [u8],
+    as_of_day: i32,
+    mut out_summary: [u8],
+) -> i32 {
+    if txs.len() % STOCK_TX_STRIDE != 0 {
+        return -1
+    }
+    if out_summary.len() < HOLDINGS_OUT_BYTES {
+        return -2
+    }
+
+    let n = txs.len() / STOCK_TX_STRIDE
+    // Sort indices by (dayNumber asc, txType priority asc)
+    let order: Vec<u64> = Vec.new()
+    for i in 0..n {
+        order.push(i)
+    }
+    for i in 1..n {
+        let key_idx = order[i]
+        let key_day = read_i32_le(txs, key_idx * STOCK_TX_STRIDE)
+        let key_pri = txs[key_idx * STOCK_TX_STRIDE + 4]
+        let j = i
+        while j > 0 {
+            let prev_idx = order[j - 1]
+            let prev_day = read_i32_le(txs, prev_idx * STOCK_TX_STRIDE)
+            let prev_pri = txs[prev_idx * STOCK_TX_STRIDE + 4]
+            if prev_day > key_day || (prev_day == key_day && prev_pri > key_pri) {
+                order[j] = prev_idx
+                j -= 1
+            } else {
+                break
+            }
+        }
+        order[j] = key_idx
+    }
+
+    // Open FIFO lot queue
+    let lot_day: Vec<i32> = Vec.new()
+    let lot_qty: Vec<f64> = Vec.new()
+    let lot_price: Vec<f64> = Vec.new()
+    let lot_cpu: Vec<f64> = Vec.new() // charges per unit
+    let head: u64 = 0
+
+    let realised_gross: f64 = 0.0
+    let realised_net: f64 = 0.0
+    let total_charges: f64 = 0.0
+    let dividends: f64 = 0.0
+
+    for step in 0..n {
+        let base = order[step] * STOCK_TX_STRIDE
+        let day = read_i32_le(txs, base)
+        let tx_type = txs[base + 4]
+        let qty = read_f64_le(txs, base + 8)
+        let price = read_f64_le(txs, base + 16)
+        let charges = read_f64_le(txs, base + 24)
+
+        if tx_type == TX_BUY || tx_type == TX_RIGHTS {
+            if qty > 0.0 {
+                lot_day.push(day)
+                lot_qty.push(qty)
+                lot_price.push(price)
+                lot_cpu.push(charges / qty)
+                total_charges += charges
+            }
+        } else if tx_type == TX_BONUS {
+            if qty > 0.0 {
+                lot_day.push(day)
+                lot_qty.push(qty)
+                lot_price.push(0.0)
+                lot_cpu.push(0.0)
+            }
+        } else if tx_type == TX_SPLIT {
+            // SPLIT preserves acquisition date & total cost basis (qty *= ratio, price /= ratio)
+            if qty > 0.0 {
+                for li in head..lot_qty.len() {
+                    lot_qty[li] = lot_qty[li] * qty
+                    lot_price[li] = lot_price[li] / qty
+                    lot_cpu[li] = lot_cpu[li] / qty
+                }
+            }
+        } else if tx_type == TX_DIVIDEND {
+            dividends += price
+            total_charges += charges
+        } else if tx_type == TX_SELL {
+            if qty > 0.0 {
+                let remaining = qty
+                let sell_cpu = charges / qty
+                total_charges += charges
+                while remaining > 0.000001 && head < lot_qty.len() {
+                    let avail = lot_qty[head]
+                    let take = if avail < remaining { avail } else { remaining }
+                    let gross = (price - lot_price[head]) * take
+                    let net = gross - (lot_cpu[head] * take) - (sell_cpu * take)
+                    realised_gross += gross
+                    realised_net += net
+                    if avail - take <= 0.000001 {
+                        lot_qty[head] = 0.0
+                        head += 1
+                    } else {
+                        lot_qty[head] = avail - take
+                    }
+                    remaining -= take
+                }
+            }
+        }
+    }
+
+    // Aggregate remaining open lots + STCG/LTCG split
+    let open_qty: f64 = 0.0
+    let open_cost: f64 = 0.0
+    let stcg_qty: f64 = 0.0
+    let ltcg_qty: f64 = 0.0
+    let open_lots: i64 = 0
+
+    for li in head..lot_qty.len() {
+        let q = lot_qty[li]
+        if q > 0.000001 {
+            open_qty += q
+            open_cost += q * lot_price[li]
+            open_lots += 1
+            if as_of_day - lot_day[li] > LTCG_DAYS {
+                ltcg_qty += q
+            } else {
+                stcg_qty += q
+            }
+        }
+    }
+
+    let avg_buy = if open_qty > 0.000001 { open_cost / open_qty } else { 0.0 }
+
+    write_i64_le(mut out_summary, 0, to_milli(open_qty))
+    write_i64_le(mut out_summary, 8, to_paise(avg_buy))
+    write_i64_le(mut out_summary, 16, to_paise(open_cost))
+    write_i64_le(mut out_summary, 24, to_paise(realised_gross))
+    write_i64_le(mut out_summary, 32, to_paise(realised_net))
+    write_i64_le(mut out_summary, 40, to_paise(total_charges))
+    write_i64_le(mut out_summary, 48, to_paise(dividends))
+    write_i64_le(mut out_summary, 56, to_milli(stcg_qty))
+    write_i64_le(mut out_summary, 64, to_milli(ltcg_qty))
+    write_i64_le(mut out_summary, 72, open_lots)
+    0
+}
+
+// ── Tests & Financial Invariants ─────────────────────────────────────────────
+
+test "indian equity delivery charges match NSE CNC rules" {
+    let out: Vec<u8> = Vec.filled(CHARGES_OUT_BYTES, 0)
+    // BUY 10 shares @ Rs 1,000 = Rs 10,000 turnover (NSE, zero brokerage)
+    assert hl_indian_delivery_charges(TX_BUY, EXCH_NSE, 10.0, 1000.0, 0.0, 0.0, 15.93, 0, mut out[0..out.len()]) == 0
+    assert read_i64_le(out.view_of(), 0) == 0      // brokerage
+    assert read_i64_le(out.view_of(), 8) == 1000   // STT = 0.1% rounded to Rs 10
+    assert read_i64_le(out.view_of(), 32) == 200   // Stamp duty = 0.015% (1.5) rounded to Rs 2
+    assert read_i64_le(out.view_of(), 48) == 0     // DP charge 0 on BUY
+}
+
+test "FIFO lot queue handles BUY, SPLIT, BONUS, SELL, and LTCG/STCG" {
+    let txs: Vec<u8> = Vec.filled(STOCK_TX_STRIDE * 3, 0)
+    // 0: Day 100 BUY 10 @ Rs 100 (charges Rs 0)
+    write_i32_le(mut txs[0..txs.len()], 0, 100)
+    txs[4] = TX_BUY
+    write_f64_le(mut txs[0..txs.len()], 8, 10.0)
+    write_f64_le(mut txs[0..txs.len()], 16, 100.0)
+    // 1: Day 200 SPLIT 2:1 (10 -> 20 @ Rs 50, acquisition date stays Day 100!)
+    let b1 = STOCK_TX_STRIDE
+    write_i32_le(mut txs[0..txs.len()], b1, 200)
+    txs[b1 + 4] = TX_SPLIT
+    write_f64_le(mut txs[0..txs.len()], b1 + 8, 2.0)
+    // 2: Day 500 SELL 5 @ Rs 80 -> realised gross = (80 - 50) * 5 = Rs 150
+    let b2 = STOCK_TX_STRIDE * 2
+    write_i32_le(mut txs[0..txs.len()], b2, 500)
+    txs[b2 + 4] = TX_SELL
+    write_f64_le(mut txs[0..txs.len()], b2 + 8, 5.0)
+    write_f64_le(mut txs[0..txs.len()], b2 + 16, 80.0)
+
+    let out: Vec<u8> = Vec.filled(HOLDINGS_OUT_BYTES, 0)
+    assert hl_compute_fifo_symbol(txs.view_of(), 500, mut out[0..out.len()]) == 0
+    assert read_i64_le(out.view_of(), 0) == 15000     // 15.000 shares remaining
+    assert read_i64_le(out.view_of(), 8) == 5000      // avg buy Rs 50.00
+    assert read_i64_le(out.view_of(), 16) == 75000    // open cost Rs 750.00
+    assert read_i64_le(out.view_of(), 24) == 15000    // realised gross Rs 150.00
+    assert read_i64_le(out.view_of(), 64) == 15000    // all 15 LTCG (500 - 100 = 400 > 365!)
+}
+
+fn read_i64_le(buf: [u8], off: u64) -> i64 {
+    read_u64_le(buf, off).to_i64()
+}
+
+fn write_i32_le(mut buf: [u8], off: u64, value: i32) {
+    let u = value.to_u32()
+    buf[off] = (u & 0xff).to_u8()
+    buf[off + 1] = ((u >> 8) & 0xff).to_u8()
+    buf[off + 2] = ((u >> 16) & 0xff).to_u8()
+    buf[off + 3] = ((u >> 24) & 0xff).to_u8()
+}

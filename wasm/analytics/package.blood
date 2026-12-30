@@ -1,0 +1,6 @@
+Package {
+    name: "analytics"
+    ffi: Ffi {
+        symbols: ["an_*"]
+    }
+}

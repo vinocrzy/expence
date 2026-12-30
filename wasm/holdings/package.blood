@@ -1,0 +1,6 @@
+Package {
+    name: "holdings"
+    ffi: Ffi {
+        symbols: ["hl_*"]
+    }
+}

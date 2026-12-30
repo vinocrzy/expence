@@ -6,6 +6,8 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 OUT_DIR="$ROOT_DIR/../frontend/public/wasm"
 mkdir -p "$OUT_DIR"
 
+TARGET="${1:-all}"
+
 build_module() {
   local dir="$1"
   local pkg="$2"
@@ -26,5 +28,19 @@ build_module() {
   gzip -c "$OUT_DIR/$pkg.wasm" | wc -c | awk '{printf "    gzipped: %.2f KB\n", $1/1024}'
 }
 
-build_module "smart-budget" "smart_budget"
-build_module "pantry" "pantry"
+run_if_selected() {
+  local dir="$1"
+  local pkg="$2"
+  if [[ "$TARGET" == "all" || "$TARGET" == "$dir" || "$TARGET" == "$pkg" ]]; then
+    if [[ -d "$ROOT_DIR/$dir" ]]; then
+      build_module "$dir" "$pkg"
+    fi
+  fi
+}
+
+run_if_selected "smart-budget" "smart_budget"
+run_if_selected "pantry" "pantry"
+run_if_selected "reports" "reports"
+run_if_selected "analytics" "analytics"
+run_if_selected "holdings" "holdings"
+run_if_selected "loans" "loans"
