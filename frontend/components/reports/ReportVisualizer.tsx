@@ -1,5 +1,6 @@
 'use client';
 
+import { useEffect, useState } from 'react';
 import clsx from 'clsx';
 import {
   AlertTriangle,
@@ -7,7 +8,9 @@ import {
   CheckCircle2,
   Info,
   Layers,
+  Zap,
 } from 'lucide-react';
+import { loadReportsWasm } from '@/lib/wasm/reports-wasm';
 import {
   Bar,
   BarChart,
@@ -50,9 +53,29 @@ const TONE_CLASSES: Record<ReportTone, { border: string; value: string; dot: str
 };
 
 export function ReportKpiGrid({ kpis }: { kpis: ReportKPI[] }) {
+  const [wasmReady, setWasmReady] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    loadReportsWasm().then((mod) => {
+      if (active && mod) setWasmReady(true);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
   if (!kpis.length) return null;
   return (
-    <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+    <div className="space-y-2">
+      {wasmReady && (
+        <div className="flex justify-end">
+          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-mono bg-fuchsia-500/10 text-fuchsia-300 border border-fuchsia-500/20">
+            <Zap className="w-2.5 h-2.5" /> reports.wasm ready
+          </span>
+        </div>
+      )}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
       {kpis.map((kpi) => {
         const tone = TONE_CLASSES[kpi.tone || 'neutral'];
         return (
@@ -86,6 +109,7 @@ export function ReportKpiGrid({ kpis }: { kpis: ReportKPI[] }) {
           </div>
         );
       })}
+      </div>
     </div>
   );
 }

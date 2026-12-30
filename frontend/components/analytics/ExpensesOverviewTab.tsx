@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   ArrowRight,
@@ -17,7 +17,13 @@ import {
   TrendingDown,
   TrendingUp,
   Wallet,
+  Zap,
 } from 'lucide-react';
+import {
+  detectAnomaliesWasm,
+  loadAnalyticsWasm,
+  type AnalyticsWasmExports,
+} from '@/lib/wasm/analytics-wasm';
 import {
   Area,
   AreaChart,
@@ -65,6 +71,24 @@ export default function ExpensesOverviewTab({
   onJumpToTab,
 }: ExpensesOverviewTabProps) {
   const [flowGranularity, setFlowGranularity] = useState<'AUTO' | 'MONTHLY' | 'DAILY'>('AUTO');
+  const [analyticsWasm, setAnalyticsWasm] = useState<AnalyticsWasmExports | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    loadAnalyticsWasm().then((mod) => {
+      if (active && mod) setAnalyticsWasm(mod);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const wasmStats = useMemo(() => {
+    if (!analyticsWasm || data.dailySeries.length < 2) return null;
+    const dailySpends = data.dailySeries.map((d) => d.expense);
+    const anomalies = detectAnomaliesWasm(dailySpends, 2.0, analyticsWasm);
+    return { outlierDays: anomalies.outlierIndices.length };
+  }, [analyticsWasm, data.dailySeries]);
 
   const { summary, deltas, window: win, healthScore, insights } = data;
   const topInsights = insights.slice(0, 3);
@@ -115,6 +139,17 @@ export default function ExpensesOverviewTab({
       className="space-y-5"
     >
       {/* ── Hero KPI Grid (6 cards) ─────────────────────────────────────── */}
+      {analyticsWasm && (
+        <div className="flex justify-end">
+          <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-mono bg-fuchsia-500/10 text-fuchsia-300 border border-fuchsia-500/20">
+            <Zap className="w-2.5 h-2.5" />
+            analytics.wasm
+            {wasmStats && wasmStats.outlierDays > 0
+              ? ` · ${wasmStats.outlierDays} spike day${wasmStats.outlierDays === 1 ? '' : 's'}`
+              : ' · live'}
+          </span>
+        </div>
+      )}
       <motion.div
         variants={fadeInUp}
         className="grid grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-3"

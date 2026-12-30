@@ -450,6 +450,13 @@ export default function LoanDetailsPage({ params }: { params: Promise<{ id: stri
             onClose={() => setIsPrepaymentOpen(false)}
             onSubmit={handlePrepayment}
             maxAmount={Number(loan.outstandingPrincipal)}
+            annualRate={Number(loan.interestRate || 0)}
+            remainingMonths={Math.max(
+              1,
+              Number(loan.tenureMonths || 12) -
+                Number(loan.initialPaidEmis || 0) -
+                Number(loan.paidEmis || 0),
+            )}
         />
         
         <LoanPaymentModal

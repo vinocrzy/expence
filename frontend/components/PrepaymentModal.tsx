@@ -1,21 +1,69 @@
 'use client';
 
-import { useState } from 'react';
-import { X, Calculator } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import { X, Calculator, Zap } from 'lucide-react';
+import {
+  loadLoansWasm,
+  prepaymentImpactWasm,
+  type LoansWasmExports,
+} from '@/lib/wasm/loans-wasm';
 
 interface PrepaymentModalProps {
   isOpen: boolean;
   onClose: () => void;
   onSubmit: (data: any) => Promise<void>;
   maxAmount: number;
+  annualRate?: number;
+  remainingMonths?: number;
 }
 
-export default function PrepaymentModal({ isOpen, onClose, onSubmit, maxAmount }: PrepaymentModalProps) {
+export default function PrepaymentModal({
+  isOpen,
+  onClose,
+  onSubmit,
+  maxAmount,
+  annualRate = 0,
+  remainingMonths = 0,
+}: PrepaymentModalProps) {
   const [amount, setAmount] = useState('');
   const [date, setDate] = useState(new Date().toISOString().split('T')[0]);
   const [strategy, setStrategy] = useState('REDUCE_TENURE');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const [loansWasm, setLoansWasm] = useState<LoansWasmExports | null>(null);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    let active = true;
+    loadLoansWasm().then((mod) => {
+      if (active && mod) setLoansWasm(mod);
+    });
+    return () => {
+      active = false;
+    };
+  }, [isOpen]);
+
+  const impactPreview = useMemo(() => {
+    const lump = parseFloat(amount);
+    if (
+      !loansWasm ||
+      !Number.isFinite(lump) ||
+      lump <= 0 ||
+      lump > maxAmount ||
+      !(annualRate > 0) ||
+      !(remainingMonths > 0)
+    ) {
+      return null;
+    }
+    const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const res = prepaymentImpactWasm(maxAmount, annualRate, remainingMonths, 0, lump, loansWasm);
+    const ms = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0;
+    return {
+      ...res,
+      monthsSaved: Math.max(0, res.baseMonths - res.newMonths),
+      ms,
+    };
+  }, [amount, maxAmount, annualRate, remainingMonths, loansWasm]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -76,6 +124,30 @@ export default function PrepaymentModal({ isOpen, onClose, onSubmit, maxAmount }
                 <div className="text-xs text-gray-500 text-right">
                     Max: ₹{maxAmount.toLocaleString()}
                 </div>
+                {impactPreview && (
+                  <div className="rounded-xl bg-fuchsia-500/10 border border-fuchsia-500/20 p-3 space-y-1.5">
+                    <div className="flex items-center justify-between text-[10px]">
+                      <span className="font-semibold text-fuchsia-300 flex items-center gap-1">
+                        <Zap className="w-3 h-3" /> Live Savings Preview
+                      </span>
+                      <span className="font-mono text-fuchsia-300/75">
+                        Blood Wasm · {impactPreview.ms.toFixed(2)} ms
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between text-xs font-mono">
+                      <span className="text-gray-300 font-sans">Interest saved</span>
+                      <span className="text-emerald-300 font-bold">
+                        ₹{Math.round(impactPreview.interestSaved).toLocaleString('en-IN')}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between text-xs font-mono">
+                      <span className="text-gray-300 font-sans">Tenure impact</span>
+                      <span className="text-white">
+                        {impactPreview.newMonths} mo ({impactPreview.monthsSaved} mo faster)
+                      </span>
+                    </div>
+                  </div>
+                )}
             </div>
 
             <div className="space-y-2">

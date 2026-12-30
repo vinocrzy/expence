@@ -1,6 +1,6 @@
 'use client';
 
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import {
   Activity,
@@ -13,7 +13,13 @@ import {
   Sparkles,
   TrendingDown,
   TrendingUp,
+  Zap,
 } from 'lucide-react';
+import {
+  computeFifoSymbolWasm,
+  loadHoldingsWasm,
+  type HoldingsWasmExports,
+} from '@/lib/wasm/holdings-wasm';
 import {
   Bar,
   BarChart,
@@ -75,6 +81,37 @@ export default function PortfolioAnalyticsTab({
   transactions,
 }: PortfolioAnalyticsTabProps) {
   const [pnlMode, setPnlMode] = useState<'PERCENT' | 'AMOUNT'>('PERCENT');
+  const [holdingsWasm, setHoldingsWasm] = useState<HoldingsWasmExports | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    loadHoldingsWasm().then((mod) => {
+      if (active && mod) setHoldingsWasm(mod);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const wasmTaxCheck = useMemo(() => {
+    if (!holdingsWasm || transactions.length === 0) return null;
+    const today = new Date().toISOString().slice(0, 10);
+    const bySymbol = new Map<string, StockTransaction[]>();
+    for (const tx of transactions) {
+      const k = `${tx.exchange}_${tx.symbol}`;
+      const list = bySymbol.get(k) ?? [];
+      list.push(tx);
+      bySymbol.set(k, list);
+    }
+    let stcgShares = 0;
+    let ltcgShares = 0;
+    for (const list of bySymbol.values()) {
+      const res = computeFifoSymbolWasm(list, today, holdingsWasm);
+      stcgShares += res.stcgQty;
+      ltcgShares += res.ltcgQty;
+    }
+    return { stcgShares, ltcgShares };
+  }, [holdingsWasm, transactions]);
 
   const sortedHoldings = useMemo(
     () => [...holdings].sort((a, b) => b.currentValue - a.currentValue),
@@ -175,6 +212,17 @@ export default function PortfolioAnalyticsTab({
       animate="animate"
       className="space-y-5"
     >
+      {holdingsWasm && (
+        <div className="flex justify-end">
+          <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-mono bg-fuchsia-500/10 text-fuchsia-300 border border-fuchsia-500/20">
+            <Zap className="w-2.5 h-2.5" />
+            holdings.wasm
+            {wasmTaxCheck
+              ? ` · LTCG ${Math.round(wasmTaxCheck.ltcgShares)} / STCG ${Math.round(wasmTaxCheck.stcgShares)} sh`
+              : ' · ready'}
+          </span>
+        </div>
+      )}
       {/* ── Hero KPIs ───────────────────────────────────────────────────── */}
       <motion.div
         variants={fadeInUp}
