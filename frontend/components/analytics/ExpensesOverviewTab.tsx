@@ -45,6 +45,7 @@ import { format } from 'date-fns';
 import clsx from 'clsx';
 import Link from 'next/link';
 import { fadeInUp, staggerContainer } from '@/lib/motion';
+import MoneyAllocationBar from '@/components/dashboard/MoneyAllocationBar';
 import type { DeepAnalyticsResult, CategoryStat } from '@/lib/analytics-insights';
 import {
   EmptyChart,
@@ -174,31 +175,41 @@ export default function ExpensesOverviewTab({
           delta={deltas.incomePct}
         />
         <KpiCard
-          title="Net Cash Flow"
-          value={formatCompactINR(summary.netCashFlow, summary.netCashFlow < 0)}
-          subtext={summary.netCashFlow >= 0 ? 'Surplus retained' : 'Net deficit'}
+          title="Cash Saved"
+          value={formatCompactINR(summary.freeCashFlow, summary.freeCashFlow < 0)}
+          subtext={
+            summary.income > 0
+              ? `${summary.cashSavingsRate.toFixed(1)}% cash left in bank`
+              : summary.freeCashFlow >= 0
+              ? 'Unallocated cash'
+              : 'Net cash deficit'
+          }
           icon={Layers}
-          iconClass={summary.netCashFlow >= 0 ? 'text-blue-400' : 'text-orange-400'}
-          iconBg={summary.netCashFlow >= 0 ? 'bg-blue-500/15' : 'bg-orange-500/15'}
+          iconClass={summary.freeCashFlow >= 0 ? 'text-blue-400' : 'text-orange-400'}
+          iconBg={summary.freeCashFlow >= 0 ? 'bg-blue-500/15' : 'bg-orange-500/15'}
           delta={deltas.netPct}
           highlightBorder={
-            summary.netCashFlow >= 0 ? 'border-blue-500/15' : 'border-orange-500/20'
+            summary.freeCashFlow >= 0 ? 'border-blue-500/15' : 'border-orange-500/20'
           }
         />
         <KpiCard
-          title="Savings Rate"
-          value={summary.income > 0 ? `${summary.savingsRate.toFixed(1)}%` : '—'}
-          subtext="Target: 30%"
+          title="Real Savings Rate"
+          value={summary.income > 0 ? `${summary.realSavingsRate.toFixed(1)}%` : '—'}
+          subtext={
+            summary.income > 0
+              ? `${summary.investmentRate.toFixed(0)}% inv + ${summary.cashSavingsRate.toFixed(0)}% cash`
+              : 'Incl. investments'
+          }
           icon={Target}
           iconClass="text-purple-400"
           iconBg="bg-purple-500/15"
           delta={deltas.savingsRatePts}
           deltaSuffix=" pts"
-          progressPct={summary.income > 0 ? Math.max(0, (summary.savingsRate / 30) * 100) : 0}
+          progressPct={summary.income > 0 ? Math.max(0, (summary.realSavingsRate / 30) * 100) : 0}
           progressColor={
-            summary.savingsRate >= 25
+            summary.realSavingsRate >= 25
               ? 'from-emerald-400 to-cyan-400'
-              : summary.savingsRate >= 10
+              : summary.realSavingsRate >= 10
               ? 'from-blue-500 to-purple-500'
               : 'from-orange-500 to-red-500'
           }
@@ -222,6 +233,20 @@ export default function ExpensesOverviewTab({
           iconBg="bg-cyan-500/15"
         />
       </motion.div>
+
+      {/* ── 4-Slice Income Allocation Bar ───────────────────────────────── */}
+      {(summary.income > 0 || summary.totalOutflow > 0) && (
+        <motion.div variants={fadeInUp}>
+          <MoneyAllocationBar
+            income={summary.income}
+            expense={summary.expense}
+            debt={summary.debt}
+            investment={summary.investment}
+            title="Income Allocation Breakdown"
+            subtitle={`${win.label} · Total outflow ${formatINR(summary.totalOutflow)} (Living + Debt + Invest)`}
+          />
+        </motion.div>
+      )}
 
       {/* ── Financial Pulse & Top Insights Strip ────────────────────────── */}
       <motion.div variants={fadeInUp}>
@@ -825,10 +850,10 @@ export default function ExpensesOverviewTab({
             <div className="flex flex-col items-center justify-center h-36 gap-2 text-center">
               <p className="text-xs text-gray-500">No active budgets configured</p>
               <Link
-                href="/budgets/create"
+                href="/budgets/smart"
                 className="text-xs font-semibold px-3 py-1.5 rounded-xl bg-gradient-to-r from-blue-500 to-purple-600 text-white"
               >
-                Create Budget
+                Create Smart Plan
               </Link>
             </div>
           )}

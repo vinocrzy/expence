@@ -58,10 +58,15 @@ export const INCOME_FREQ_CODE: Record<SmartIncomeFrequency, number> = {
   YEARLY: 12,
 };
 
+// Note: Blood Wasm kernel handles 3 mandatory outflow buckets (FIXED=0, VARIABLE=1, SINKING=2).
+// DEBT is mapped to FIXED (0) as a mandatory commitment; INVESTMENT goals are excluded from
+// mandatory-bill stress tests so goal targets don't falsely look like fixed bill deficits.
 export const ITEM_BUCKET_CODE: Record<SmartItemBucket, number> = {
   FIXED: 0,
   VARIABLE: 1,
   SINKING: 2,
+  DEBT: 0,
+  INVESTMENT: 0,
 };
 
 export const AMOUNT_MODE_CODE: Record<SmartAmountMode, number> = {
@@ -285,7 +290,8 @@ export interface SmartBudgetWasmEnvelope {
 
 export function packBudgetForWasm(budget: Budget): SmartBudgetWasmEnvelope {
   const sources = budget.smartIncomeSources ?? [];
-  const items = budget.smartItems ?? [];
+  // Exclude INVESTMENT wealth goals from mandatory-bill Wasm stress lab
+  const items = (budget.smartItems ?? []).filter((i) => i.bucket !== 'INVESTMENT');
   return {
     householdId: budget.householdId,
     budgetId: budget.id,

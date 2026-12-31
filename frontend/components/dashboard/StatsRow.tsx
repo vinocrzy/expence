@@ -6,6 +6,13 @@ interface StatsRowProps {
   netWorth: number;
   totalIncome: number;
   totalExpense: number;
+  totalInvestment?: number;
+  totalDebt?: number;
+  /** Cash left unallocated this period: income − expense − debt − investment */
+  freeCashFlow?: number;
+  cashSavingsRate?: number;
+  investmentRate?: number;
+  /** Real savings rate incl. investments: (investment + freeCashFlow) / income * 100 */
   savingsRate: number;
   loading?: boolean;
 }
@@ -17,9 +24,30 @@ export default function StatsRow({
   netWorth,
   totalIncome,
   totalExpense,
+  totalInvestment = 0,
+  totalDebt = 0,
+  freeCashFlow,
+  cashSavingsRate,
+  investmentRate,
   savingsRate,
   loading,
 }: StatsRowProps) {
+  const cashSaved =
+    freeCashFlow !== undefined
+      ? freeCashFlow
+      : totalIncome - totalExpense - totalDebt - totalInvestment;
+  const cashRate =
+    cashSavingsRate !== undefined
+      ? cashSavingsRate
+      : totalIncome > 0
+      ? (cashSaved / totalIncome) * 100
+      : 0;
+  const investPct =
+    investmentRate !== undefined
+      ? investmentRate
+      : totalIncome > 0
+      ? (totalInvestment / totalIncome) * 100
+      : 0;
   if (loading) {
     return (
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
@@ -105,11 +133,11 @@ export default function StatsRow({
         </div>
       </div>
 
-      {/* Savings Rate (30D) */}
+      {/* Dual Savings Rate (30D): Real Savings (incl. Investments) + Cash Saved */}
       <div className="col-span-2 lg:col-span-1 bg-[#1c1c1e]/80 backdrop-blur-xl border border-white/5 rounded-3xl p-4 sm:p-5 flex flex-col justify-between min-h-[116px] hover:border-white/10 transition-colors">
         <div className="flex items-center justify-between gap-2">
           <span className="text-gray-400 text-[11px] font-bold uppercase tracking-wider">
-            Savings Rate
+            Real Savings Rate
           </span>
           <div className="p-1.5 bg-purple-500/15 rounded-xl">
             <PiggyBank className="w-4 h-4 text-purple-400" />
@@ -129,21 +157,39 @@ export default function StatsRow({
             >
               {totalIncome > 0 ? `${Math.round(savingsRate)}%` : '—'}
             </p>
-            <span className="text-[11px] text-gray-500 font-mono">
-              {totalIncome > 0 ? fmt(totalIncome - totalExpense) : 'No income'}
+            <span
+              className={cn(
+                'text-[11px] font-mono tabular-nums truncate',
+                cashSaved >= 0 ? 'text-emerald-300/90' : 'text-red-400'
+              )}
+              title="Cash left in bank after expenses, debt, and investments"
+            >
+              {totalIncome > 0
+                ? `${cashSaved < 0 ? '-' : ''}Cash ${fmt(Math.abs(cashSaved))}`
+                : 'No income'}
             </span>
           </div>
-          <div className="w-full h-1.5 bg-white/5 rounded-full overflow-hidden mt-2">
+          {totalIncome > 0 && (
+            <p className="text-[10px] text-gray-500 font-mono mt-0.5 truncate">
+              {Math.round(investPct)}% invested · {Math.round(cashRate)}% cash
+            </p>
+          )}
+          <div className="w-full h-1.5 bg-white/5 rounded-full overflow-hidden mt-1.5 flex">
+            <div
+              className="h-full bg-cyan-400 transition-all duration-700"
+              style={{ width: `${Math.max(0, Math.min(100, investPct))}%` }}
+            />
             <div
               className={cn(
-                'h-full rounded-full transition-all duration-700',
-                savingsRate >= 20
-                  ? 'bg-gradient-to-r from-emerald-400 to-cyan-400'
-                  : savingsRate >= 0
-                  ? 'bg-gradient-to-r from-amber-400 to-orange-500'
-                  : 'bg-red-500'
+                'h-full transition-all duration-700',
+                cashRate >= 0 ? 'bg-emerald-400' : 'bg-red-500'
               )}
-              style={{ width: `${Math.max(0, Math.min(100, savingsRate))}%` }}
+              style={{
+                width: `${Math.max(
+                  0,
+                  Math.min(100 - Math.max(0, investPct), Math.max(0, cashRate))
+                )}%`,
+              }}
             />
           </div>
         </div>

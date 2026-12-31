@@ -41,6 +41,7 @@ import { fadeInUp, staggerContainer } from '../../lib/motion';
 
 // Widgets
 import CashFlowChart from '../../components/dashboard/CashFlowChart';
+import MoneyAllocationBar from '../../components/dashboard/MoneyAllocationBar';
 import RecentActivity from '../../components/dashboard/RecentActivity';
 import TopCategories from '../../components/dashboard/TopCategories';
 import BudgetWidget from '../../components/dashboard/BudgetWidget';
@@ -256,9 +257,27 @@ export default function DashboardPage() {
           netWorth={netWorth}
           totalIncome={cashFlow?.totalIncome || 0}
           totalExpense={cashFlow?.totalExpense || 0}
-          savingsRate={cashFlow?.savingsRate || 0}
+          totalInvestment={cashFlow?.totalInvestment || 0}
+          totalDebt={cashFlow?.totalDebt || 0}
+          freeCashFlow={cashFlow?.freeCashFlow || 0}
+          cashSavingsRate={cashFlow?.cashSavingsRate || 0}
+          investmentRate={cashFlow?.investmentRate || 0}
+          savingsRate={cashFlow?.realSavingsRate || 0}
           loading={isLoading}
         />
+
+        {/* 4-Slice Income Allocation (Living · Debt · Invested · Cash Saved) */}
+        {!isLoading && (cashFlow?.totalIncome > 0 || cashFlow?.totalOutflow > 0) && (
+          <MoneyAllocationBar
+            income={cashFlow.totalIncome}
+            expense={cashFlow.totalExpense}
+            debt={cashFlow.totalDebt}
+            investment={cashFlow.totalInvestment}
+            title="30-Day Money Allocation"
+            subtitle="Income split into Living Expenses, Debt Repayments, Investments & Cash Saved"
+            compact
+          />
+        )}
 
         {/* Main 2-Column Cockpit Grid */}
         <motion.div

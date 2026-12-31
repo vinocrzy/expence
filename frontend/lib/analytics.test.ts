@@ -7,6 +7,8 @@ vi.mock('./localdb-services', () => ({
 }));
 
 import {
+  computeCashFlowBreakdown,
+  computeCashFlowSummary,
   computeCategoryBreakdown,
   computeMonthlyStats,
   getUnaccountableCategoryIds,
@@ -141,5 +143,41 @@ describe('unaccountable category filtering in analytics', () => {
     expect(breakdown.map((b) => b.categoryId)).toEqual(['cat-salary']);
     expect(breakdown[0].amount).toBe(5000);
     expect(breakdown[0].percentage).toBe(100);
+  });
+});
+
+describe('dual savings rate and 4-slice cash flow breakdown', () => {
+  it('computes both cash saved and real savings rate (with investments) cleanly', () => {
+    // Income ₹1,00,000 = Living ₹50,000 + Debt ₹25,000 + Investment (Gold) ₹20,000 + Cash Saved ₹5,000
+    const res = computeCashFlowBreakdown(100000, 50000, 20000, 25000);
+
+    expect(res.totalOutflow).toBe(95000);
+    expect(res.freeCashFlow).toBe(5000);
+    expect(res.cashSavingsRate).toBeCloseTo(5, 5);
+    expect(res.investmentRate).toBeCloseTo(20, 5);
+    expect(res.realSavingsAmount).toBe(25000); // 20k gold + 5k cash left
+    expect(res.realSavingsRate).toBeCloseTo(25, 5);
+  });
+
+  it('includes DEBT and INVESTMENT in computeCashFlowSummary free cash and real savings', () => {
+    const mixed: Transaction[] = [
+      { id: 'i1', amount: 100000, type: 'INCOME', date: '2026-12-01T10:00:00Z', accountId: 'a1', householdId: 'h1' },
+      { id: 'e1', amount: 50000, type: 'EXPENSE', date: '2026-12-05T10:00:00Z', accountId: 'a1', householdId: 'h1' },
+      { id: 'd1', amount: 25000, type: 'DEBT', date: '2026-12-06T10:00:00Z', accountId: 'a1', householdId: 'h1' },
+      { id: 'v1', amount: 20000, type: 'INVESTMENT', date: '2026-12-07T10:00:00Z', accountId: 'a1', householdId: 'h1' },
+    ];
+    const summary = computeCashFlowSummary(
+      mixed,
+      new Date('2026-12-01T00:00:00Z'),
+      new Date('2026-12-31T23:59:59Z'),
+    );
+
+    expect(summary.totalOutflow).toBe(95000);
+    expect(summary.freeCashFlow).toBe(5000);
+    expect(summary.netCashFlow).toBe(5000);
+    expect(summary.cashSavingsRate).toBeCloseTo(5, 5);
+    expect(summary.investmentRate).toBeCloseTo(20, 5);
+    expect(summary.realSavingsRate).toBeCloseTo(25, 5);
+    expect(summary.savingsRate).toBeCloseTo(25, 5);
   });
 });

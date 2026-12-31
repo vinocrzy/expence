@@ -417,12 +417,70 @@ export async function calculateTotalInvestments(
 }
 
 /**
+ * Canonical 4-slice cash flow & dual savings breakdown:
+ *   Income = Expense + Debt + Investment + Free Cash Saved
+ *   Real Savings = Investment + Free Cash Saved (= Income − Expense − Debt)
+ */
+export interface CashFlowBreakdown {
+  /** Living expenses + debt repayments + investments */
+  totalOutflow: number;
+  /** Cash left in bank after living expenses, debt repayments, and investments */
+  freeCashFlow: number;
+  /** % of income kept as unallocated cash this period */
+  cashSavingsRate: number;
+  /** % of income moved into investments/assets (Gold, SIP, Stocks, etc.) */
+  investmentRate: number;
+  /** Total wealth preserved: investments + cash left in bank */
+  realSavingsAmount: number;
+  /** True savings rate including investments: (investment + freeCashFlow) / income * 100 */
+  realSavingsRate: number;
+}
+
+export function computeCashFlowBreakdown(
+  income: number,
+  expense: number,
+  investment: number = 0,
+  debt: number = 0,
+): CashFlowBreakdown {
+  const totalOutflow = expense + debt + investment;
+  const freeCashFlow = income - totalOutflow;
+  const realSavingsAmount = investment + freeCashFlow; // === income - expense - debt
+  const cashSavingsRate = income > 0 ? (freeCashFlow / income) * 100 : 0;
+  const investmentRate = income > 0 ? (investment / income) * 100 : 0;
+  const realSavingsRate = income > 0 ? (realSavingsAmount / income) * 100 : 0;
+
+  return {
+    totalOutflow,
+    freeCashFlow,
+    cashSavingsRate,
+    investmentRate,
+    realSavingsAmount,
+    realSavingsRate,
+  };
+}
+
+/**
  * Get cash flow summary
  */
 export interface CashFlowSummary {
   totalIncome: number;
   totalExpense: number;
+  totalInvestment: number;
+  totalDebt: number;
+  totalOutflow: number;
+  /** Cash left after expense, debt, and investment */
+  freeCashFlow: number;
+  /** Cash saved rate (% of income left unspent/uninvested) */
+  cashSavingsRate: number;
+  /** % of income invested (Gold, SIP, etc.) */
+  investmentRate: number;
+  /** Cash saved + invested */
+  realSavingsAmount: number;
+  /** Real savings rate incl. investments */
+  realSavingsRate: number;
+  /** Alias for freeCashFlow (cash left in bank) */
   netCashFlow: number;
+  /** Alias for realSavingsRate (wealth-building rate incl. investments) */
   savingsRate: number;
   averageDailyIncome: number;
   averageDailyExpense: number;
@@ -442,14 +500,29 @@ export function computeCashFlowSummary(
   const expense = transactions
     .filter(t => t.type === 'EXPENSE')
     .reduce((sum, t) => sum + t.amount, 0);
-  const savingsRate = income === 0 ? 0 : ((income - expense) / income) * 100;
+  const investment = transactions
+    .filter(t => t.type === 'INVESTMENT')
+    .reduce((sum, t) => sum + t.amount, 0);
+  const debt = transactions
+    .filter(t => t.type === 'DEBT')
+    .reduce((sum, t) => sum + t.amount, 0);
+
+  const breakdown = computeCashFlowBreakdown(income, expense, investment, debt);
   const days = Math.ceil((endDate.getTime() - startDate.getTime()) / (1000 * 60 * 60 * 24));
 
   return {
     totalIncome: income,
     totalExpense: expense,
-    netCashFlow: income - expense,
-    savingsRate,
+    totalInvestment: investment,
+    totalDebt: debt,
+    totalOutflow: breakdown.totalOutflow,
+    freeCashFlow: breakdown.freeCashFlow,
+    cashSavingsRate: breakdown.cashSavingsRate,
+    investmentRate: breakdown.investmentRate,
+    realSavingsAmount: breakdown.realSavingsAmount,
+    realSavingsRate: breakdown.realSavingsRate,
+    netCashFlow: breakdown.freeCashFlow,
+    savingsRate: breakdown.realSavingsRate,
     averageDailyIncome: days > 0 ? income / days : 0,
     averageDailyExpense: days > 0 ? expense / days : 0,
   };

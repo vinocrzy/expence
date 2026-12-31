@@ -29,7 +29,7 @@ import type {
   Budget,
   HouseholdSettings,
 } from './db-types';
-import { getUnaccountableCategoryIds } from './analytics';
+import { computeCashFlowBreakdown, getUnaccountableCategoryIds } from './analytics';
 import { getBudgetPeriodWindow, calculateBudgetSpent } from './budget-engine';
 import type { StockTransaction, Holding } from './portfolio/types';
 
@@ -65,7 +65,20 @@ export interface PeriodSummary {
   expense: number;
   investment: number;
   debt: number;
+  totalOutflow: number;
+  /** Cash left after living expenses, debt repayments, and investments */
+  freeCashFlow: number;
+  /** % of income kept as unallocated cash */
+  cashSavingsRate: number;
+  /** % of income deployed into investments/assets */
+  investmentRate: number;
+  /** Wealth saved: investments + cash left (= income - expense - debt) */
+  realSavingsAmount: number;
+  /** True savings rate including investments */
+  realSavingsRate: number;
+  /** Alias for freeCashFlow (cash left in bank) */
   netCashFlow: number;
+  /** Alias for realSavingsRate (wealth-building rate incl. investments) */
   savingsRate: number; // % (-inf..100)
   avgDailyExpense: number;
   projectedMonthlyExpense: number;
@@ -84,7 +97,8 @@ export interface PeriodDeltas {
   investmentPct: number | null;
   debtPct: number | null;
   netPct: number | null;
-  savingsRatePts: number | null; // percentage-point delta
+  savingsRatePts: number | null; // percentage-point delta (real savings rate)
+  cashSavingsRatePts: number | null; // percentage-point delta (cash saved rate)
   avgDailyPct: number | null;
 }
 
@@ -95,6 +109,10 @@ export interface MonthlyPoint {
   expense: number;
   investment: number;
   debt: number;
+  totalOutflow: number;
+  freeCashFlow: number;
+  cashSavingsRate: number;
+  realSavingsRate: number;
   net: number;
   savingsRate: number;
 }
@@ -539,8 +557,9 @@ function computeSummaryForSlice(
     }
   }
 
-  const netCashFlow = income - expense;
-  const savingsRate = income > 0 ? (netCashFlow / income) * 100 : 0;
+  const breakdown = computeCashFlowBreakdown(income, expense, investment, debt);
+  const netCashFlow = breakdown.freeCashFlow;
+  const savingsRate = breakdown.realSavingsRate;
   const safeDays = Math.max(1, days);
   const avgDailyExpense = expense / safeDays;
 
@@ -564,6 +583,12 @@ function computeSummaryForSlice(
     expense,
     investment,
     debt,
+    totalOutflow: breakdown.totalOutflow,
+    freeCashFlow: breakdown.freeCashFlow,
+    cashSavingsRate: breakdown.cashSavingsRate,
+    investmentRate: breakdown.investmentRate,
+    realSavingsAmount: breakdown.realSavingsAmount,
+    realSavingsRate: breakdown.realSavingsRate,
     netCashFlow,
     savingsRate,
     avgDailyExpense,
@@ -688,7 +713,11 @@ export function computeDeepAnalytics({
         netPct: pctChange(summary.netCashFlow, prevSummary.netCashFlow),
         savingsRatePts:
           prevSummary.income > 0 && summary.income > 0
-            ? summary.savingsRate - prevSummary.savingsRate
+            ? summary.realSavingsRate - prevSummary.realSavingsRate
+            : null,
+        cashSavingsRatePts:
+          prevSummary.income > 0 && summary.income > 0
+            ? summary.cashSavingsRate - prevSummary.cashSavingsRate
             : null,
         avgDailyPct: pctChange(summary.avgDailyExpense, prevSummary.avgDailyExpense),
       }
@@ -699,6 +728,7 @@ export function computeDeepAnalytics({
         debtPct: null,
         netPct: null,
         savingsRatePts: null,
+        cashSavingsRatePts: null,
         avgDailyPct: null,
       };
 
@@ -738,7 +768,7 @@ export function computeDeepAnalytics({
     .map(([key, v]) => {
       const [y, m] = key.split('-').map(Number);
       const d = new Date(y, m - 1, 1);
-      const net = v.income - v.expense;
+      const breakdown = computeCashFlowBreakdown(v.income, v.expense, v.investment, v.debt);
       return {
         key,
         label: spansMultipleYears ? format(d, "MMM ''yy") : format(d, 'MMM'),
@@ -746,8 +776,12 @@ export function computeDeepAnalytics({
         expense: v.expense,
         investment: v.investment,
         debt: v.debt,
-        net,
-        savingsRate: v.income > 0 ? (net / v.income) * 100 : 0,
+        totalOutflow: breakdown.totalOutflow,
+        freeCashFlow: breakdown.freeCashFlow,
+        cashSavingsRate: breakdown.cashSavingsRate,
+        realSavingsRate: breakdown.realSavingsRate,
+        net: breakdown.freeCashFlow,
+        savingsRate: breakdown.realSavingsRate,
       };
     });
 

@@ -20,6 +20,8 @@ import {
   AlertTriangle,
   CheckCircle2,
   SlidersHorizontal,
+  Landmark,
+  PiggyBank,
 } from 'lucide-react';
 import Navbar from '@/components/Navbar';
 import NativeHeader from '@/components/dashboard/NativeHeader';
@@ -82,6 +84,14 @@ function SmartBudgetBuilderInner() {
     () => categories.filter((c) => c.type === 'EXPENSE' && c.isActive !== false),
     [categories],
   );
+  const debtCategories = useMemo(
+    () => categories.filter((c) => c.type === 'DEBT' && c.isActive !== false),
+    [categories],
+  );
+  const investmentCategories = useMemo(
+    () => categories.filter((c) => c.type === 'INVESTMENT' && c.isActive !== false),
+    [categories],
+  );
   const incomeCategories = useMemo(
     () => categories.filter((c) => c.type === 'INCOME' && c.isActive !== false),
     [categories],
@@ -114,7 +124,33 @@ function SmartBudgetBuilderInner() {
         }
         setName(existing.name || 'Smart Monthly Plan');
         setIncomeSources(existing.smartIncomeSources ?? []);
-        setItems(existing.smartItems ?? []);
+        if (existing.smartItems && existing.smartItems.length > 0) {
+          setItems(existing.smartItems);
+        } else if (existing.budgetLimitConfig && existing.budgetLimitConfig.length > 0) {
+          // Seamless upgrade from a legacy Standard Budget to Smart Budget
+          const converted: SmartBudgetItem[] = existing.budgetLimitConfig.map((lim) => {
+            const cat = categories.find((c) => c.id === lim.categoryId);
+            const bucket: SmartItemBucket =
+              cat?.type === 'DEBT'
+                ? 'DEBT'
+                : cat?.type === 'INVESTMENT'
+                ? 'INVESTMENT'
+                : 'FIXED';
+            return {
+              id: uid(bucket.toLowerCase()),
+              name: cat?.name || 'Budget Item',
+              bucket,
+              amountMode: 'EXACT',
+              amount: Number(lim.amount) || 0,
+              cadenceMonths: 1,
+              categoryId: lim.categoryId,
+              isEssential: bucket !== 'INVESTMENT',
+            };
+          });
+          setItems(converted);
+        } else {
+          setItems([]);
+        }
         setSavingsTargetPct(existing.smartSettings?.savingsTargetPercent ?? 25);
         setShowTemplates(false);
       } catch (e) {
@@ -165,14 +201,32 @@ function SmartBudgetBuilderInner() {
     const sinkingReserveTotal = items
       .filter((i) => i.bucket === 'SINKING')
       .reduce((s, i) => s + getMonthlyReserve(i), 0);
+    const debtTotal = items
+      .filter((i) => i.bucket === 'DEBT')
+      .reduce((s, i) => s + getMonthlyReserve(i), 0);
+    const investmentTotal = items
+      .filter((i) => i.bucket === 'INVESTMENT')
+      .reduce((s, i) => s + getMonthlyReserve(i), 0);
 
-    const totalOutflow = fixedTotal + variableTotal + sinkingReserveTotal;
-    const surplusFull = expectedIncome - totalOutflow;
-    const surplusBaseOnly = guaranteedIncome - totalOutflow;
-    const savingsRateFull =
-      expectedIncome > 0 ? Math.round((surplusFull / expectedIncome) * 1000) / 10 : 0;
+    const mandatoryOutflow =
+      fixedTotal + variableTotal + sinkingReserveTotal + debtTotal;
+    const totalOutflow = mandatoryOutflow + investmentTotal;
+    const cashSavedFull = expectedIncome - totalOutflow;
+    const realSavingsFull = cashSavedFull + investmentTotal;
+    const cashSavedBaseOnly = guaranteedIncome - totalOutflow;
+    const realSavingsBaseOnly = cashSavedBaseOnly + investmentTotal;
+    const realSavingsRateFull =
+      expectedIncome > 0
+        ? Math.round((realSavingsFull / expectedIncome) * 1000) / 10
+        : 0;
+    const cashSavingsRateFull =
+      expectedIncome > 0
+        ? Math.round((cashSavedFull / expectedIncome) * 1000) / 10
+        : 0;
     const fixedRatio =
-      guaranteedIncome > 0 ? Math.round((fixedTotal / guaranteedIncome) * 100) : 0;
+      guaranteedIncome > 0
+        ? Math.round(((fixedTotal + debtTotal) / guaranteedIncome) * 100)
+        : 0;
 
     return {
       expectedIncome,
@@ -181,12 +235,19 @@ function SmartBudgetBuilderInner() {
       fixedTotal,
       variableTotal,
       sinkingReserveTotal,
+      debtTotal,
+      investmentTotal,
       totalOutflow,
-      surplusFull,
-      surplusBaseOnly,
-      savingsRateFull,
+      cashSavedFull,
+      realSavingsFull,
+      cashSavedBaseOnly,
+      realSavingsBaseOnly,
+      surplusFull: cashSavedFull,
+      surplusBaseOnly: cashSavedBaseOnly,
+      savingsRateFull: realSavingsRateFull,
+      cashSavingsRateFull,
       fixedRatio,
-      isBaseSafe: guaranteedIncome >= totalOutflow,
+      isBaseSafe: guaranteedIncome >= mandatoryOutflow,
     };
   }, [incomeSources, items]);
 
@@ -344,9 +405,18 @@ function SmartBudgetBuilderInner() {
     addLabel: string;
   }> = [
     {
+      bucket: 'DEBT',
+      title: 'Debt & Loan Repayments',
+      subtitle: 'Loan EMIs and credit repayments — mandatory outflows tracked separately from living spend.',
+      icon: Landmark,
+      accentText: 'text-purple-300',
+      accentBg: 'bg-purple-500/15 border-purple-500/25',
+      addLabel: 'Add Debt / EMI',
+    },
+    {
       bucket: 'FIXED',
-      title: 'Fixed Monthly Commitments',
-      subtitle: 'EMIs, rent, broadband — exact predictable monthly outflows.',
+      title: 'Fixed Monthly Living',
+      subtitle: 'Rent, broadband, subscriptions — predictable monthly living expenses.',
       icon: Lock,
       accentText: 'text-blue-400',
       accentBg: 'bg-blue-500/15 border-blue-500/20',
@@ -367,16 +437,38 @@ function SmartBudgetBuilderInner() {
       subtitle:
         'Bi-monthly EB (₹3k–₹5k), quarterly LIC (₹11k) — auto-smoothed into monthly reserves.',
       icon: CalendarClock,
-      accentText: 'text-purple-400',
-      accentBg: 'bg-purple-500/15 border-purple-500/20',
+      accentText: 'text-indigo-400',
+      accentBg: 'bg-indigo-500/15 border-indigo-500/20',
       addLabel: 'Add Periodic Bill',
+    },
+    {
+      bucket: 'INVESTMENT',
+      title: 'Investments & Wealth Goals',
+      subtitle:
+        'Gold, SIP, Mutual Funds, Stocks, FD — outflow from bank, counts toward your Real Savings Rate.',
+      icon: PiggyBank,
+      accentText: 'text-cyan-300',
+      accentBg: 'bg-cyan-500/15 border-cyan-500/25',
+      addLabel: 'Add Investment Goal',
     },
   ];
 
   const renderItemRow = (item: SmartBudgetItem) => {
     const isExpanded = expandedItemIds.has(item.id);
     const monthlyReserve = getMonthlyReserve(item);
-    const selectedCat = expenseCategories.find((c) => c.id === item.categoryId);
+    const categoryPool =
+      item.bucket === 'DEBT'
+        ? debtCategories
+        : item.bucket === 'INVESTMENT'
+        ? investmentCategories
+        : expenseCategories;
+    const categoryLinkLabel =
+      item.bucket === 'DEBT'
+        ? 'Link Debt Category'
+        : item.bucket === 'INVESTMENT'
+        ? 'Link Investment Category'
+        : 'Link Expense Category';
+    const selectedCat = categoryPool.find((c) => c.id === item.categoryId);
     const isSinking = item.bucket === 'SINKING';
 
     return (
@@ -397,8 +489,12 @@ function SmartBudgetBuilderInner() {
               placeholder={
                 isSinking
                   ? 'e.g. EB Electricity Bill'
-                  : item.bucket === 'FIXED'
+                  : item.bucket === 'DEBT'
                   ? 'e.g. Home Loan EMI'
+                  : item.bucket === 'INVESTMENT'
+                  ? 'e.g. Gold / SIP Goal'
+                  : item.bucket === 'FIXED'
+                  ? 'e.g. House Rent'
                   : 'e.g. Vegetables'
               }
               className="w-full bg-transparent text-white font-semibold text-sm placeholder-gray-600 focus:outline-none"
@@ -609,7 +705,7 @@ function SmartBudgetBuilderInner() {
 
               <div>
                 <label className="text-[10px] font-bold uppercase tracking-wider text-gray-500 block mb-1">
-                  Link Expense Category
+                  {categoryLinkLabel}
                 </label>
                 <Select
                   value={item.categoryId || ''}
@@ -621,7 +717,7 @@ function SmartBudgetBuilderInner() {
                   }
                   options={[
                     { value: '', label: 'Auto-match by keywords' },
-                    ...expenseCategories.map((c: Category) => ({
+                    ...categoryPool.map((c: Category) => ({
                       value: c.id,
                       label: c.name,
                       icon: c.icon || undefined,
@@ -802,31 +898,37 @@ function SmartBudgetBuilderInner() {
             </p>
           </div>
           <div className="bg-[#1c1c1e]/80 border border-white/5 rounded-3xl p-4">
-            <span className="text-[10px] font-bold uppercase tracking-wider text-gray-400">
-              Monthly Outflow
-            </span>
-            <p className="text-xl font-bold font-mono tabular-nums text-white mt-1">
-              {fmtINR(live.totalOutflow)}
-            </p>
-            <p className="text-[10px] text-gray-500 mt-0.5 font-mono">
-              incl. {fmtINR(live.sinkingReserveTotal)} reserves
-            </p>
-          </div>
-          <div className="bg-[#1c1c1e]/80 border border-white/5 rounded-3xl p-4">
-            <span className="text-[10px] font-bold uppercase tracking-wider text-gray-400">
-              Full Surplus
+            <span className="text-[10px] font-bold uppercase tracking-wider text-cyan-300">
+              Real Savings Rate
             </span>
             <p
               className={clsx(
                 'text-xl font-bold font-mono tabular-nums mt-1',
-                live.surplusFull >= 0 ? 'text-emerald-400' : 'text-red-400',
+                live.savingsRateFull >= 20 ? 'text-emerald-400' : 'text-amber-400',
               )}
             >
-              {live.surplusFull < 0 ? '-' : ''}
-              {fmtINR(Math.abs(live.surplusFull))}
+              {live.savingsRateFull}%
+            </p>
+            <p className="text-[10px] text-gray-400 mt-0.5 font-mono">
+              {fmtINR(live.investmentTotal)} inv + {live.cashSavedFull < 0 ? '-' : ''}
+              {fmtINR(Math.abs(live.cashSavedFull))} cash
+            </p>
+          </div>
+          <div className="bg-[#1c1c1e]/80 border border-white/5 rounded-3xl p-4">
+            <span className="text-[10px] font-bold uppercase tracking-wider text-gray-400">
+              Cash Left (Bank)
+            </span>
+            <p
+              className={clsx(
+                'text-xl font-bold font-mono tabular-nums mt-1',
+                live.cashSavedFull >= 0 ? 'text-emerald-400' : 'text-red-400',
+              )}
+            >
+              {live.cashSavedFull < 0 ? '-' : ''}
+              {fmtINR(Math.abs(live.cashSavedFull))}
             </p>
             <p className="text-[10px] text-gray-500 mt-0.5 font-mono">
-              {live.savingsRateFull}% savings rate
+              {live.cashSavingsRateFull}% cash saved
             </p>
           </div>
           <div
@@ -1104,15 +1206,25 @@ function SmartBudgetBuilderInner() {
             <div className="w-px h-7 bg-white/10" />
             <div>
               <span className="text-gray-500 block text-[10px] uppercase font-sans font-bold">
-                Full Surplus
+                Real Savings
+              </span>
+              <span className="text-cyan-300 font-bold">
+                {live.savingsRateFull}%
+              </span>
+            </div>
+            <div className="w-px h-7 bg-white/10" />
+            <div>
+              <span className="text-gray-500 block text-[10px] uppercase font-sans font-bold">
+                Cash Left
               </span>
               <span
                 className={clsx(
                   'font-bold',
-                  live.surplusFull >= 0 ? 'text-emerald-400' : 'text-red-400',
+                  live.cashSavedFull >= 0 ? 'text-emerald-400' : 'text-red-400',
                 )}
               >
-                {fmtINR(live.surplusFull)}
+                {live.cashSavedFull < 0 ? '-' : ''}
+                {fmtINR(Math.abs(live.cashSavedFull))}
               </span>
             </div>
             <div className="w-px h-7 bg-white/10" />

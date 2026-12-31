@@ -419,7 +419,7 @@ export function runSmartBudgetStressLab(
   const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
 
   if (!wasm) {
-    const rawItems = budget.smartItems ?? [];
+    const rawItems = (budget.smartItems ?? []).filter((i) => i.bucket !== 'INVESTMENT');
     const fallbackOpt = rawItems
       .filter((i) => i.bucket === 'SINKING')
       .reduce((sum, i) => sum + getMonthlyReserve(i, options.strategyOverride), 0);
@@ -508,7 +508,7 @@ function computeFallbackTS(
   strategyOverride?: SmartRangeStrategy,
 ): SmartBudgetWasmForecastResult {
   const sources = budget.smartIncomeSources ?? [];
-  const rawItems = budget.smartItems ?? [];
+  const rawItems = (budget.smartItems ?? []).filter((i) => i.bucket !== 'INVESTMENT');
 
   let guaranteedIncomeTotal = 0;
   let variableIncomeTotal = 0;
@@ -531,7 +531,7 @@ function computeFallbackTS(
     const monthsUntilDue = getMonthsUntilNextDue(item, refYM);
     const isDueThisMonth = isItemDueInMonth(item, refYM, refYM);
 
-    if (item.bucket === 'FIXED') fixedTotal += monthlyReserve;
+    if (item.bucket === 'FIXED' || item.bucket === 'DEBT') fixedTotal += monthlyReserve;
     else if (item.bucket === 'VARIABLE') variableTotal += monthlyReserve;
     else {
       sinkingReserveTotal += monthlyReserve;
@@ -572,7 +572,7 @@ function computeFallbackTS(
     for (const item of rawItems) {
       const occ = getEffectiveOccurrenceAmount(item, strategyOverride);
       const due = isItemDueInMonth(item, ym, refYM);
-      if (item.bucket === 'FIXED' && due) fixedOutflow += occ;
+      if ((item.bucket === 'FIXED' || item.bucket === 'DEBT') && due) fixedOutflow += occ;
       else if (item.bucket === 'VARIABLE' && due) variableOutflow += occ;
       else if (item.bucket === 'SINKING') {
         sinkingContrib += Math.round(occ / Math.max(1, item.cadenceMonths || 1));

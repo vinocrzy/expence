@@ -21,7 +21,10 @@ import {
   Zap,
   ArrowUpRight,
   Wallet,
+  Landmark,
+  PiggyBank,
 } from 'lucide-react';
+import MoneyAllocationBar from '@/components/dashboard/MoneyAllocationBar';
 import {
   ResponsiveContainer,
   ComposedChart,
@@ -177,29 +180,43 @@ export default function SmartBudgetDashboard({
   const activeIncome = baseOnlyView
     ? snap.guaranteedIncomeTotal
     : snap.expectedIncomeTotal;
-  const activeSurplus = baseOnlyView
-    ? snap.projectedSurplusBaseOnly
-    : snap.projectedSurplusFull;
-  const activeSavingsRate = baseOnlyView
-    ? snap.savingsRateBaseOnlyPct
-    : snap.savingsRateFullPct;
+  const activeCashSaved = baseOnlyView
+    ? snap.projectedCashSavedBaseOnly
+    : snap.projectedCashSavedFull;
+  const activeCashRate = baseOnlyView
+    ? snap.cashSavingsRateBaseOnlyPct
+    : snap.cashSavingsRateFullPct;
+  const activeRealSavings = baseOnlyView
+    ? snap.projectedRealSavingsBaseOnly
+    : snap.projectedRealSavingsFull;
+  const activeRealSavingsRate = baseOnlyView
+    ? snap.realSavingsRateBaseOnlyPct
+    : snap.realSavingsRateFullPct;
 
   const statusPill = (itemSnap: SmartItemSnapshot) => {
+    const isInvestment = itemSnap.item.bucket === 'INVESTMENT';
     const map: Record<
       SmartItemSnapshot['status'],
       { label: string; cls: string }
     > = {
-      ON_TRACK: { label: 'On Track', cls: 'bg-blue-500/15 text-blue-300 border-blue-500/20' },
+      ON_TRACK: {
+        label: isInvestment ? 'Target Pending' : 'On Track',
+        cls: 'bg-blue-500/15 text-blue-300 border-blue-500/20',
+      },
       NEAR_LIMIT: { label: 'Near Limit', cls: 'bg-amber-500/15 text-amber-300 border-amber-500/25' },
       OVER_BUDGET: { label: 'Over Plan', cls: 'bg-red-500/15 text-red-300 border-red-500/25' },
       PAID: { label: 'Paid', cls: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/25' },
+      GOAL_MET: { label: 'Goal Met', cls: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/25' },
       DUE_NOW: { label: 'Due This Month', cls: 'bg-amber-500/15 text-amber-300 border-amber-500/25' },
       RESERVING: {
-        label:
-          itemSnap.monthsUntilDue === 1
-            ? 'Due Next Mo'
-            : `Due in ${itemSnap.monthsUntilDue} mo`,
-        cls: 'bg-purple-500/15 text-purple-300 border-purple-500/20',
+        label: isInvestment
+          ? `${itemSnap.percentUsed}% Funded`
+          : itemSnap.monthsUntilDue === 1
+          ? 'Due Next Mo'
+          : `Due in ${itemSnap.monthsUntilDue} mo`,
+        cls: isInvestment
+          ? 'bg-cyan-500/15 text-cyan-300 border-cyan-500/20'
+          : 'bg-purple-500/15 text-purple-300 border-purple-500/20',
       },
       READY: { label: 'Funded', cls: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/25' },
       UNDERFUNDED: { label: 'Shortfall', cls: 'bg-red-500/15 text-red-300 border-red-500/25' },
@@ -272,6 +289,8 @@ export default function SmartBudgetDashboard({
   const renderItemCard = (itemSnap: SmartItemSnapshot) => {
     const isSinking = itemSnap.item.bucket === 'SINKING';
     const isVariable = itemSnap.item.bucket === 'VARIABLE';
+    const isDebt = itemSnap.item.bucket === 'DEBT';
+    const isInvestment = itemSnap.item.bucket === 'INVESTMENT';
     const isRange = itemSnap.item.amountMode === 'RANGE';
 
     const progressPct = isSinking
@@ -289,18 +308,23 @@ export default function SmartBudgetDashboard({
         : 0
       : Math.min(100, itemSnap.percentUsed);
 
-    const barColor =
-      itemSnap.status === 'OVER_BUDGET'
-        ? 'bg-red-500'
-        : itemSnap.status === 'SAVED_BUFFER' || itemSnap.status === 'PAID' || itemSnap.status === 'READY'
-        ? 'bg-emerald-500'
-        : itemSnap.status === 'NEAR_LIMIT' || itemSnap.status === 'DUE_NOW'
-        ? 'bg-amber-400'
-        : isSinking
-        ? 'bg-purple-500'
-        : isVariable
-        ? 'bg-gradient-to-r from-cyan-400 to-blue-500'
-        : 'bg-blue-500';
+    const barColor = isInvestment
+      ? itemSnap.status === 'GOAL_MET'
+        ? 'bg-emerald-400'
+        : 'bg-gradient-to-r from-cyan-400 to-emerald-400'
+      : itemSnap.status === 'OVER_BUDGET'
+      ? 'bg-red-500'
+      : itemSnap.status === 'SAVED_BUFFER' || itemSnap.status === 'PAID' || itemSnap.status === 'READY'
+      ? 'bg-emerald-500'
+      : itemSnap.status === 'NEAR_LIMIT' || itemSnap.status === 'DUE_NOW'
+      ? 'bg-amber-400'
+      : isDebt
+      ? 'bg-purple-500'
+      : isSinking
+      ? 'bg-indigo-500'
+      : isVariable
+      ? 'bg-gradient-to-r from-cyan-400 to-blue-500'
+      : 'bg-blue-500';
 
     return (
       <div
@@ -380,7 +404,11 @@ export default function SmartBudgetDashboard({
 
         <div className="flex items-center justify-between text-[11px] text-gray-500">
           <span>
-            {isSinking
+            {isInvestment
+              ? itemSnap.remaining > 0
+                ? `${fmtINR(itemSnap.remaining)} more to hit goal`
+                : `Goal met${itemSnap.remaining < 0 ? ` (+${fmtINR(Math.abs(itemSnap.remaining))} bonus!)` : '!'}`
+              : isSinking
               ? itemSnap.isDueThisMonth && itemSnap.actualSpent > 0
                 ? itemSnap.varianceFromCeiling > 0 && isRange
                   ? `Under max by ${fmtINR(itemSnap.varianceFromCeiling)}`
@@ -450,24 +478,27 @@ export default function SmartBudgetDashboard({
               <div>
                 <div className="flex items-center gap-2 mb-2">
                   <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-white/15 text-white text-[10px] font-bold uppercase tracking-wider">
-                    <Sparkles className="w-3 h-3" /> Smart Surplus
+                    <Sparkles className="w-3 h-3" /> Dual Savings Plan
                   </span>
                   <span className="text-xs text-blue-100/90">
                     {baseOnlyView ? 'Base Salary Stress Test' : 'Full Expected Income'}
                   </span>
                 </div>
                 <p className="text-4xl sm:text-5xl font-bold font-mono tabular-nums text-white tracking-tight">
-                  {activeSurplus < 0 ? '-' : ''}
-                  {fmtINR(Math.abs(activeSurplus))}
-                  <span className="text-base font-sans font-medium text-blue-100/80 ml-1">
-                    /mo
+                  {activeRealSavingsRate}%
+                  <span className="text-base font-sans font-medium text-blue-100/85 ml-2">
+                    Real Savings Rate
                   </span>
                 </p>
-                <p className="text-xs text-blue-100/90 mt-2">
-                  Out of <strong className="font-mono">{fmtINR(activeIncome)}</strong> income ·{' '}
-                  <strong className="font-mono">{fmtINR(snap.monthlyPlannedOutflow)}</strong>{' '}
-                  committed (incl. {fmtINR(snap.sinkingReserveTotal)} sinking reserves) ·{' '}
-                  <strong className="font-mono">{activeSavingsRate}%</strong> savings rate
+                <p className="text-xs text-blue-100/90 mt-2 leading-relaxed">
+                  <strong className="font-mono">{fmtINR(activeRealSavings)}</strong> saved total ={' '}
+                  <strong className="font-mono">{fmtINR(snap.investmentTotal)}</strong> invested +{' '}
+                  <strong className="font-mono">
+                    {activeCashSaved < 0 ? '-' : ''}
+                    {fmtINR(Math.abs(activeCashSaved))}
+                  </strong>{' '}
+                  cash left ({activeCashRate}%) · out of{' '}
+                  <strong className="font-mono">{fmtINR(activeIncome)}</strong>
                 </p>
               </div>
 
@@ -514,58 +545,98 @@ export default function SmartBudgetDashboard({
             </div>
           </div>
 
-          {/* 3-Bucket Summary + Safe-to-Spend */}
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
-            <div className="bg-[#1c1c1e]/80 backdrop-blur-xl border border-white/5 rounded-3xl p-4 sm:p-5 space-y-1.5">
+          {/* 4-Slice Planned Allocation Bar */}
+          <MoneyAllocationBar
+            income={activeIncome}
+            expense={snap.livingExpenseOutflow}
+            debt={snap.debtTotal}
+            investment={snap.investmentTotal}
+            title={baseOnlyView ? 'Planned Allocation (Base Salary Only)' : 'Planned Monthly Allocation'}
+            subtitle="Living (Fixed + Dynamic + Sinking) · Debt / EMIs · Investments · Cash Saved"
+          />
+
+          {/* Bucket Summary Grid */}
+          <div className="grid grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-3 sm:gap-4">
+            <div className="bg-[#1c1c1e]/80 backdrop-blur-xl border border-white/5 rounded-3xl p-4 space-y-1.5">
               <div className="flex items-center justify-between text-blue-400">
                 <span className="text-[10px] font-bold uppercase tracking-wider text-gray-400">
-                  Fixed Monthly
+                  Fixed Living
                 </span>
                 <Lock className="w-4 h-4" />
               </div>
-              <p className="text-xl sm:text-2xl font-bold font-mono tabular-nums text-white">
+              <p className="text-xl font-bold font-mono tabular-nums text-white">
                 {fmtINR(snap.fixedTotal)}
               </p>
               <p className="text-[11px] text-gray-500">
-                {snap.fixedToGuaranteedPct}% of base · {fmtINR(snap.actualFixedSpent)} paid
+                {fmtINR(snap.actualFixedSpent)} paid
               </p>
             </div>
 
-            <div className="bg-[#1c1c1e]/80 backdrop-blur-xl border border-white/5 rounded-3xl p-4 sm:p-5 space-y-1.5">
+            <div className="bg-[#1c1c1e]/80 backdrop-blur-xl border border-white/5 rounded-3xl p-4 space-y-1.5">
               <div className="flex items-center justify-between text-emerald-400">
                 <span className="text-[10px] font-bold uppercase tracking-wider text-gray-400">
-                  Dynamic Living
+                  Dynamic
                 </span>
                 <ShoppingBasket className="w-4 h-4" />
               </div>
-              <p className="text-xl sm:text-2xl font-bold font-mono tabular-nums text-white">
+              <p className="text-xl font-bold font-mono tabular-nums text-white">
                 {fmtINR(snap.variableTotal)}
               </p>
               <p className="text-[11px] text-gray-500">
-                {fmtINR(snap.actualVariableSpent)} spent · ~{fmtINR(snap.dailySafeVariableSpend)}/day left
+                {fmtINR(snap.actualVariableSpent)} spent · ~{fmtINR(snap.dailySafeVariableSpend)}/d
               </p>
             </div>
 
-            <div className="bg-[#1c1c1e]/80 backdrop-blur-xl border border-white/5 rounded-3xl p-4 sm:p-5 space-y-1.5">
-              <div className="flex items-center justify-between text-purple-400">
+            <div className="bg-[#1c1c1e]/80 backdrop-blur-xl border border-white/5 rounded-3xl p-4 space-y-1.5">
+              <div className="flex items-center justify-between text-indigo-400">
                 <span className="text-[10px] font-bold uppercase tracking-wider text-gray-400">
-                  Sinking Reserves
+                  Sinking
                 </span>
                 <CalendarClock className="w-4 h-4" />
               </div>
-              <p className="text-xl sm:text-2xl font-bold font-mono tabular-nums text-white">
+              <p className="text-xl font-bold font-mono tabular-nums text-white">
                 {fmtINR(snap.sinkingReserveTotal)}
                 <span className="text-xs text-gray-500 font-sans">/mo</span>
               </p>
               <p className="text-[11px] text-gray-500">
                 {snap.sinkingBillsDueThisMonth > 0
-                  ? `${fmtINR(snap.sinkingBillsDueThisMonth)} due this mo`
-                  : 'No periodic bill due now'}
+                  ? `${fmtINR(snap.sinkingBillsDueThisMonth)} due now`
+                  : 'No bill due now'}
               </p>
             </div>
 
-            <div className="bg-[#1c1c1e]/80 backdrop-blur-xl border border-white/5 rounded-3xl p-4 sm:p-5 space-y-1.5">
+            <div className="bg-[#1c1c1e]/80 backdrop-blur-xl border border-purple-500/20 rounded-3xl p-4 space-y-1.5">
+              <div className="flex items-center justify-between text-purple-400">
+                <span className="text-[10px] font-bold uppercase tracking-wider text-purple-300">
+                  Debt / EMIs
+                </span>
+                <Landmark className="w-4 h-4" />
+              </div>
+              <p className="text-xl font-bold font-mono tabular-nums text-white">
+                {fmtINR(snap.debtTotal)}
+              </p>
+              <p className="text-[11px] text-gray-500">
+                {fmtINR(snap.actualDebtPaid)} paid
+              </p>
+            </div>
+
+            <div className="bg-[#1c1c1e]/80 backdrop-blur-xl border border-cyan-500/20 rounded-3xl p-4 space-y-1.5">
               <div className="flex items-center justify-between text-cyan-400">
+                <span className="text-[10px] font-bold uppercase tracking-wider text-cyan-300">
+                  Invest Goals
+                </span>
+                <PiggyBank className="w-4 h-4" />
+              </div>
+              <p className="text-xl font-bold font-mono tabular-nums text-white">
+                {fmtINR(snap.investmentTotal)}
+              </p>
+              <p className="text-[11px] text-cyan-300/80">
+                {fmtINR(snap.actualInvestmentPaid)} invested
+              </p>
+            </div>
+
+            <div className="bg-[#1c1c1e]/80 backdrop-blur-xl border border-white/5 rounded-3xl p-4 space-y-1.5">
+              <div className="flex items-center justify-between text-emerald-400">
                 <span className="text-[10px] font-bold uppercase tracking-wider text-gray-400">
                   Safe-to-Spend
                 </span>
@@ -573,14 +644,14 @@ export default function SmartBudgetDashboard({
               </div>
               <p
                 className={clsx(
-                  'text-xl sm:text-2xl font-bold font-mono tabular-nums',
+                  'text-xl font-bold font-mono tabular-nums',
                   snap.safeToSpendRemaining >= 0 ? 'text-emerald-400' : 'text-red-400',
                 )}
               >
                 {fmtINR(snap.safeToSpendRemaining)}
               </p>
               <p className="text-[11px] text-gray-500">
-                After fixed + reserves
+                After bills, debt & goals
               </p>
             </div>
           </div>
@@ -700,7 +771,59 @@ export default function SmartBudgetDashboard({
       {/* ────────────────────── TAB 2: BUCKETS ────────────────────── */}
       {tab === 'buckets' && (
         <div className="space-y-6">
-          {/* Sinking Funds First (the star of smart budgeting!) */}
+          {/* Investments & Wealth Goals (inverted emerald goal semantics!) */}
+          <section className="bg-[#1c1c1e]/80 backdrop-blur-xl border border-cyan-500/20 rounded-3xl p-5 space-y-4">
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-cyan-500/15 border border-cyan-500/25 flex items-center justify-center text-cyan-300">
+                  <PiggyBank className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-bold text-white">Investments &amp; Wealth Goals</h3>
+                  <p className="text-[11px] text-gray-400">
+                    Gold, SIP, Stocks &amp; FD — reaching ≥100% is a win and counts toward your Real Savings Rate.
+                  </p>
+                </div>
+              </div>
+              <span className="text-xs font-mono text-cyan-300 font-bold">
+                {fmtINR(snap.actualInvestmentPaid)} / {fmtINR(snap.investmentTotal)}
+              </span>
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              {snap.investmentItems.map(renderItemCard)}
+            </div>
+            {snap.investmentItems.length === 0 && (
+              <p className="text-xs text-gray-500">No investment goals configured yet. Add Gold/SIP goals in Configure Plan.</p>
+            )}
+          </section>
+
+          {/* Debt & Loan Obligations */}
+          <section className="bg-[#1c1c1e]/80 backdrop-blur-xl border border-purple-500/20 rounded-3xl p-5 space-y-4">
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-purple-500/15 border border-purple-500/25 flex items-center justify-center text-purple-300">
+                  <Landmark className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-bold text-white">Debt &amp; Loan Repayments</h3>
+                  <p className="text-[11px] text-gray-400">
+                    Mandatory EMIs &amp; credit debt outflows — tracked separately from living expenses.
+                  </p>
+                </div>
+              </div>
+              <span className="text-xs font-mono text-purple-300 font-bold">
+                {fmtINR(snap.actualDebtPaid)} / {fmtINR(snap.debtTotal)}
+              </span>
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              {snap.debtItems.map(renderItemCard)}
+            </div>
+            {snap.debtItems.length === 0 && (
+              <p className="text-xs text-gray-500">No debt or EMI obligations added yet.</p>
+            )}
+          </section>
+
+          {/* Sinking Funds */}
           <section className="bg-[#1c1c1e]/80 backdrop-blur-xl border border-white/5 rounded-3xl p-5 space-y-4">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2.5">
@@ -1077,10 +1200,9 @@ export default function SmartBudgetDashboard({
                 )}
               </span>
 
-              <p className="text-xs text-gray-400">Simulated Monthly Surplus</p>
+              <p className="text-xs text-gray-400">Simulated Real Savings Rate</p>
               <p className="text-4xl font-bold font-mono tabular-nums text-white mt-1">
-                {sim.surplus < 0 ? '-' : ''}
-                {fmtINR(Math.abs(sim.surplus))}
+                {sim.savingsRatePct}%
               </p>
               <p
                 className={clsx(
@@ -1088,8 +1210,8 @@ export default function SmartBudgetDashboard({
                   sim.deltaFromBaseline >= 0 ? 'text-emerald-400' : 'text-amber-400',
                 )}
               >
-                {sim.deltaFromBaseline >= 0 ? '+' : ''}
-                {fmtINR(sim.deltaFromBaseline)} vs baseline · {sim.savingsRatePct}% rate
+                {fmtINR(sim.realSavings)} total ({fmtINR(sim.investment)} inv + {sim.afterGoalLeftover < 0 ? '-' : ''}
+                {fmtINR(Math.abs(sim.afterGoalLeftover))} cash · {sim.cashSavingsRatePct}%)
               </p>
             </div>
 
@@ -1099,8 +1221,12 @@ export default function SmartBudgetDashboard({
                 <span className="text-white">{fmtINR(sim.income)}</span>
               </div>
               <div className="flex justify-between">
-                <span className="text-gray-400 font-sans">Fixed Commitments</span>
+                <span className="text-gray-400 font-sans">Fixed Living</span>
                 <span className="text-white">-{fmtINR(sim.fixed)}</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-gray-400 font-sans">Debt / EMIs</span>
+                <span className="text-purple-300">-{fmtINR(sim.debt)}</span>
               </div>
               <div className="flex justify-between">
                 <span className="text-gray-400 font-sans">Dynamic Essentials</span>
@@ -1109,6 +1235,10 @@ export default function SmartBudgetDashboard({
               <div className="flex justify-between">
                 <span className="text-gray-400 font-sans">Sinking Reserves</span>
                 <span className="text-white">-{fmtINR(sim.sinkingReserve)}</span>
+              </div>
+              <div className="flex justify-between text-cyan-300">
+                <span className="font-sans">Investments (Gold/SIP)</span>
+                <span>-{fmtINR(sim.investment)}</span>
               </div>
               {extraGoal > 0 && (
                 <div className="flex justify-between text-emerald-300">

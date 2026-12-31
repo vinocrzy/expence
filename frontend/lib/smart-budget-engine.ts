@@ -345,6 +345,7 @@ export type SmartItemStatus =
   | 'NEAR_LIMIT'
   | 'OVER_BUDGET'
   | 'PAID'
+  | 'GOAL_MET'
   | 'DUE_NOW'
   | 'RESERVING'
   | 'READY'
@@ -435,6 +436,8 @@ export interface SmartBudgetSnapshot {
   fixedItems: SmartItemSnapshot[];
   variableItems: SmartItemSnapshot[];
   sinkingItems: SmartItemSnapshot[];
+  debtItems: SmartItemSnapshot[];
+  investmentItems: SmartItemSnapshot[];
 
   // Totals
   fixedTotal: number;
@@ -444,19 +447,47 @@ export interface SmartBudgetSnapshot {
   sinkingReserveTotal: number;
   sinkingReserveAvgTotal: number;
   sinkingBillsDueThisMonth: number;
+  debtTotal: number;
+  investmentTotal: number;
 
-  /** fixedTotal + variableTotal + sinkingReserveTotal */
+  /** fixedTotal + variableTotal + sinkingReserveTotal (living consumption) */
+  livingExpenseOutflow: number;
+  /** livingExpenseOutflow + debtTotal + investmentTotal (total cash planned to leave bank) */
   monthlyPlannedOutflow: number;
-  /** fixedTotal + variableTotal + sinkingBillsDueThisMonth (raw cash due this month) */
+  /** fixedTotal + variableTotal + sinkingBillsDueThisMonth + debtTotal + investmentTotal */
   rawCashOutflowPlannedThisMonth: number;
 
   actualFixedSpent: number;
   actualVariableSpent: number;
   actualSinkingPaid: number;
+  actualDebtPaid: number;
+  actualInvestmentPaid: number;
   unplannedExpenses: { amount: number; transactions: Transaction[] };
+  unplannedDebt: { amount: number; transactions: Transaction[] };
+  unplannedInvestments: { amount: number; transactions: Transaction[] };
   totalActualExpenses: number;
 
-  // Surplus & safety
+  // Dual Savings Metrics (Cash Saved vs Real Savings incl. Investments)
+  /** Cash left in bank after living expenses, debt, and investment goals (full income) */
+  projectedCashSavedFull: number;
+  cashSavingsRateFullPct: number;
+  /** Total wealth preserved: investments + cash left (full income) */
+  projectedRealSavingsFull: number;
+  realSavingsRateFullPct: number;
+  /** Cash left in bank (guaranteed base salary only) */
+  projectedCashSavedBaseOnly: number;
+  cashSavingsRateBaseOnlyPct: number;
+  /** Total wealth preserved (guaranteed base salary only) */
+  projectedRealSavingsBaseOnly: number;
+  realSavingsRateBaseOnlyPct: number;
+  /** Live cash left in bank this period: income − (expense + debt + investment) */
+  liveCashSaved: number;
+  liveCashSavingsRatePct: number;
+  /** Live real savings this period: investments + cash left */
+  liveRealSavings: number;
+  liveRealSavingsRatePct: number;
+
+  // Surplus & safety (kept for compatibility; surplus = cash saved, savingsRate = real savings rate)
   projectedSurplusFull: number;
   projectedSurplusBaseOnly: number;
   savingsRateFullPct: number;
@@ -467,7 +498,7 @@ export interface SmartBudgetSnapshot {
   /** Remaining allowance for variable essentials alone */
   variableRemaining: number;
   dailySafeVariableSpend: number;
-  /** Actual cash surplus so far (actual income - actual expenses) */
+  /** Actual cash surplus so far (actual income - actual expenses - debt - investment) */
   liveNetCashflow: number;
 
   /** Is the user's guaranteed salary alone enough to cover all fixed + dynamic + reserves? */
@@ -531,6 +562,8 @@ export function calculateSmartBudgetSnapshot(
   });
   const periodIncomes = periodTxs.filter((t) => t.type === 'INCOME');
   const periodExpenses = periodTxs.filter((t) => t.type === 'EXPENSE');
+  const periodDebts = periodTxs.filter((t) => t.type === 'DEBT');
+  const periodInvestments = periodTxs.filter((t) => t.type === 'INVESTMENT');
 
   // ── 1. Income Matching ────────────────────────────────────────────────────
   const incomeSpendBySource = new Map<string, { amount: number; txs: Transaction[] }>();
@@ -587,51 +620,72 @@ export function calculateSmartBudgetSnapshot(
     periodIncomes.reduce((s, t) => s + (Number(t.amount) || 0), 0),
   );
 
-  // ── 2. Split-Aware Expense Matching ───────────────────────────────────────
+  // ── 2. Split-Aware, Type-Aware Outflow Matching ───────────────────────────
   const itemMatches = new Map<string, { amount: number; txs: Transaction[] }>();
   for (const item of items) {
     itemMatches.set(item.id, { amount: 0, txs: [] });
   }
-  let unplannedAmount = 0;
-  const unplannedTxIds = new Set<string>();
-  const unplannedTxs: Transaction[] = [];
 
-  for (const tx of periodExpenses) {
-    const pieces = getSplitPieces(tx);
-    for (const piece of pieces) {
-      const pieceRef: ExpensePieceRef = {
-        tx,
-        amount: piece.amount,
-        categoryId: piece.categoryId,
-        subCategoryId: piece.subCategoryId,
-        text: normalizeText(`${tx.description || ''} ${piece.note || ''}`),
-      };
+  const expenseBucketItems = items.filter(
+    (i) => i.bucket === 'FIXED' || i.bucket === 'VARIABLE' || i.bucket === 'SINKING',
+  );
+  const debtBucketItems = items.filter((i) => i.bucket === 'DEBT');
+  const investmentBucketItems = items.filter((i) => i.bucket === 'INVESTMENT');
 
-      let bestItem: SmartBudgetItem | null = null;
-      let bestScore = 0;
-      for (const item of items) {
-        const score = scorePieceMatch(pieceRef, item);
-        if (score > bestScore) {
-          bestScore = score;
-          bestItem = item;
+  const matchBucketTransactions = (
+    txs: Transaction[],
+    candidateItems: SmartBudgetItem[],
+  ): { amount: number; transactions: Transaction[] } => {
+    let unplanned = 0;
+    const unplannedIds = new Set<string>();
+    const unplannedList: Transaction[] = [];
+
+    for (const tx of txs) {
+      const pieces = getSplitPieces(tx);
+      for (const piece of pieces) {
+        const pieceRef: ExpensePieceRef = {
+          tx,
+          amount: piece.amount,
+          categoryId: piece.categoryId,
+          subCategoryId: piece.subCategoryId,
+          text: normalizeText(`${tx.description || ''} ${piece.note || ''}`),
+        };
+
+        let bestItem: SmartBudgetItem | null = null;
+        let bestScore = 0;
+        for (const item of candidateItems) {
+          const score = scorePieceMatch(pieceRef, item);
+          if (score > bestScore) {
+            bestScore = score;
+            bestItem = item;
+          }
         }
-      }
 
-      if (bestItem) {
-        const bucket = itemMatches.get(bestItem.id)!;
-        bucket.amount += piece.amount;
-        if (!bucket.txs.some((t) => t.id === tx.id)) {
-          bucket.txs.push(tx);
-        }
-      } else {
-        unplannedAmount += piece.amount;
-        if (!unplannedTxIds.has(tx.id)) {
-          unplannedTxIds.add(tx.id);
-          unplannedTxs.push(tx);
+        if (bestItem) {
+          const bucket = itemMatches.get(bestItem.id)!;
+          bucket.amount += piece.amount;
+          if (!bucket.txs.some((t) => t.id === tx.id)) {
+            bucket.txs.push(tx);
+          }
+        } else {
+          unplanned += piece.amount;
+          if (!unplannedIds.has(tx.id)) {
+            unplannedIds.add(tx.id);
+            unplannedList.push(tx);
+          }
         }
       }
     }
-  }
+
+    return { amount: roundRupee(unplanned), transactions: unplannedList };
+  };
+
+  const unplannedExpRes = matchBucketTransactions(periodExpenses, expenseBucketItems);
+  const unplannedDebtRes = matchBucketTransactions(periodDebts, debtBucketItems);
+  const unplannedInvRes = matchBucketTransactions(periodInvestments, investmentBucketItems);
+
+  const unplannedAmount = unplannedExpRes.amount;
+  const unplannedTxs = unplannedExpRes.transactions;
 
   // ── 3. Build Item Snapshots ───────────────────────────────────────────────
   const buildSnapshot = (item: SmartBudgetItem): SmartItemSnapshot => {
@@ -682,7 +736,12 @@ export function calculateSmartBudgetSnapshot(
       } else {
         status = 'RESERVING';
       }
-    } else if (item.bucket === 'FIXED') {
+    } else if (item.bucket === 'INVESTMENT') {
+      // Inverted goal semantics: meeting or exceeding target is a win!
+      if (actualSpent >= monthlyPlanned && monthlyPlanned > 0) status = 'GOAL_MET';
+      else if (actualSpent > 0) status = 'RESERVING';
+      else status = 'ON_TRACK';
+    } else if (item.bucket === 'FIXED' || item.bucket === 'DEBT') {
       if (actualSpent === 0) status = 'ON_TRACK';
       else if (actualSpent > monthlyPlanned * 1.02) status = 'OVER_BUDGET';
       else if (actualSpent >= monthlyPlanned * 0.95) status = 'PAID';
@@ -723,6 +782,8 @@ export function calculateSmartBudgetSnapshot(
   const fixedItems = items.filter((i) => i.bucket === 'FIXED').map(buildSnapshot);
   const variableItems = items.filter((i) => i.bucket === 'VARIABLE').map(buildSnapshot);
   const sinkingItems = items.filter((i) => i.bucket === 'SINKING').map(buildSnapshot);
+  const debtItems = items.filter((i) => i.bucket === 'DEBT').map(buildSnapshot);
+  const investmentItems = items.filter((i) => i.bucket === 'INVESTMENT').map(buildSnapshot);
 
   // ── 4. Aggregate Monthly Totals ───────────────────────────────────────────
   const fixedTotal = fixedItems.reduce((s, x) => s + x.monthlyPlanned, 0);
@@ -737,36 +798,69 @@ export function calculateSmartBudgetSnapshot(
   const sinkingBillsDueThisMonth = sinkingItems
     .filter((x) => x.isDueThisMonth)
     .reduce((s, x) => s + x.occurrenceTarget, 0);
+  const debtTotal = debtItems.reduce((s, x) => s + x.monthlyPlanned, 0);
+  const investmentTotal = investmentItems.reduce((s, x) => s + x.monthlyPlanned, 0);
 
-  const monthlyPlannedOutflow = fixedTotal + variableTotal + sinkingReserveTotal;
+  const livingExpenseOutflow = fixedTotal + variableTotal + sinkingReserveTotal;
+  const mandatoryOutflow = livingExpenseOutflow + debtTotal;
+  const monthlyPlannedOutflow = mandatoryOutflow + investmentTotal;
   const rawCashOutflowPlannedThisMonth =
-    fixedTotal + variableTotal + sinkingBillsDueThisMonth;
+    fixedTotal + variableTotal + sinkingBillsDueThisMonth + debtTotal + investmentTotal;
 
   const actualFixedSpent = fixedItems.reduce((s, x) => s + x.actualSpent, 0);
   const actualVariableSpent = variableItems.reduce((s, x) => s + x.actualSpent, 0);
   const actualSinkingPaid = sinkingItems.reduce((s, x) => s + x.actualSpent, 0);
+  const actualDebtPaid = roundRupee(
+    debtItems.reduce((s, x) => s + x.actualSpent, 0) + unplannedDebtRes.amount,
+  );
+  const actualInvestmentPaid = roundRupee(
+    investmentItems.reduce((s, x) => s + x.actualSpent, 0) + unplannedInvRes.amount,
+  );
   const totalActualExpenses = roundRupee(
     actualFixedSpent + actualVariableSpent + actualSinkingPaid + unplannedAmount,
   );
 
-  const projectedSurplusFull = roundRupee(expectedIncomeTotal - monthlyPlannedOutflow);
-  const projectedSurplusBaseOnly = roundRupee(
-    guaranteedIncomeTotal - monthlyPlannedOutflow,
-  );
-  const savingsRateFullPct =
+  // Dual savings:
+  //   Cash Saved = Income − (Expense + Debt + Investment)   [cash left in bank]
+  //   Real Savings = Investment + Cash Saved (= Income − Expense − Debt)
+  const projectedCashSavedFull = roundRupee(expectedIncomeTotal - monthlyPlannedOutflow);
+  const projectedRealSavingsFull = roundRupee(projectedCashSavedFull + investmentTotal);
+  const cashSavingsRateFullPct =
     expectedIncomeTotal > 0
-      ? Math.round((projectedSurplusFull / expectedIncomeTotal) * 1000) / 10
+      ? Math.round((projectedCashSavedFull / expectedIncomeTotal) * 1000) / 10
       : 0;
-  const savingsRateBaseOnlyPct =
-    guaranteedIncomeTotal > 0
-      ? Math.round((projectedSurplusBaseOnly / guaranteedIncomeTotal) * 1000) / 10
-      : 0;
-  const fixedToGuaranteedPct =
-    guaranteedIncomeTotal > 0
-      ? Math.round((fixedTotal / guaranteedIncomeTotal) * 100)
+  const realSavingsRateFullPct =
+    expectedIncomeTotal > 0
+      ? Math.round((projectedRealSavingsFull / expectedIncomeTotal) * 1000) / 10
       : 0;
 
-  // Safe-to-spend remaining: protects Fixed + Sinking Reserves first!
+  const projectedCashSavedBaseOnly = roundRupee(
+    guaranteedIncomeTotal - monthlyPlannedOutflow,
+  );
+  const projectedRealSavingsBaseOnly = roundRupee(
+    projectedCashSavedBaseOnly + investmentTotal,
+  );
+  const cashSavingsRateBaseOnlyPct =
+    guaranteedIncomeTotal > 0
+      ? Math.round((projectedCashSavedBaseOnly / guaranteedIncomeTotal) * 1000) / 10
+      : 0;
+  const realSavingsRateBaseOnlyPct =
+    guaranteedIncomeTotal > 0
+      ? Math.round((projectedRealSavingsBaseOnly / guaranteedIncomeTotal) * 1000) / 10
+      : 0;
+
+  const projectedSurplusFull = projectedCashSavedFull;
+  const projectedSurplusBaseOnly = projectedCashSavedBaseOnly;
+  const savingsRateFullPct = realSavingsRateFullPct;
+  const savingsRateBaseOnlyPct = realSavingsRateBaseOnlyPct;
+
+  const fixedAndDebtTotal = fixedTotal + debtTotal;
+  const fixedToGuaranteedPct =
+    guaranteedIncomeTotal > 0
+      ? Math.round((fixedAndDebtTotal / guaranteedIncomeTotal) * 100)
+      : 0;
+
+  // Safe-to-spend remaining: protects Fixed + Debt + Sinking Reserves + Investment Goals first!
   const activeIncomeBase =
     expectedIncomeTotal > 0
       ? actualIncomeReceived >= guaranteedIncomeTotal
@@ -774,15 +868,35 @@ export function calculateSmartBudgetSnapshot(
         : expectedIncomeTotal
       : actualIncomeReceived;
   const safeToSpendRemaining = roundRupee(
-    activeIncomeBase - fixedTotal - sinkingReserveTotal - actualVariableSpent - unplannedAmount,
+    activeIncomeBase -
+      fixedTotal -
+      debtTotal -
+      sinkingReserveTotal -
+      investmentTotal -
+      actualVariableSpent -
+      unplannedAmount,
   );
   const variableRemaining = roundRupee(variableTotal - actualVariableSpent);
   const dailySafeVariableSpend =
     daysRemaining > 0
       ? roundRupee(Math.max(0, variableRemaining) / daysRemaining)
       : Math.max(0, variableRemaining);
-  const liveNetCashflow = roundRupee(actualIncomeReceived - totalActualExpenses);
-  const isBaseIncomeSelfSufficient = guaranteedIncomeTotal >= monthlyPlannedOutflow;
+
+  const liveCashSaved = roundRupee(
+    actualIncomeReceived - totalActualExpenses - actualDebtPaid - actualInvestmentPaid,
+  );
+  const liveRealSavings = roundRupee(liveCashSaved + actualInvestmentPaid);
+  const liveCashSavingsRatePct =
+    actualIncomeReceived > 0
+      ? Math.round((liveCashSaved / actualIncomeReceived) * 1000) / 10
+      : 0;
+  const liveRealSavingsRatePct =
+    actualIncomeReceived > 0
+      ? Math.round((liveRealSavings / actualIncomeReceived) * 1000) / 10
+      : 0;
+  const liveNetCashflow = liveCashSaved;
+  // Base income self-sufficiency checks mandatory living + debt (excluding optional investment goals)
+  const isBaseIncomeSelfSufficient = guaranteedIncomeTotal >= mandatoryOutflow;
 
   // ── 5. 12-Month Cashflow & Spike Forecast ─────────────────────────────────
   const forecast: SmartMonthForecast[] = [];
@@ -809,7 +923,8 @@ export function calculateSmartBudgetSnapshot(
     );
     runningPool = runningPool + exactReserveAdd - sinkingBillsDue;
 
-    const totalCashOutflow = fixedTotal + variableTotal + sinkingBillsDue;
+    const totalCashOutflow =
+      fixedTotal + debtTotal + variableTotal + sinkingBillsDue + investmentTotal;
     const smoothedOutflow = monthlyPlannedOutflow;
     // Spike month = actual sinking bills due exceed the smoothed monthly reserve by >= 20%
     const isSpikeMonth =
@@ -850,9 +965,9 @@ export function calculateSmartBudgetSnapshot(
         id: 'stress-safe',
         severity: 'success',
         category: 'STRESS_TEST',
-        title: 'Base salary covers 100% of your plan',
-        description: `Fixed bills take ${fixedToGuaranteedPct}% of your ₹${guaranteedIncomeTotal.toLocaleString('en-IN')} guaranteed income. Even if variable income drops to ₹0, you still keep ₹${projectedSurplusBaseOnly.toLocaleString('en-IN')}/mo.`,
-        metric: `+₹${projectedSurplusBaseOnly.toLocaleString('en-IN')}`,
+        title: 'Base salary covers 100% of mandatory bills',
+        description: `Fixed + Debt take ${fixedToGuaranteedPct}% of your ₹${guaranteedIncomeTotal.toLocaleString('en-IN')} guaranteed income. Even if variable income drops to ₹0, you still keep ₹${projectedRealSavingsBaseOnly.toLocaleString('en-IN')}/mo in real savings (${realSavingsRateBaseOnlyPct}% incl. investments).`,
+        metric: `+₹${projectedRealSavingsBaseOnly.toLocaleString('en-IN')}`,
       });
     } else {
       const shortfall = Math.abs(projectedSurplusBaseOnly);
@@ -869,14 +984,14 @@ export function calculateSmartBudgetSnapshot(
 
   // B. Fixed EMI/commitment burden check
   if (guaranteedIncomeTotal > 0 && fixedToGuaranteedPct > 65) {
-    insights.push({
-      id: 'fixed-heavy',
-      severity: 'warning',
-      category: 'STRESS_TEST',
-      title: `High fixed load (${fixedToGuaranteedPct}% of base)`,
-      description: `₹${fixedTotal.toLocaleString('en-IN')} goes to fixed commitments every month. Consider directing surplus or freelance income toward closing your highest-interest loan first.`,
-      metric: `${fixedToGuaranteedPct}%`,
-    });
+      insights.push({
+        id: 'fixed-heavy',
+        severity: 'warning',
+        category: 'STRESS_TEST',
+        title: `High fixed + debt load (${fixedToGuaranteedPct}% of base)`,
+        description: `₹${fixedAndDebtTotal.toLocaleString('en-IN')} goes to fixed commitments & loan EMIs every month. Consider directing cash surplus or freelance income toward closing your highest-interest loan first.`,
+        metric: `${fixedToGuaranteedPct}%`,
+      });
   }
 
   // C. Spike month protection insight
@@ -963,19 +1078,19 @@ export function calculateSmartBudgetSnapshot(
     });
   }
 
-  // G. Savings potential callout
+  // G. Dual savings target callout (Real Savings incl. investments + Cash Left)
   const targetPct = budget.smartSettings?.savingsTargetPercent ?? 20;
-  if (projectedSurplusFull > 0 && expectedIncomeTotal > 0) {
+  if (expectedIncomeTotal > 0 && (projectedRealSavingsFull > 0 || projectedCashSavedFull !== 0)) {
     insights.push({
       id: 'savings-target',
-      severity: savingsRateFullPct >= targetPct ? 'success' : 'warning',
+      severity: realSavingsRateFullPct >= targetPct ? 'success' : 'warning',
       category: 'SAVINGS',
-      title: `${savingsRateFullPct}% projected savings rate`,
+      title: `${realSavingsRateFullPct}% real savings rate (incl. investments)`,
       description:
-        savingsRateFullPct >= targetPct
-          ? `Exceeds your ${targetPct}% target! Consider automating ₹${projectedSurplusFull.toLocaleString('en-IN')}/mo toward investments or loan prepayment.`
-          : `Below your ${targetPct}% target by ₹${Math.max(0, roundRupee((expectedIncomeTotal * targetPct) / 100 - projectedSurplusFull)).toLocaleString('en-IN')}/mo.`,
-      metric: `₹${projectedSurplusFull.toLocaleString('en-IN')}`,
+        realSavingsRateFullPct >= targetPct
+          ? `₹${investmentTotal.toLocaleString('en-IN')} invested + ₹${projectedCashSavedFull.toLocaleString('en-IN')} cash saved (${cashSavingsRateFullPct}%). Exceeds your ${targetPct}% target!`
+          : `₹${investmentTotal.toLocaleString('en-IN')} invested + ₹${projectedCashSavedFull.toLocaleString('en-IN')} cash left (${cashSavingsRateFullPct}%). Below your ${targetPct}% target by ₹${Math.max(0, roundRupee((expectedIncomeTotal * targetPct) / 100 - projectedRealSavingsFull)).toLocaleString('en-IN')}/mo.`,
+      metric: `${realSavingsRateFullPct}%`,
     });
   }
 
@@ -1008,6 +1123,8 @@ export function calculateSmartBudgetSnapshot(
     fixedItems,
     variableItems,
     sinkingItems,
+    debtItems,
+    investmentItems,
     fixedTotal,
     variableTotal,
     variableMinTotal,
@@ -1015,16 +1132,35 @@ export function calculateSmartBudgetSnapshot(
     sinkingReserveTotal,
     sinkingReserveAvgTotal,
     sinkingBillsDueThisMonth,
+    debtTotal,
+    investmentTotal,
+    livingExpenseOutflow,
     monthlyPlannedOutflow,
     rawCashOutflowPlannedThisMonth,
     actualFixedSpent,
     actualVariableSpent,
     actualSinkingPaid,
+    actualDebtPaid,
+    actualInvestmentPaid,
     unplannedExpenses: {
       amount: roundRupee(unplannedAmount),
       transactions: unplannedTxs,
     },
+    unplannedDebt: unplannedDebtRes,
+    unplannedInvestments: unplannedInvRes,
     totalActualExpenses,
+    projectedCashSavedFull,
+    cashSavingsRateFullPct,
+    projectedRealSavingsFull,
+    realSavingsRateFullPct,
+    projectedCashSavedBaseOnly,
+    cashSavingsRateBaseOnlyPct,
+    projectedRealSavingsBaseOnly,
+    realSavingsRateBaseOnlyPct,
+    liveCashSaved,
+    liveCashSavingsRatePct,
+    liveRealSavings,
+    liveRealSavingsRatePct,
     projectedSurplusFull,
     projectedSurplusBaseOnly,
     savingsRateFullPct,
@@ -1059,11 +1195,19 @@ export interface WhatIfParams {
 export interface WhatIfResult {
   income: number;
   fixed: number;
+  debt: number;
   variable: number;
   sinkingReserve: number;
+  investment: number;
   totalOutflow: number;
+  /** Cash left in bank after all outflows incl. investments */
   surplus: number;
+  /** Real savings including investments (surplus + investment + extraMonthlyGoal) */
+  realSavings: number;
+  /** Real savings rate % incl. investments */
   savingsRatePct: number;
+  /** Cash-only savings rate % (left in bank) */
+  cashSavingsRatePct: number;
   isSafe: boolean;
   deltaFromBaseline: number;
   afterGoalLeftover: number;
@@ -1090,6 +1234,9 @@ export function simulateSmartBudget(
   const fixed = items
     .filter((i) => i.bucket === 'FIXED')
     .reduce((s, i) => s + getMonthlyReserve(i, params.rangeStrategy), 0);
+  const debt = items
+    .filter((i) => i.bucket === 'DEBT')
+    .reduce((s, i) => s + getMonthlyReserve(i, params.rangeStrategy), 0);
   const variableBase = items
     .filter((i) => i.bucket === 'VARIABLE')
     .reduce((s, i) => s + getMonthlyReserve(i, params.rangeStrategy), 0);
@@ -1099,25 +1246,36 @@ export function simulateSmartBudget(
   const sinkingReserve = items
     .filter((i) => i.bucket === 'SINKING')
     .reduce((s, i) => s + getMonthlyReserve(i, params.rangeStrategy), 0);
+  const investment = items
+    .filter((i) => i.bucket === 'INVESTMENT')
+    .reduce((s, i) => s + getMonthlyReserve(i, params.rangeStrategy), 0);
 
   const baselineOutflow = items.reduce((s, i) => s + getMonthlyReserve(i), 0);
   const baselineSurplus = baseIncome - baselineOutflow;
 
-  const totalOutflow = fixed + variable + sinkingReserve;
+  const totalOutflow = fixed + debt + variable + sinkingReserve + investment;
   const surplus = simulatedIncome - totalOutflow;
+  const extra = Math.max(0, roundRupee(params.extraMonthlyGoal ?? 0));
+  const afterGoalLeftover = surplus - extra;
+  const realSavings = investment + surplus;
   const savingsRatePct =
-    simulatedIncome > 0 ? Math.round((surplus / simulatedIncome) * 1000) / 10 : 0;
-  const afterGoalLeftover = surplus - Math.max(0, roundRupee(params.extraMonthlyGoal ?? 0));
+    simulatedIncome > 0 ? Math.round((realSavings / simulatedIncome) * 1000) / 10 : 0;
+  const cashSavingsRatePct =
+    simulatedIncome > 0 ? Math.round((afterGoalLeftover / simulatedIncome) * 1000) / 10 : 0;
 
   return {
     income: simulatedIncome,
     fixed,
+    debt,
     variable,
     sinkingReserve,
+    investment,
     totalOutflow,
     surplus,
+    realSavings,
     savingsRatePct,
-    isSafe: surplus >= 0,
+    cashSavingsRatePct,
+    isSafe: afterGoalLeftover >= 0,
     deltaFromBaseline: roundRupee(surplus - baselineSurplus),
     afterGoalLeftover,
   };
@@ -1135,7 +1293,7 @@ export function autoMatchCategoryForItem(
   name: string,
   keywords: string[],
   categories: Category[],
-  type: 'EXPENSE' | 'INCOME' = 'EXPENSE',
+  type: 'EXPENSE' | 'INCOME' | 'DEBT' | 'INVESTMENT' = 'EXPENSE',
 ): { categoryId?: string; subCategoryId?: string } {
   const pool = categories.filter(
     (c) => c.isActive !== false && (!c.type || c.type === type),
@@ -1197,14 +1355,14 @@ export function buildSmartTemplates(
   const attachCat = (
     name: string,
     keywords: string[],
-    type: 'EXPENSE' | 'INCOME' = 'EXPENSE',
+    type: 'EXPENSE' | 'INCOME' | 'DEBT' | 'INVESTMENT' = 'EXPENSE',
   ) => autoMatchCategoryForItem(name, keywords, categories, type);
 
   return [
     {
       id: 'salaried-freelance-household',
-      name: 'Salary + Freelance & Periodic Bills',
-      subtitle: '₹1L job + ₹30k freelance, EMIs, rent, dynamic groceries, bi-monthly EB (₹3k–₹5k) & quarterly LIC (₹11k).',
+      name: 'Salary + Freelance, Debt & Gold/SIP',
+      subtitle: '₹1L job + ₹30k freelance, EMIs (Debt), rent, dynamic groceries, bi-monthly EB, quarterly LIC & Gold/SIP goal.',
       incomeSources: [
         {
           id: 'inc-salary',
@@ -1229,31 +1387,32 @@ export function buildSmartTemplates(
         },
       ],
       items: [
-        // Fixed Monthly (₹63,000)
+        // Debt / Loan Repayments (₹46,000)
         {
           id: 'fix-home-loan',
           name: 'Home Loan EMI',
-          bucket: 'FIXED',
+          bucket: 'DEBT',
           amountMode: 'EXACT',
           amount: 30000,
           cadenceMonths: 1,
           dueDay: 5,
           isEssential: true,
           matchKeywords: ['home loan', 'housing loan', 'mortgage'],
-          ...attachCat('Home Loan', ['home loan', 'emi', 'loan']),
+          ...attachCat('Home Loan', ['home loan', 'emi', 'loan'], 'DEBT'),
         },
         {
           id: 'fix-personal-loan',
           name: 'Personal Loan EMI',
-          bucket: 'FIXED',
+          bucket: 'DEBT',
           amountMode: 'EXACT',
           amount: 16000,
           cadenceMonths: 1,
           dueDay: 10,
           isEssential: true,
           matchKeywords: ['personal loan'],
-          ...attachCat('Personal Loan', ['personal loan', 'emi']),
+          ...attachCat('Personal Loan', ['personal loan', 'emi'], 'DEBT'),
         },
+        // Fixed Monthly Living (₹17,000)
         {
           id: 'fix-rent',
           name: 'House Rent',
@@ -1363,6 +1522,19 @@ export function buildSmartTemplates(
           matchKeywords: ['lic', 'insurance', 'premium'],
           notes: 'Quarterly fixed payment — auto-reserves ₹3,667 every month.',
           ...attachCat('LIC', ['lic', 'insurance']),
+        },
+        // Wealth & Investment Goals (₹20,000 — counts toward Real Savings Rate!)
+        {
+          id: 'inv-gold-sip',
+          name: 'Gold & SIP Goal',
+          bucket: 'INVESTMENT',
+          amountMode: 'EXACT',
+          amount: 20000,
+          cadenceMonths: 1,
+          isEssential: false,
+          matchKeywords: ['gold', 'sip', 'mutual fund', 'nifty', 'sgb', 'etf'],
+          notes: 'Wealth-building outflow — lowers free cash left, but counts toward your Real Savings Rate.',
+          ...attachCat('Gold', ['gold', 'sip', 'mutual', 'investment'], 'INVESTMENT'),
         },
       ],
       settings: {

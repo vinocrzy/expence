@@ -64,7 +64,7 @@ describe('smart-budget-engine', () => {
     expect(getIncomeMonthlyEquivalent(budget.smartIncomeSources![0])).toBe(100000);
   });
 
-  it('produces exact surplus, stress-test and safe-to-spend snapshot for user scenario', () => {
+  it('produces exact bucket totals, dual savings, stress-test and safe-to-spend snapshot for user scenario', () => {
     const refDate = new Date('2026-12-15');
     const budget = createUserScenarioBudget(refDate);
     const snap = calculateSmartBudgetSnapshot(budget, [], sampleCategories, refDate);
@@ -74,17 +74,25 @@ describe('smart-budget-engine', () => {
     expect(snap.guaranteedIncomeTotal).toBe(100000);
     expect(snap.variableIncomeTotal).toBe(30000);
 
-    // Buckets
-    expect(snap.fixedTotal).toBe(63000); // 30k + 16k + 16k + 1k
+    // Buckets (EMIs in DEBT, Gold/SIP in INVESTMENT)
+    expect(snap.fixedTotal).toBe(17000); // 16k rent + 1k internet
+    expect(snap.debtTotal).toBe(46000); // 30k home loan + 16k personal loan
     expect(snap.variableTotal).toBe(8000); // 2k + 2k + 2k + 2k
     expect(snap.sinkingReserveTotal).toBe(6167); // 2500 + 3667
-    expect(snap.monthlyPlannedOutflow).toBe(77167);
+    expect(snap.investmentTotal).toBe(20000); // Gold & SIP goal
+    expect(snap.livingExpenseOutflow).toBe(31167); // 17k + 8k + 6167
+    expect(snap.monthlyPlannedOutflow).toBe(97167); // 31167 + 46k + 20k
 
-    // Surplus
-    expect(snap.projectedSurplusFull).toBe(52833);
-    expect(snap.projectedSurplusBaseOnly).toBe(22833);
+    // Dual Savings (Full Income ₹130,000)
+    expect(snap.projectedCashSavedFull).toBe(32833); // 130k - 97,167
+    expect(snap.projectedRealSavingsFull).toBe(52833); // 32,833 cash + 20,000 invested
+    expect(snap.projectedSurplusFull).toBe(32833);
+
+    // Base Salary Stress Test (₹100,000 covers mandatory 77,167 -> safe!)
+    expect(snap.projectedCashSavedBaseOnly).toBe(2833); // 100k - 97,167
+    expect(snap.projectedRealSavingsBaseOnly).toBe(22833); // 2,833 cash + 20k invested
     expect(snap.isBaseIncomeSelfSufficient).toBe(true);
-    expect(snap.fixedToGuaranteedPct).toBe(63);
+    expect(snap.fixedToGuaranteedPct).toBe(63); // (17k fixed + 46k debt) / 100k
   });
 
   it('handles periodic due dates across year boundaries and detects overlapping spike months', () => {
@@ -108,7 +116,7 @@ describe('smart-budget-engine', () => {
     expect(may2027).toBeDefined();
     expect(may2027!.sinkingBillsDue).toBe(16000);
     expect(may2027!.isSpikeMonth).toBe(true);
-    expect(may2027!.totalCashOutflow).toBe(87000); // 63k + 8k + 16k
+    expect(may2027!.totalCashOutflow).toBe(107000); // 17k fixed + 46k debt + 8k var + 16k sinking + 20k inv
     expect(may2027!.dueBillNames).toContain('EB Electricity Bill');
     expect(may2027!.dueBillNames).toContain('LIC Fixed Plan');
 
@@ -202,12 +210,43 @@ describe('smart-budget-engine', () => {
     });
 
     expect(res.income).toBe(100000);
-    expect(res.fixed).toBe(63000);
+    expect(res.fixed).toBe(17000);
+    expect(res.debt).toBe(46000);
     expect(res.variable).toBe(10000); // 8000 * 1.25
     expect(res.sinkingReserve).toBe(5667); // EB avg 2000 + LIC 3667
-    expect(res.surplus).toBe(21333);
-    expect(res.isSafe).toBe(true);
-    expect(res.afterGoalLeftover).toBe(6333);
+    expect(res.investment).toBe(20000);
+    expect(res.surplus).toBe(1333); // 100k - (17k + 46k + 10k + 5667 + 20k)
+    expect(res.realSavings).toBe(21333); // 20k inv + 1333 cash left
+    expect(res.isSafe).toBe(false);
+    expect(res.afterGoalLeftover).toBe(-13667);
+  });
+
+  it('tracks DEBT and INVESTMENT buckets separately with inverted GOAL_MET status and dual live savings', () => {
+    const refDate = new Date('2026-12-15');
+    const budget = createUserScenarioBudget(refDate);
+    const txs: Transaction[] = [
+      { id: 'i1', amount: 100000, type: 'INCOME', description: 'Salary', date: '2026-12-01T10:00:00Z', accountId: 'a1', householdId: 'h1', categoryId: 'cat-salary' },
+      { id: 'd1', amount: 30000, type: 'DEBT', description: 'Home Loan EMI', date: '2026-12-05T10:00:00Z', accountId: 'a1', householdId: 'h1' },
+      { id: 'v1', amount: 22000, type: 'INVESTMENT', description: 'Gold coin & SIP', date: '2026-12-08T10:00:00Z', accountId: 'a1', householdId: 'h1' },
+      { id: 'e1', amount: 16000, type: 'EXPENSE', description: 'House Rent', date: '2026-12-02T10:00:00Z', accountId: 'a1', householdId: 'h1' },
+    ];
+
+    const snap = calculateSmartBudgetSnapshot(budget, txs, sampleCategories, refDate);
+    const goldSnap = snap.investmentItems.find((x) => x.item.id === 'inv-gold-sip')!;
+    const emiSnap = snap.debtItems.find((x) => x.item.id === 'fix-home-loan')!;
+
+    expect(goldSnap.actualSpent).toBe(22000);
+    expect(goldSnap.status).toBe('GOAL_MET'); // exceeding goal is a win!
+    expect(emiSnap.actualSpent).toBe(30000);
+    expect(emiSnap.status).toBe('PAID');
+
+    // Live dual savings:
+    //   Cash left = 100k - 16k expense - 30k debt - 22k investment = 32k (32%)
+    //   Real savings = 32k cash + 22k invested = 54k (54%)
+    expect(snap.liveCashSaved).toBe(32000);
+    expect(snap.liveCashSavingsRatePct).toBe(32);
+    expect(snap.liveRealSavings).toBe(54000);
+    expect(snap.liveRealSavingsRatePct).toBe(54);
   });
 
   it('handles addMonthsToYearMonth cleanly across year boundaries', () => {

@@ -275,7 +275,7 @@ export interface SmartIncomeSource {
   matchKeywords?: string[];
 }
 
-export type SmartItemBucket = 'FIXED' | 'VARIABLE' | 'SINKING';
+export type SmartItemBucket = 'FIXED' | 'VARIABLE' | 'SINKING' | 'DEBT' | 'INVESTMENT';
 export type SmartAmountMode = 'EXACT' | 'RANGE';
 export type SmartRangeStrategy = 'CONSERVATIVE' | 'AVERAGE' | 'MINIMUM';
 export type SmartCadenceMonths = 1 | 2 | 3 | 6 | 12;

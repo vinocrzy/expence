@@ -1,0 +1,176 @@
+'use client';
+
+import clsx from 'clsx';
+
+export interface MoneyAllocationBarProps {
+  income: number;
+  expense: number;
+  debt: number;
+  investment: number;
+  title?: string;
+  subtitle?: string;
+  compact?: boolean;
+  className?: string;
+}
+
+const fmtINR = (n: number) => `₹${Math.round(n).toLocaleString('en-IN')}`;
+
+/**
+ * Reusable 4-slice Income Allocation Bar:
+ *   Income = Living Spend (EXPENSE) + Debt (DEBT) + Investments (INVESTMENT) + Cash Saved (Free Cash Left)
+ *
+ * Displays BOTH:
+ *   • Cash Saved (money left unallocated in bank)
+ *   • Real Savings Rate (Investments + Cash Saved) / Income
+ */
+export default function MoneyAllocationBar({
+  income,
+  expense,
+  debt,
+  investment,
+  title = 'Money Allocation',
+  subtitle = 'Every rupee of income split into Living, Debt, Wealth & Cash Saved',
+  compact = false,
+  className,
+}: MoneyAllocationBarProps) {
+  const totalOutflow = expense + debt + investment;
+  const cashSaved = income - totalOutflow;
+  const realSavings = investment + cashSaved;
+
+  const cashRate = income > 0 ? (cashSaved / income) * 100 : 0;
+  const investRate = income > 0 ? (investment / income) * 100 : 0;
+  const realRate = income > 0 ? (realSavings / income) * 100 : 0;
+
+  const denom = Math.max(income, totalOutflow, 1);
+  const expW = (Math.max(0, expense) / denom) * 100;
+  const debtW = (Math.max(0, debt) / denom) * 100;
+  const invW = (Math.max(0, investment) / denom) * 100;
+  const cashW = cashSaved > 0 ? (cashSaved / denom) * 100 : 0;
+
+  const slices = [
+    {
+      key: 'expense',
+      label: 'Living',
+      amount: expense,
+      pct: income > 0 ? (expense / income) * 100 : 0,
+      barCls: 'bg-rose-500',
+      dotCls: 'bg-rose-500',
+      textCls: 'text-rose-300',
+      width: expW,
+    },
+    {
+      key: 'debt',
+      label: 'Debt',
+      amount: debt,
+      pct: income > 0 ? (debt / income) * 100 : 0,
+      barCls: 'bg-purple-500',
+      dotCls: 'bg-purple-500',
+      textCls: 'text-purple-300',
+      width: debtW,
+    },
+    {
+      key: 'investment',
+      label: 'Invested',
+      amount: investment,
+      pct: investRate,
+      barCls: 'bg-cyan-400',
+      dotCls: 'bg-cyan-400',
+      textCls: 'text-cyan-300',
+      width: invW,
+    },
+    {
+      key: 'cash',
+      label: cashSaved >= 0 ? 'Cash Saved' : 'Deficit',
+      amount: cashSaved,
+      pct: cashRate,
+      barCls: cashSaved >= 0 ? 'bg-emerald-400' : 'bg-red-500',
+      dotCls: cashSaved >= 0 ? 'bg-emerald-400' : 'bg-red-500',
+      textCls: cashSaved >= 0 ? 'text-emerald-300' : 'text-red-400',
+      width: cashW,
+    },
+  ];
+
+  return (
+    <div
+      className={clsx(
+        'bg-[#1c1c1e]/80 backdrop-blur-xl border border-white/5 rounded-3xl shadow-2xl',
+        compact ? 'p-4 space-y-3' : 'p-5 space-y-4',
+        className,
+      )}
+    >
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+        <div className="min-w-0">
+          <h3 className={clsx('font-bold text-white', compact ? 'text-sm' : 'text-base')}>
+            {title}
+          </h3>
+          {!compact && <p className="text-xs text-gray-500 mt-0.5">{subtitle}</p>}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <span
+            className={clsx(
+              'px-2.5 py-1 rounded-xl text-[11px] font-mono font-bold border',
+              realRate >= 20
+                ? 'bg-emerald-500/15 border-emerald-500/25 text-emerald-300'
+                : realRate >= 0
+                ? 'bg-cyan-500/15 border-cyan-500/25 text-cyan-200'
+                : 'bg-red-500/15 border-red-500/25 text-red-300',
+            )}
+          >
+            Real Savings {income > 0 ? `${Math.round(realRate)}%` : '—'}
+          </span>
+          <span
+            className={clsx(
+              'px-2.5 py-1 rounded-xl text-[11px] font-mono font-bold border',
+              cashSaved >= 0
+                ? 'bg-white/5 border-white/10 text-gray-200'
+                : 'bg-red-500/15 border-red-500/25 text-red-300',
+            )}
+          >
+            Cash {cashSaved < 0 ? '-' : ''}
+            {fmtINR(Math.abs(cashSaved))}
+            {income > 0 ? ` (${Math.round(cashRate)}%)` : ''}
+          </span>
+        </div>
+      </div>
+
+      {/* Stacked Allocation Bar */}
+      <div className="h-3 w-full bg-white/5 rounded-full overflow-hidden flex">
+        {slices.map((s) =>
+          s.width > 0 ? (
+            <div
+              key={s.key}
+              className={clsx('h-full transition-all duration-700', s.barCls)}
+              style={{ width: `${Math.min(100, s.width)}%` }}
+              title={`${s.label}: ${fmtINR(s.amount)} (${s.pct.toFixed(1)}%)`}
+            />
+          ) : null,
+        )}
+      </div>
+
+      {/* Legend Grid */}
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+        {slices.map((s) => (
+          <div
+            key={s.key}
+            className="rounded-2xl bg-black/35 border border-white/5 px-3 py-2.5 min-w-0"
+          >
+            <div className="flex items-center justify-between gap-1.5">
+              <span className="flex items-center gap-1.5 text-[11px] font-semibold text-gray-400 truncate">
+                <span className={clsx('w-2 h-2 rounded-full shrink-0', s.dotCls)} />
+                {s.label}
+              </span>
+              <span className={clsx('text-[10px] font-mono font-bold tabular-nums shrink-0', s.textCls)}>
+                {income > 0 ? `${Math.round(s.pct)}%` : '—'}
+              </span>
+            </div>
+            <p className="text-sm font-bold font-mono tabular-nums text-white mt-1 truncate">
+              {s.amount < 0 ? '-' : ''}
+              {fmtINR(Math.abs(s.amount))}
+            </p>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}

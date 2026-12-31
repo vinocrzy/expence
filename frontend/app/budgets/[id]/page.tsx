@@ -274,11 +274,7 @@ export default function BudgetDetailPage() {
     (budget?.budgetMode === 'RECURRING' || !budget?.budgetMode);
 
   const isSmart = budget?.budgetStrategy === 'SMART';
-  const editUrl = budget
-    ? isSmart
-      ? `/budgets/smart?id=${budget.id}`
-      : `/budgets/edit/${budget.id}`
-    : '/budgets';
+  const editUrl = budget ? `/budgets/smart?id=${budget.id}` : '/budgets';
 
   const isRecurring = budget?.budgetMode === 'RECURRING' || !budget?.budgetMode; 
   
