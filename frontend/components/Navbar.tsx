@@ -120,6 +120,19 @@ export default function Navbar() {
   const handleOpenMobileMenu = useCallback(() => setIsMobileMenuOpen(true), []);
   const handleCloseMobileMenu = useCallback(() => setIsMobileMenuOpen(false), []);
 
+  // Global Cmd/Ctrl+K shortcut to toggle Quick Command Sheet
+  useEffect(() => {
+    if (!user) return;
+    const handleShortcut = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setIsQuickActionOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener('keydown', handleShortcut);
+    return () => window.removeEventListener('keydown', handleShortcut);
+  }, [user]);
+
   const isLoading = !user;
 
   // Active matchers aligned with user priorities
@@ -468,11 +481,14 @@ export default function Navbar() {
                   <button
                     onClick={handleOpenQuickAction}
                     className="bg-gradient-to-r from-blue-500 to-purple-600 hover:opacity-95 text-white px-2.5 lg:px-3.5 py-2 rounded-xl text-sm font-bold flex items-center gap-1.5 transition-all shadow-lg shadow-purple-900/30 active:scale-95 whitespace-nowrap shrink-0"
-                    title="Add New"
+                    title="Quick Add (Ctrl/Cmd + K)"
                   >
                     <Plus className="h-4 w-4 shrink-0" />
                     <span className="hidden xl:inline">Add New</span>
                     <span className="hidden lg:inline xl:hidden">Add</span>
+                    <kbd className="hidden xl:inline-flex items-center px-1.5 py-0.5 rounded-md bg-white/15 text-[10px] font-mono font-semibold text-white/90">
+                      ⌘K
+                    </kbd>
                   </button>
 
                   <div className="hidden lg:block h-6 w-px bg-white/10" />

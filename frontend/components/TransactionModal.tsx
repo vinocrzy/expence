@@ -61,6 +61,8 @@ interface TransactionModalProps {
   initialSplitMode?: boolean;
   /** Pre-selects the transfer destination for new transactions (e.g. "Add to piggy bank"). */
   defaultTransferAccountId?: string;
+  /** Opens directly into Smart Add or Bill Import panel when creating a transaction. */
+  initialAssistPanel?: 'NONE' | 'SMART' | 'BILL';
   accounts: Account[];
   /** Optional transaction history used for offline smart split category suggestions. */
   recentTransactions?: Transaction[];
@@ -127,6 +129,7 @@ function TransactionModal({
   initialType = 'EXPENSE',
   initialSplitMode = false,
   defaultTransferAccountId,
+  initialAssistPanel = 'NONE',
   accounts,
   recentTransactions = [],
 }: TransactionModalProps) {
@@ -338,7 +341,7 @@ function TransactionModal({
 
   useEffect(() => {
     if (isOpen) {
-      setAssistPanel('NONE');
+      setAssistPanel(isEditMode ? 'NONE' : initialAssistPanel);
       setAutoFillNotice('');
 
       if (initialData) {
@@ -417,7 +420,7 @@ function TransactionModal({
         setSyncToPantry(true);
       }
     }
-  }, [initialData, isOpen, initialType, initialSplitMode, defaultTransferAccountId]);
+  }, [initialData, isOpen, initialType, initialSplitMode, defaultTransferAccountId, initialAssistPanel, isEditMode]);
 
   // Live pantry item detection (Smart/Bill items take priority, otherwise instant offline parser)
   const detectedPantryItems = useMemo<IngestItemInput[]>(() => {
