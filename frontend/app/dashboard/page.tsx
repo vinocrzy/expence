@@ -10,10 +10,12 @@ import {
   useCategories,
   useCreditCards,
   useLoans,
+  usePiggyBank,
 } from '../../hooks/useLocalData';
 import { recurringService, getHouseholdId } from '../../lib/localdb-services';
 import {
   computeCashFlowSummary,
+  computePiggyNetFlow,
   computeTrends,
   computeCategoryBreakdown,
 } from '../../lib/analytics';
@@ -63,6 +65,7 @@ export default function DashboardPage() {
   const { creditCards, loading: ccLoading } = useCreditCards();
   const { categories, loading: catLoading } = useCategories();
   const { loans, loading: loansLoading } = useLoans();
+  const { piggy } = usePiggyBank();
 
   const [upcomingTxs, setUpcomingTxs] = useState<any[]>([]);
   const [isModalOpen, setIsModalOpen] = useState(false);
@@ -142,6 +145,11 @@ export default function DashboardPage() {
   const cashFlow = useMemo(
     () => computeCashFlowSummary(trendTransactions, startOfTrend, endOfTrend),
     [trendTransactions, startOfTrend, endOfTrend]
+  );
+
+  const piggySaved30D = useMemo(
+    () => computePiggyNetFlow(trendTransactions, piggy?.id),
+    [trendTransactions, piggy?.id]
   );
 
   const trendData = useMemo(
@@ -263,18 +271,20 @@ export default function DashboardPage() {
           cashSavingsRate={cashFlow?.cashSavingsRate || 0}
           investmentRate={cashFlow?.investmentRate || 0}
           savingsRate={cashFlow?.realSavingsRate || 0}
+          piggySaved={piggySaved30D}
           loading={isLoading}
         />
 
-        {/* 4-Slice Income Allocation (Living · Debt · Invested · Cash Saved) */}
+        {/* 4-Slice Income Allocation (Living · Debt · Invested · Cash Saved / Piggy Bank) */}
         {!isLoading && (cashFlow?.totalIncome > 0 || cashFlow?.totalOutflow > 0) && (
           <MoneyAllocationBar
             income={cashFlow.totalIncome}
             expense={cashFlow.totalExpense}
             debt={cashFlow.totalDebt}
             investment={cashFlow.totalInvestment}
+            piggySaved={piggySaved30D}
             title="30-Day Money Allocation"
-            subtitle="Income split into Living Expenses, Debt Repayments, Investments & Cash Saved"
+            subtitle="Income split into Living Expenses, Debt Repayments, Investments, Piggy Bank & Free Cash"
             compact
           />
         )}

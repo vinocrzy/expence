@@ -7,6 +7,8 @@ export interface MoneyAllocationBarProps {
   expense: number;
   debt: number;
   investment: number;
+  /** Net cash moved into the piggy bank account in this period (already part of Cash Saved). */
+  piggySaved?: number;
   title?: string;
   subtitle?: string;
   compact?: boolean;
@@ -16,18 +18,18 @@ export interface MoneyAllocationBarProps {
 const fmtINR = (n: number) => `₹${Math.round(n).toLocaleString('en-IN')}`;
 
 /**
- * Reusable 4-slice Income Allocation Bar:
- *   Income = Living Spend (EXPENSE) + Debt (DEBT) + Investments (INVESTMENT) + Cash Saved (Free Cash Left)
+ * Reusable Money Allocation Bar:
+ *   Income = Living Spend (EXPENSE) + Debt (DEBT) + Investments (INVESTMENT) + Cash Saved
  *
- * Displays BOTH:
- *   • Cash Saved (money left unallocated in bank)
- *   • Real Savings Rate (Investments + Cash Saved) / Income
+ * When a Piggy Bank has net inflows in the period, Cash Saved is split visually
+ * into Piggy Bank + Free Cash (zero double-counting: Piggy + Free Cash === Cash Saved).
  */
 export default function MoneyAllocationBar({
   income,
   expense,
   debt,
   investment,
+  piggySaved = 0,
   title = 'Money Allocation',
   subtitle = 'Every rupee of income split into Living, Debt, Wealth & Cash Saved',
   compact = false,
@@ -37,6 +39,11 @@ export default function MoneyAllocationBar({
   const cashSaved = income - totalOutflow;
   const realSavings = investment + cashSaved;
 
+  const hasPiggySplit = piggySaved !== 0;
+  // Positive piggySaved carves out of Cash Saved (zero double-counting!)
+  const piggyPositive = Math.max(0, piggySaved);
+  const freeCash = hasPiggySplit ? cashSaved - piggyPositive : cashSaved;
+
   const cashRate = income > 0 ? (cashSaved / income) * 100 : 0;
   const investRate = income > 0 ? (investment / income) * 100 : 0;
   const realRate = income > 0 ? (realSavings / income) * 100 : 0;
@@ -45,7 +52,13 @@ export default function MoneyAllocationBar({
   const expW = (Math.max(0, expense) / denom) * 100;
   const debtW = (Math.max(0, debt) / denom) * 100;
   const invW = (Math.max(0, investment) / denom) * 100;
-  const cashW = cashSaved > 0 ? (cashSaved / denom) * 100 : 0;
+
+  // Bar widths: keep Piggy + Free Cash strictly capped to positive Cash Saved slice
+  const positiveCashPool = Math.max(0, cashSaved);
+  const barPiggy = hasPiggySplit ? Math.min(piggyPositive, positiveCashPool) : 0;
+  const barFree = hasPiggySplit ? Math.max(0, positiveCashPool - barPiggy) : positiveCashPool;
+  const piggyW = (barPiggy / denom) * 100;
+  const freeW = (barFree / denom) * 100;
 
   const slices = [
     {
@@ -78,16 +91,41 @@ export default function MoneyAllocationBar({
       textCls: 'text-cyan-300',
       width: invW,
     },
-    {
-      key: 'cash',
-      label: cashSaved >= 0 ? 'Cash Saved' : 'Deficit',
-      amount: cashSaved,
-      pct: cashRate,
-      barCls: cashSaved >= 0 ? 'bg-emerald-400' : 'bg-red-500',
-      dotCls: cashSaved >= 0 ? 'bg-emerald-400' : 'bg-red-500',
-      textCls: cashSaved >= 0 ? 'text-emerald-300' : 'text-red-400',
-      width: cashW,
-    },
+    ...(hasPiggySplit
+      ? [
+          {
+            key: 'piggy',
+            label: 'Piggy Bank',
+            amount: piggySaved,
+            pct: income > 0 ? (piggySaved / income) * 100 : 0,
+            barCls: piggySaved >= 0 ? 'bg-pink-400' : 'bg-red-500',
+            dotCls: piggySaved >= 0 ? 'bg-pink-400' : 'bg-red-500',
+            textCls: piggySaved >= 0 ? 'text-pink-300' : 'text-red-400',
+            width: piggyW,
+          },
+          {
+            key: 'free-cash',
+            label: freeCash >= 0 ? 'Free Cash' : 'Drawn Prior',
+            amount: freeCash,
+            pct: income > 0 ? (freeCash / income) * 100 : 0,
+            barCls: freeCash >= 0 ? 'bg-emerald-400' : 'bg-red-500',
+            dotCls: freeCash >= 0 ? 'bg-emerald-400' : 'bg-red-500',
+            textCls: freeCash >= 0 ? 'text-emerald-300' : 'text-red-400',
+            width: freeW,
+          },
+        ]
+      : [
+          {
+            key: 'cash',
+            label: cashSaved >= 0 ? 'Cash Saved' : 'Deficit',
+            amount: cashSaved,
+            pct: cashRate,
+            barCls: cashSaved >= 0 ? 'bg-emerald-400' : 'bg-red-500',
+            dotCls: cashSaved >= 0 ? 'bg-emerald-400' : 'bg-red-500',
+            textCls: cashSaved >= 0 ? 'text-emerald-300' : 'text-red-400',
+            width: freeW,
+          },
+        ]),
   ];
 
   return (
@@ -149,7 +187,12 @@ export default function MoneyAllocationBar({
       </div>
 
       {/* Legend Grid */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+      <div
+        className={clsx(
+          'grid grid-cols-2 gap-2.5',
+          hasPiggySplit ? 'sm:grid-cols-5' : 'sm:grid-cols-4',
+        )}
+      >
         {slices.map((s) => (
           <div
             key={s.key}

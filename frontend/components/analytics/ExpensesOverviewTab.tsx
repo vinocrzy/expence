@@ -62,12 +62,14 @@ import {
 
 interface ExpensesOverviewTabProps {
   data: DeepAnalyticsResult;
+  piggySaved?: number;
   onSelectCategory: (category: CategoryStat) => void;
   onJumpToTab: (tab: 'TRENDS' | 'CATEGORIES' | 'INSIGHTS') => void;
 }
 
 export default function ExpensesOverviewTab({
   data,
+  piggySaved = 0,
   onSelectCategory,
   onJumpToTab,
 }: ExpensesOverviewTabProps) {
@@ -178,7 +180,9 @@ export default function ExpensesOverviewTab({
           title="Cash Saved"
           value={formatCompactINR(summary.freeCashFlow, summary.freeCashFlow < 0)}
           subtext={
-            summary.income > 0
+            piggySaved > 0
+              ? `${formatCompactINR(piggySaved)} piggy · ${formatCompactINR(summary.freeCashFlow - piggySaved)} free`
+              : summary.income > 0
               ? `${summary.cashSavingsRate.toFixed(1)}% cash left in bank`
               : summary.freeCashFlow >= 0
               ? 'Unallocated cash'
@@ -242,6 +246,7 @@ export default function ExpensesOverviewTab({
             expense={summary.expense}
             debt={summary.debt}
             investment={summary.investment}
+            piggySaved={piggySaved}
             title="Income Allocation Breakdown"
             subtitle={`${win.label} · Total outflow ${formatINR(summary.totalOutflow)} (Living + Debt + Invest)`}
           />

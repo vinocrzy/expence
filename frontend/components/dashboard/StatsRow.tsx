@@ -14,6 +14,8 @@ interface StatsRowProps {
   investmentRate?: number;
   /** Real savings rate incl. investments: (investment + freeCashFlow) / income * 100 */
   savingsRate: number;
+  /** Net cash moved into piggy bank during this period (subset of freeCashFlow) */
+  piggySaved?: number;
   loading?: boolean;
 }
 
@@ -30,6 +32,7 @@ export default function StatsRow({
   cashSavingsRate,
   investmentRate,
   savingsRate,
+  piggySaved = 0,
   loading,
 }: StatsRowProps) {
   const cashSaved =
@@ -48,6 +51,11 @@ export default function StatsRow({
       : totalIncome > 0
       ? (totalInvestment / totalIncome) * 100
       : 0;
+  const piggyPct =
+    totalIncome > 0 && piggySaved > 0
+      ? Math.min(Math.max(0, cashRate), (piggySaved / totalIncome) * 100)
+      : 0;
+  const freeCashPct = Math.max(0, Math.max(0, cashRate) - piggyPct);
   if (loading) {
     return (
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
@@ -171,7 +179,15 @@ export default function StatsRow({
           </div>
           {totalIncome > 0 && (
             <p className="text-[10px] text-gray-500 font-mono mt-0.5 truncate">
-              {Math.round(investPct)}% invested · {Math.round(cashRate)}% cash
+              {Math.round(investPct)}% inv ·{' '}
+              {piggySaved > 0 ? (
+                <>
+                  <span className="text-pink-300/90">{fmt(piggySaved)} piggy</span> ·{' '}
+                  {fmt(Math.max(0, cashSaved - piggySaved))} free
+                </>
+              ) : (
+                `${Math.round(cashRate)}% cash`
+              )}
             </p>
           )}
           <div className="w-full h-1.5 bg-white/5 rounded-full overflow-hidden mt-1.5 flex">
@@ -179,6 +195,12 @@ export default function StatsRow({
               className="h-full bg-cyan-400 transition-all duration-700"
               style={{ width: `${Math.max(0, Math.min(100, investPct))}%` }}
             />
+            {piggyPct > 0 && (
+              <div
+                className="h-full bg-pink-400 transition-all duration-700"
+                style={{ width: `${Math.max(0, Math.min(100 - Math.max(0, investPct), piggyPct))}%` }}
+              />
+            )}
             <div
               className={cn(
                 'h-full transition-all duration-700',
@@ -187,7 +209,7 @@ export default function StatsRow({
               style={{
                 width: `${Math.max(
                   0,
-                  Math.min(100 - Math.max(0, investPct), Math.max(0, cashRate))
+                  Math.min(100 - Math.max(0, investPct) - piggyPct, freeCashPct)
                 )}%`,
               }}
             />

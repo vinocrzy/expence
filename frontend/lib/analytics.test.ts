@@ -11,6 +11,7 @@ import {
   computeCashFlowSummary,
   computeCategoryBreakdown,
   computeMonthlyStats,
+  computePiggyNetFlow,
   getUnaccountableCategoryIds,
 } from './analytics';
 import type { Category, Transaction } from './db-types';
@@ -179,5 +180,30 @@ describe('dual savings rate and 4-slice cash flow breakdown', () => {
     expect(summary.investmentRate).toBeCloseTo(20, 5);
     expect(summary.realSavingsRate).toBeCloseTo(25, 5);
     expect(summary.savingsRate).toBeCloseTo(25, 5);
+  });
+
+  it('tracks piggy bank net flow inside cash saved without double-counting', () => {
+    const txs: Transaction[] = [
+      { id: 'i1', amount: 100000, type: 'INCOME', date: '2026-12-01T10:00:00Z', accountId: 'bank', householdId: 'h1' },
+      { id: 'e1', amount: 50000, type: 'EXPENSE', date: '2026-12-02T10:00:00Z', accountId: 'bank', householdId: 'h1' },
+      { id: 'd1', amount: 25000, type: 'DEBT', date: '2026-12-03T10:00:00Z', accountId: 'bank', householdId: 'h1' },
+      { id: 'v1', amount: 15000, type: 'INVESTMENT', date: '2026-12-04T10:00:00Z', accountId: 'bank', householdId: 'h1' },
+      // Transfer ₹6,000 into piggy bank, spend ₹0 from it
+      { id: 't1', amount: 6000, type: 'TRANSFER', date: '2026-12-05T10:00:00Z', accountId: 'bank', transferAccountId: 'piggy', householdId: 'h1' },
+      // Unrelated transfer ignored
+      { id: 't2', amount: 2000, type: 'TRANSFER', date: '2026-12-06T10:00:00Z', accountId: 'bank', transferAccountId: 'other', householdId: 'h1' },
+    ];
+
+    const summary = computeCashFlowSummary(
+      txs,
+      new Date('2026-12-01T00:00:00Z'),
+      new Date('2026-12-31T23:59:59Z'),
+    );
+    const piggySaved = computePiggyNetFlow(txs, 'piggy');
+
+    expect(piggySaved).toBe(6000);
+    expect(summary.freeCashFlow).toBe(10000); // 6k piggy + 4k free cash
+    expect(summary.freeCashFlow - piggySaved).toBe(4000);
+    expect(summary.realSavingsRate).toBeCloseTo(25, 5); // 15k gold + 10k cash (zero double-counting)
   });
 });

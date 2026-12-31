@@ -5,6 +5,7 @@
 
 import { transactionService, accountService, categoryService } from './localdb-services';
 import type { Transaction, Category } from './db-types';
+import { piggyFlow } from './piggy-bank';
 
 // ============================================
 // ANALYTICS CALCULATIONS
@@ -457,6 +458,18 @@ export function computeCashFlowBreakdown(
     realSavingsAmount,
     realSavingsRate,
   };
+}
+
+/**
+ * Net cash moved into (+) or out of (−) the user's piggy bank account
+ * for the given transactions, reusing the canonical piggyFlow helper.
+ */
+export function computePiggyNetFlow(
+  transactions: Transaction[],
+  piggyAccountId?: string | null,
+): number {
+  if (!piggyAccountId) return 0;
+  return transactions.reduce((sum, tx) => sum + piggyFlow(tx, piggyAccountId), 0);
 }
 
 /**

@@ -11,10 +11,11 @@ import {
   useCategories,
   useCreditCards,
   useHouseholdSettings,
+  usePiggyBank,
   useTransactions,
 } from '@/hooks/useLocalData';
 import { usePortfolio } from '@/hooks/usePortfolio';
-import { getUnaccountableCategoryIds } from '@/lib/analytics';
+import { computePiggyNetFlow, getUnaccountableCategoryIds } from '@/lib/analytics';
 import {
   buildDateWindow,
   computeDeepAnalytics,
@@ -94,6 +95,7 @@ export default function AnalyticsPage() {
   const { creditCards } = useCreditCards();
   const { budgets } = useBudgets();
   const { settings } = useHouseholdSettings();
+  const { piggy } = usePiggyBank();
   const loading = txLoading || catLoading;
 
   // Portfolio data
@@ -110,6 +112,15 @@ export default function AnalyticsPage() {
     () => buildDateWindow(range, customStart, customEnd, transactions),
     [range, customStart, customEnd, transactions]
   );
+
+  const piggySavedInWindow = useMemo(() => {
+    if (!piggy) return 0;
+    const inRange = transactions.filter((t) => {
+      const d = new Date(t.date);
+      return d >= dateWindow.start && d <= dateWindow.end;
+    });
+    return computePiggyNetFlow(inRange, piggy.id);
+  }, [transactions, piggy, dateWindow]);
 
   const unaccountableCategoryIds = useMemo(
     () => getUnaccountableCategoryIds(categories),
@@ -533,6 +544,7 @@ export default function AnalyticsPage() {
                 {subTab === 'OVERVIEW' && (
                   <ExpensesOverviewTab
                     data={analyticsData}
+                    piggySaved={piggySavedInWindow}
                     onSelectCategory={handleSelectCategoryFromOverview}
                     onJumpToTab={(t) => setSubTab(t)}
                   />
