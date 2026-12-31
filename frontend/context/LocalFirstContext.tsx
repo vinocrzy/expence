@@ -1,15 +1,15 @@
 /**
  * Local-First Context Provider
- * Manages local database initialization and migration state
+ * Manages local database initialization and background replication lifecycle
  */
 
 'use client';
 
-import { createContext, useContext, useEffect, useState, ReactNode } from 'react';
-// import { checkMigrationStatus, type MigrationStatus } from '@/lib/migration'; // Removed legacy
-// import MigrationWizard from '@/components/MigrationWizard'; // Removed legacy
-import { useAuth } from '@/context/AuthContext'; // Use local AuthContext
+import { createContext, useContext, useEffect, useState, useRef, ReactNode } from 'react';
+import { useAuth } from '@/context/AuthContext';
 import { setHouseholdId } from '@/lib/localdb-services';
+import { useHouseholdPublisher } from '@/hooks/useHouseholdPublisher';
+import LoadingScreen from '@/components/ui/LoadingScreen';
 
 interface LocalFirstContextValue {
   isReady: boolean;
@@ -23,83 +23,115 @@ export function useLocalFirst() {
   return useContext(LocalFirstContext);
 }
 
-import { useHouseholdPublisher } from '@/hooks/useHouseholdPublisher';
-
-import LoadingScreen from '@/components/ui/LoadingScreen';
+const getInitialRole = (): 'OWNER' | 'GUEST' => {
+  if (typeof window !== 'undefined' && localStorage.getItem('household_role') === 'GUEST') {
+    return 'GUEST';
+  }
+  return 'OWNER';
+};
 
 export function LocalFirstProvider({ children }: { children: ReactNode }) {
   const [isReady, setIsReady] = useState(false);
-  const { getToken, user, loading } = useAuth(); // Custom AuthContext
+  const [role, setRole] = useState<'OWNER' | 'GUEST'>(getInitialRole);
+  const { getToken, user, loading } = useAuth();
 
-  // Determine role for publisher
-  const [role, setRole] = useState<'OWNER' | 'GUEST'>('OWNER');
-  
+  // Keep latest getToken in a ref so token getter identity stays stable
+  // and doesn't re-trigger replication init on Clerk user refreshes.
+  const getTokenRef = useRef(getToken);
   useEffect(() => {
-      if (typeof window !== 'undefined') {
-          const r = localStorage.getItem('household_role');
-          if (r === 'GUEST') setRole('GUEST');
-      }
-  }, []);
+    getTokenRef.current = getToken;
+  }, [getToken]);
 
-  useHouseholdPublisher(role === 'OWNER');
+  const userId = user?.id;
+  const userHouseholdId = user?.householdId;
+
+  // Only publish personal household snapshots once DB & householdId are initialized
+  // and ONLY when the current user is an OWNER (never in GUEST view).
+  useHouseholdPublisher(isReady && Boolean(userHouseholdId) && role === 'OWNER');
 
   useEffect(() => {
-    if (!loading) {
-        if (user) {
-             initializeLocalFirst();
-        } else {
-             handleLogout();
-        }
-    }
-  }, [loading, user]);
+    if (loading) return;
 
-  const handleLogout = async () => {
+    let cancelled = false;
+
+    const handleLogout = async () => {
       setIsReady(false);
-      const { resetReplicationState } = await import('@/lib/replication');
-      resetReplicationState();
+      try {
+        const { resetReplicationState } = await import('@/lib/replication');
+        resetReplicationState();
+      } catch (e) {
+        console.error('Failed to reset replication state on logout:', e);
+      }
       setHouseholdId(null);
-      setIsReady(true); // Ready (but empty/logged out)
-  };
+      if (!cancelled) {
+        setIsReady(true);
+      }
+    };
 
-  const initializeLocalFirst = async () => {
-    // If we are guest, we might ignore user.householdId check? 
-    // But we need to be logged in (user exists).
-    
-    // Determine target ID and Role
-    let activeViewingId: string | undefined = undefined;
-    
-    if (typeof window !== 'undefined') {
-        const guestRole = localStorage.getItem('household_role');
-        const joinedId = localStorage.getItem('joined_household_id');
-        if (guestRole === 'GUEST' && joinedId) {
-             activeViewingId = joinedId;
-             setRole('GUEST');
+    const initializeLocalFirst = async () => {
+      try {
+        let activeViewingId: string | undefined = undefined;
+        let nextRole: 'OWNER' | 'GUEST' = 'OWNER';
+
+        if (typeof window !== 'undefined') {
+          const guestRole = localStorage.getItem('household_role');
+          const joinedId = localStorage.getItem('joined_household_id');
+          if (guestRole === 'GUEST' && joinedId) {
+            activeViewingId = joinedId;
+            nextRole = 'GUEST';
+          }
         }
+
+        if (!cancelled) {
+          setRole(nextRole);
+        }
+
+        if (!userHouseholdId) {
+          console.warn('User has no householdId; skipping replication init.');
+          return;
+        }
+
+        const { initDB } = await import('@/lib/pouchdb');
+        const { initializeReplication } = await import('@/lib/replication');
+
+        await initDB();
+        if (cancelled) return;
+
+        // ALWAYS personal ID for write ops
+        setHouseholdId(userHouseholdId);
+
+        // Mark app ready BEFORE network sync verification so offline/slow CouchDB
+        // never blocks a local-first startup.
+        if (!cancelled) {
+          setIsReady(true);
+        }
+
+        void initializeReplication(
+          async () => getTokenRef.current(),
+          userHouseholdId,
+          activeViewingId,
+        );
+      } catch (err) {
+        console.error('Failed to initialize local-first context:', err);
+      } finally {
+        if (!cancelled) {
+          setIsReady(true);
+        }
+      }
+    };
+
+    if (userId) {
+      void initializeLocalFirst();
+    } else {
+      void handleLogout();
     }
 
-    if (!user || !user.householdId) return;
-    const currentUserHouseholdId = user.householdId;
+    return () => {
+      cancelled = true;
+    };
+  }, [loading, userId, userHouseholdId]);
 
-    // Initialize Replication
-    const { initDB } = await import('@/lib/pouchdb');
-    const { initializeReplication } = await import('@/lib/replication');
-    
-    // Ensure indexes are created
-    await initDB();
-    
-    // Set context for services
-    setHouseholdId(currentUserHouseholdId); // ALWAYS personal ID for write ops
-
-    // Pass token getter and householdId
-    await initializeReplication(async () => {
-        return await getToken();
-    }, currentUserHouseholdId, activeViewingId);
-
-    setIsReady(true);
-  };
-  
-  // Show loading while checking
-  if (!isReady && user) { // Only show loading if we have a user and expect to init
+  if (!isReady && user) {
     return <LoadingScreen />;
   }
 

@@ -66,6 +66,7 @@ export default function RecurringPage() {
   useEffect(() => {
     loadData();
     const unsubs = [
+      events.on(EVENTS.RECURRING_CHANGED, loadData),
       events.on(EVENTS.ACCOUNTS_CHANGED, loadData),
       events.on(EVENTS.CREDIT_CARDS_CHANGED, loadData),
       events.on(EVENTS.SETTINGS_CHANGED, loadData),

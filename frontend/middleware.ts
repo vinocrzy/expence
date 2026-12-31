@@ -28,26 +28,32 @@ const isPublicRoute = createRouteMatcher([
 const handleDbProxy = (request: NextRequest) => {
   const { pathname, search } = request.nextUrl
 
-  if (!pathname.startsWith('/db')) {
+  if (pathname !== '/db' && !pathname.startsWith('/db/')) {
     return null
   }
 
+  const upstreamUrl = process.env.COUCHDB_UPSTREAM_URL?.replace(/\/+$/, '')
+  if (!upstreamUrl) {
+    return NextResponse.json(
+      { error: 'CouchDB proxy is not configured' },
+      { status: 503 }
+    )
+  }
+
   const targetPath = pathname.replace(/^\/db/, '')
-  const upstreamUrl = process.env.COUCHDB_UPSTREAM_URL || 'http://admin:securepassword@localhost:8900'
   const finalUrl = `${upstreamUrl}${targetPath}${search}`
 
   return NextResponse.rewrite(finalUrl)
 }
 
 const middlewareWithClerk = clerkMiddleware(async (auth, request) => {
-  const dbProxyResponse = handleDbProxy(request)
-
-  if (dbProxyResponse) {
-    return dbProxyResponse
-  }
-
   if (!isPublicRoute(request)) {
     await auth.protect()
+  }
+
+  const dbProxyResponse = handleDbProxy(request)
+  if (dbProxyResponse) {
+    return dbProxyResponse
   }
 }, clerkMiddlewareOptions)
 

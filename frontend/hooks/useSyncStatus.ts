@@ -2,30 +2,46 @@ import { useState, useEffect } from 'react';
 import { syncState$ } from '../lib/replication';
 
 export function useSyncStatus() {
-  const [status, setStatus] = useState(syncState$.getValue());
+  const [status, setStatus] = useState(() => syncState$.getValue());
+  const [isOnline, setIsOnline] = useState(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine : true,
+  );
 
   useEffect(() => {
     const sub = syncState$.subscribe(setStatus);
     return () => sub.unsubscribe();
   }, []);
 
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handleOnline = () => setIsOnline(true);
+    const handleOffline = () => setIsOnline(false);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    setIsOnline(navigator.onLine);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, []);
+
   return {
     status: status.status,
-    isOnline: typeof navigator !== 'undefined' ? navigator.onLine : true,
-    isSyncing: status.status === 'ACTIVE' && status.connected,
+    isOnline,
+    isSyncing: Boolean(status.isSyncing),
     isConnected: status.connected,
     isAutoSyncEnabled: status.isAutoSyncEnabled,
     lastSync: status.lastSync,
     error: status.error,
     collectionStatus: status.collectionStatus || {},
-    unsyncedCount: 0, // TODO: Implement count of unsynced docs if possible via RxDB replication states
-    setAutoSync: async (enabled: boolean) => {
-        const { setAutoSync } = await import('../lib/replication');
-        await setAutoSync(enabled);
+    unsyncedCount: 0,
+    setAutoSync: async (enabled: boolean): Promise<boolean> => {
+      const { setAutoSync } = await import('../lib/replication');
+      return setAutoSync(enabled);
     },
-    manualSync: async () => {
-        const { triggerManualSync } = await import('../lib/replication');
-        await triggerManualSync();
-    }
+    manualSync: async (): Promise<boolean> => {
+      const { triggerManualSync } = await import('../lib/replication');
+      return triggerManualSync();
+    },
   };
 }

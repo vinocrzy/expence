@@ -22,4 +22,6 @@ export const EVENTS = {
   PORTFOLIO_CHANGED: 'portfolio_changed',
   SETTINGS_CHANGED: 'settings_changed',
   PANTRY_CHANGED: 'pantry_changed',
+  RECURRING_CHANGED: 'recurring_changed',
+  SHARED_CHANGED: 'shared_changed',
 };

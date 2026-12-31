@@ -491,6 +491,7 @@ function CouchDbSettings() {
 
   const [expanded, setExpanded] = useState(false);
   const [status, setStatus] = useState('');
+  const [errorMsg, setErrorMsg] = useState('');
 
   React.useEffect(() => {
     const stored = localStorage.getItem('couchdb_config');
@@ -504,9 +505,36 @@ function CouchDbSettings() {
   }, []);
 
   const handleSave = () => {
-    localStorage.setItem('couchdb_config', JSON.stringify(config));
+    setErrorMsg('');
+    const trimmedUrl = config.url.trim().replace(/\/+$/, '');
+    if (config.enabled) {
+      if (!trimmedUrl) {
+        setErrorMsg('Please enter a CouchDB server URL.');
+        return;
+      }
+      const isRelative = trimmedUrl.startsWith('/');
+      if (!isRelative) {
+        try {
+          const parsed = new URL(trimmedUrl);
+          if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+            setErrorMsg('Server URL must start with http://, https://, or /');
+            return;
+          }
+        } catch {
+          setErrorMsg('Please enter a valid CouchDB URL.');
+          return;
+        }
+      }
+    }
+
+    const normalized = {
+      ...config,
+      url: trimmedUrl,
+      forceEnable: config.enabled,
+    };
+    localStorage.setItem('couchdb_config', JSON.stringify(normalized));
     setStatus('Saved. Reloading...');
-    setTimeout(() => window.location.reload(), 1000);
+    setTimeout(() => window.location.reload(), 800);
   };
 
   return (
@@ -570,7 +598,7 @@ function CouchDbSettings() {
             <>
               <input
                 type="text"
-                placeholder="Server URL (https://...)"
+                placeholder="Server URL (https://... or /db)"
                 value={config.url}
                 onChange={(e) => setConfig({ ...config, url: e.target.value })}
                 className="w-full bg-white/5 border border-white/10 rounded-2xl px-4 py-2.5 text-sm text-white placeholder-gray-500 focus:border-blue-500 focus:outline-none"
@@ -595,16 +623,20 @@ function CouchDbSettings() {
                   className="w-full bg-white/5 border border-white/10 rounded-2xl px-4 py-2.5 text-sm text-white placeholder-gray-500 focus:border-blue-500 focus:outline-none"
                 />
               </div>
-              <button
-                onClick={handleSave}
-                className="w-full py-2.5 bg-gradient-to-r from-blue-500 to-purple-600 text-white font-bold rounded-2xl text-sm hover:opacity-95 transition-all"
-              >
-                Save Configuration
-              </button>
-              {status && (
-                <p className="text-xs text-emerald-400 text-center">{status}</p>
-              )}
             </>
+          )}
+
+          {errorMsg && (
+            <p className="text-xs text-amber-400 text-center">{errorMsg}</p>
+          )}
+          <button
+            onClick={handleSave}
+            className="w-full py-2.5 bg-gradient-to-r from-blue-500 to-purple-600 text-white font-bold rounded-2xl text-sm hover:opacity-95 transition-all"
+          >
+            Save Configuration
+          </button>
+          {status && (
+            <p className="text-xs text-emerald-400 text-center">{status}</p>
           )}
         </div>
       )}

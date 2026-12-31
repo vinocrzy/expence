@@ -1512,33 +1512,16 @@ export const sharedDataService = {
         const accounts = await accountService.getAllActive(householdId);
         const creditCards = await creditCardService.getAllActive(householdId);
 
-        // 3. Clear existing Shared DB (or diff update? Clear is safer for "Snapshot" semantics)
-        // PouchDB doesn't have "clear", so we must fetch all and bulk delete, then bulk add.
-        // Optimization: Only update changed docs? For now, bulk replace is simple.
-        
-        const allShared = await sharedDB.allDocs({ include_docs: true });
-        const deletions = allShared.rows.map(row => ({ 
-            _id: row.id, 
-            _rev: (row.doc as any)._rev, 
-            _deleted: true 
-        }));
-        
-        if (deletions.length > 0) {
-            await sharedDB.bulkDocs(deletions);
-        }
-
-        // 4. Transform and Insert new data
-        // Wait, we need category names.
-
+        // 3. Build desired snapshot docs
         const categories = await categoryService.getAll(householdId);
         const catMap = new Map(categories.map(c => [c.id, c.name]));
-        
+
         // Combine accounts and credit cards for the map
         const accountMap = new Map();
         accounts.forEach(a => accountMap.set(a.id, a.name));
         creditCards.forEach(c => accountMap.set(c.id, c.name));
 
-        const newDocs: any[] = [];
+        const desiredDocs = new Map<string, any>();
 
         // Add Transactions
         transactions.forEach(t => {
@@ -1555,8 +1538,7 @@ export const sharedDataService = {
                 accountName: accountMap.get(t.accountId) || 'Unknown Account',
                 user: 'Owner' // TODO: mapped user name
             };
-            // Use same ID or specific prefix
-            newDocs.push({ ...sharedTx, _id: `tx_${t.id}`, docType: 'TRANSACTION' });
+            desiredDocs.set(`tx_${t.id}`, { ...sharedTx, _id: `tx_${t.id}`, docType: 'TRANSACTION' });
         });
 
         // Add Balances
@@ -1568,7 +1550,7 @@ export const sharedDataService = {
                 balance: a.balance || 0,
                 currency: a.currency
             };
-            newDocs.push({ ...sharedBal, _id: `bal_${a.id}`, docType: 'BALANCE' });
+            desiredDocs.set(`bal_${a.id}`, { ...sharedBal, _id: `bal_${a.id}`, docType: 'BALANCE' });
         });
 
         // Add Credit Cards
@@ -1580,11 +1562,50 @@ export const sharedDataService = {
                 balance: -(cc.currentOutstanding || 0), // Negative for liability
                 currency: 'INR' // Default for now
             };
-            newDocs.push({ ...sharedBal, _id: `bal_${cc.id}`, docType: 'BALANCE' });
+            desiredDocs.set(`bal_${cc.id}`, { ...sharedBal, _id: `bal_${cc.id}`, docType: 'BALANCE' });
         });
 
-        await sharedDB.bulkDocs(newDocs);
-        console.log(`Published ${newDocs.length} shared items.`);
+        // 4. Diff against existing non-design docs to avoid unnecessary tombstones/conflicts
+        const allShared = await sharedDB.allDocs({ include_docs: true });
+        const existingDocs = new Map<string, any>();
+        for (const row of allShared.rows) {
+            if (!row.id.startsWith('_design/') && row.doc) {
+                existingDocs.set(row.id, row.doc);
+            }
+        }
+
+        const batch: any[] = [];
+
+        // Delete docs no longer present
+        for (const [id, existing] of existingDocs.entries()) {
+            if (!desiredDocs.has(id)) {
+                batch.push({
+                    _id: id,
+                    _rev: existing._rev,
+                    _deleted: true
+                });
+            }
+        }
+
+        // Insert new or update changed docs (skip unchanged docs to keep rev churn minimal)
+        const stripMeta = (doc: any) => {
+            const { _rev, ...rest } = doc;
+            return JSON.stringify(rest);
+        };
+
+        for (const [id, nextDoc] of desiredDocs.entries()) {
+            const existing = existingDocs.get(id);
+            if (!existing) {
+                batch.push(nextDoc);
+            } else if (stripMeta(existing) !== stripMeta(nextDoc)) {
+                batch.push({ ...nextDoc, _rev: existing._rev });
+            }
+        }
+
+        if (batch.length > 0) {
+            await sharedDB.bulkDocs(batch);
+            console.log(`Published ${batch.length} shared snapshot changes (${desiredDocs.size} total items).`);
+        }
     },
 
     // GUEST calls this to read data

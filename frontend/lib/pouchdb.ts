@@ -157,6 +157,11 @@ export const initDB = async () => {
     await pantryDB.createIndex({
       index: { fields: ['householdId', 'pantryItemId'] }
     });
+
+    // Shared Household Snapshot
+    await sharedDB.createIndex({
+      index: { fields: ['docType'] }
+    });
     console.log('PouchDB indexes initialized.');
     initialized = true;
   } catch (err) {

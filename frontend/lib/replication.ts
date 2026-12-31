@@ -1,504 +1,1193 @@
-import { 
-  accountsDB, 
-  transactionsDB, 
-  categoriesDB, 
-  creditcardsDB, 
-  loansDB, 
-    budgetsDB,
-    portfolioDB,
-    pantryDB
+import {
+  accountsDB,
+  transactionsDB,
+  categoriesDB,
+  creditcardsDB,
+  loansDB,
+  budgetsDB,
+  recurringDB,
+  portfolioDB,
+  settingsDB,
+  pantryDB,
+  sharedDB,
 } from './pouchdb';
 import { BehaviorSubject } from 'rxjs';
 import PouchDB from 'pouchdb-core';
+import { events, EVENTS } from './events';
 
-type CollectionSyncStatus = {
-    state: 'ACTIVE' | 'PAUSED' | 'ERROR' | 'DISABLED' | 'IDLE';
-    lastSync?: Date;
-    error?: string;
+export type CollectionSyncStatus = {
+  state: 'ACTIVE' | 'PAUSED' | 'ERROR' | 'DISABLED' | 'IDLE';
+  lastSync?: Date;
+  error?: string;
 };
 
-type SyncState = {
-    status: 'ACTIVE' | 'PAUSED' | 'ERROR' | 'DISABLED' | 'BLOCKED';
-    connected: boolean;
-    lastSync?: Date;
-    error?: any;
-    isAutoSyncEnabled: boolean;
-    collectionStatus: Record<string, CollectionSyncStatus>;
+export type SyncState = {
+  status: 'ACTIVE' | 'PAUSED' | 'ERROR' | 'DISABLED' | 'BLOCKED';
+  connected: boolean;
+  lastSync?: Date;
+  error?: string;
+  isAutoSyncEnabled: boolean;
+  isSyncing: boolean;
+  collectionStatus: Record<string, CollectionSyncStatus>;
 };
 
-export const syncState$ = new BehaviorSubject<SyncState>({
+export type ReplicationConfig = {
+  couchURL?: string;
+  username: string;
+  password: string;
+  forceEnable: boolean;
+};
+
+type DirectionState = 'ACTIVE' | 'PAUSED' | 'ERROR' | 'IDLE';
+
+type CollectionDirections = {
+  push?: DirectionState;
+  pull?: DirectionState;
+  pushError?: string;
+  pullError?: string;
+  lastSync?: Date;
+};
+
+type ActiveHandlerEntry = {
+  cancel: () => void;
+  closeRemote?: () => void;
+};
+
+const CONNECTION_TIMEOUT_MS = 10000;
+const PULL_EVENT_DEBOUNCE_MS = 150;
+const SHARED_TARGET_STORAGE_KEY = 'shared_db_target_id';
+const BATCH_SIZE = 60;
+
+const PERSONAL_DBS: Array<{ name: string; db: PouchDB.Database }> = [
+  { name: 'accounts', db: accountsDB },
+  { name: 'transactions', db: transactionsDB },
+  { name: 'categories', db: categoriesDB },
+  { name: 'creditcards', db: creditcardsDB },
+  { name: 'loans', db: loansDB },
+  { name: 'budgets', db: budgetsDB },
+  { name: 'recurring', db: recurringDB },
+  { name: 'portfolio', db: portfolioDB },
+  { name: 'settings', db: settingsDB },
+  { name: 'pantry', db: pantryDB },
+];
+
+const COLLECTION_EVENTS: Record<string, string[]> = {
+  accounts: [EVENTS.ACCOUNTS_CHANGED],
+  transactions: [
+    EVENTS.TRANSACTIONS_CHANGED,
+    EVENTS.ACCOUNTS_CHANGED,
+    EVENTS.CREDIT_CARDS_CHANGED,
+  ],
+  categories: [EVENTS.CATEGORIES_CHANGED],
+  creditcards: [EVENTS.CREDIT_CARDS_CHANGED],
+  loans: [EVENTS.LOANS_CHANGED],
+  budgets: [EVENTS.BUDGETS_CHANGED],
+  recurring: [EVENTS.RECURRING_CHANGED],
+  portfolio: [EVENTS.PORTFOLIO_CHANGED],
+  settings: [EVENTS.SETTINGS_CHANGED],
+  pantry: [EVENTS.PANTRY_CHANGED],
+  shared: [EVENTS.SHARED_CHANGED],
+};
+
+const INITIAL_SYNC_STATE: SyncState = {
   status: 'DISABLED',
   connected: false,
   isAutoSyncEnabled: false,
-    collectionStatus: {},
-});
+  isSyncing: false,
+  collectionStatus: {},
+};
 
-  // Store active replication handlers
-  let activeReplications: any[] = [];
-  let isAutoSyncEnabled = false;
+export const syncState$ = new BehaviorSubject<SyncState>({ ...INITIAL_SYNC_STATE });
 
-  export const stopReplication = () => {
-    console.log('Stopping replication...', activeReplications.length);
-    activeReplications.forEach(handler => handler.cancel());
-    activeReplications = [];
-    // If we stop manually, we are effectively DISABLED (User stopped)
-    syncState$.next({ ...syncState$.getValue(), status: 'DISABLED', connected: false });
-  };
+// Module runtime state
+let activeHandlers: ActiveHandlerEntry[] = [];
+let directionStateByCollection: Record<string, CollectionDirections> = {};
+let pullEventTimers: Record<string, ReturnType<typeof setTimeout>> = {};
+let isAutoSyncEnabled = false;
+let initEpoch = 0;
+let manualSyncPromise: Promise<boolean> | null = null;
+let cachedGetToken: (() => Promise<string | null>) | null = null;
+let cachedHouseholdId: string | null = null;
+let cachedViewingHouseholdId: string | undefined = undefined;
+let networkListenersAttached = false;
 
-  // Helper to verify connection
-  const verifyConnection = async (couchURL: string, authOptions: any, ajaxOptions: any): Promise<boolean> => {
-    try {
-        console.log('Verifying connection to', couchURL);
-        const headers: any = { ...ajaxOptions.headers };
-        if (authOptions.username && authOptions.password) {
-            headers['Authorization'] = 'Basic ' + btoa(authOptions.username + ':' + authOptions.password);
-        }
+// ============================================
+// Pure helpers (exported for testing)
+// ============================================
 
-        const response = await fetch(couchURL, { method: 'GET', headers });
-        if (response.ok) {
-             return true;
-        }
-        console.warn('Verification failed:', response.status, response.statusText);
-        return false;
-    } catch (e) {
-        console.error('Verification error:', e);
-        return false;
+export function isSyncableDoc(doc: any): boolean {
+  return Boolean(doc && typeof doc._id === 'string' && !doc._id.startsWith('_design/'));
+}
+
+export function sanitizeHouseholdId(id: string): string {
+  return (id || '').replace(/[^a-zA-Z0-9_-]/g, '').toLowerCase();
+}
+
+export function isReplicationEnvBlocked(): boolean {
+  return (
+    process.env.NEXT_PUBLIC_REPLICATION_DISABLED === 'true' ||
+    process.env.NEXT_PUBLIC_REPLICATION_DISSABLED === 'true'
+  );
+}
+
+export function encodeBasicAuth(username: string, password: string): string {
+  const raw = `${username}:${password}`;
+  if (typeof TextEncoder !== 'undefined' && typeof btoa === 'function') {
+    const bytes = new TextEncoder().encode(raw);
+    let binary = '';
+    for (let i = 0; i < bytes.length; i++) {
+      binary += String.fromCharCode(bytes[i]);
     }
+    return `Basic ${btoa(binary)}`;
+  }
+  return `Basic ${Buffer.from(raw, 'utf8').toString('base64')}`;
+}
+
+export function normalizeCouchUrl(
+  rawUrl: string | undefined,
+  origin?: string,
+): { url?: string; username: string; password: string } {
+  const trimmed = rawUrl?.trim();
+  if (!trimmed) {
+    return { url: undefined, username: '', password: '' };
+  }
+
+  try {
+    const base =
+      origin || (typeof window !== 'undefined' ? window.location.origin : undefined);
+    const parsed = base ? new URL(trimmed, base) : new URL(trimmed);
+
+    const username = parsed.username ? decodeURIComponent(parsed.username) : '';
+    const password = parsed.password ? decodeURIComponent(parsed.password) : '';
+    parsed.username = '';
+    parsed.password = '';
+
+    // Downgrade accidental https://localhost:5984 to http
+    if (
+      parsed.protocol === 'https:' &&
+      parsed.hostname === 'localhost' &&
+      parsed.port === '5984'
+    ) {
+      parsed.protocol = 'http:';
+    }
+
+    let cleaned = parsed.toString();
+    while (cleaned.endsWith('/')) {
+      cleaned = cleaned.slice(0, -1);
+    }
+
+    return { url: cleaned, username, password };
+  } catch (e) {
+    console.error('Error parsing CouchDB URL:', trimmed, e);
+    return { url: undefined, username: '', password: '' };
+  }
+}
+
+export function deriveCollectionStatus(
+  dirs: CollectionDirections | undefined,
+): CollectionSyncStatus {
+  if (!dirs) return { state: 'IDLE' };
+  const states = [dirs.push, dirs.pull].filter(Boolean) as DirectionState[];
+  if (states.length === 0) return { state: 'IDLE', lastSync: dirs.lastSync };
+
+  if (states.includes('ERROR')) {
+    return {
+      state: 'ERROR',
+      error: dirs.pushError || dirs.pullError || 'Replication error',
+      lastSync: dirs.lastSync,
+    };
+  }
+  if (states.includes('ACTIVE')) {
+    return { state: 'ACTIVE', lastSync: dirs.lastSync };
+  }
+  if (states.includes('PAUSED')) {
+    return { state: 'PAUSED', lastSync: dirs.lastSync };
+  }
+  return { state: 'IDLE', lastSync: dirs.lastSync };
+}
+
+export function aggregateSyncStatus(
+  collectionStatus: Record<string, CollectionSyncStatus>,
+  autoSync: boolean,
+): { status: SyncState['status']; error?: string; connected: boolean; isSyncing: boolean } {
+  const entries = Object.entries(collectionStatus);
+  if (entries.length === 0) {
+    return {
+      status: autoSync ? 'PAUSED' : 'DISABLED',
+      error: undefined,
+      connected: false,
+      isSyncing: false,
+    };
+  }
+
+  const errorEntry = entries.find(([, s]) => s.state === 'ERROR');
+  const hasActive = entries.some(([, s]) => s.state === 'ACTIVE');
+  const hasPaused = entries.some(([, s]) => s.state === 'PAUSED');
+  const hasIdle = entries.some(([, s]) => s.state === 'IDLE');
+
+  if (errorEntry) {
+    const [name, err] = errorEntry;
+    return {
+      status: 'ERROR',
+      error: err.error ? `${name}: ${err.error}` : `${name}: Sync error`,
+      connected: hasPaused || hasActive,
+      isSyncing: hasActive,
+    };
+  }
+  if (hasActive) {
+    return {
+      status: 'ACTIVE',
+      error: undefined,
+      connected: true,
+      isSyncing: true,
+    };
+  }
+  if (hasPaused) {
+    return {
+      status: 'PAUSED',
+      error: undefined,
+      connected: true,
+      isSyncing: false,
+    };
+  }
+  if (hasIdle) {
+    return {
+      status: autoSync ? 'PAUSED' : 'DISABLED',
+      error: undefined,
+      connected: true,
+      isSyncing: false,
+    };
+  }
+
+  return {
+    status: autoSync ? 'PAUSED' : 'DISABLED',
+    error: undefined,
+    connected: false,
+    isSyncing: false,
   };
+}
 
-  // Store the token getter for re-initialization
-  let cachedGetToken: (() => Promise<string | null>) | null = null;
-  let cachedHouseholdId: string | null = null;
+// ============================================
+// Internal helpers
+// ============================================
 
-  export const resetReplicationState = () => {
-      stopReplication();
-      cachedGetToken = null;
-      cachedHouseholdId = null;
+const clearPullEventTimers = () => {
+  Object.values(pullEventTimers).forEach((timer) => clearTimeout(timer));
+  pullEventTimers = {};
+};
+
+const emitPullEvents = (collectionName: string) => {
+  const names = COLLECTION_EVENTS[collectionName];
+  if (!names || names.length === 0) return;
+
+  if (pullEventTimers[collectionName]) {
+    clearTimeout(pullEventTimers[collectionName]);
+  }
+  pullEventTimers[collectionName] = setTimeout(() => {
+    delete pullEventTimers[collectionName];
+    names.forEach((evt) => events.emit(evt));
+  }, PULL_EVENT_DEBOUNCE_MS);
+};
+
+const patchSyncState = (patch: Partial<SyncState>) => {
+  syncState$.next({ ...syncState$.getValue(), ...patch });
+};
+
+const updateDirectionState = (
+  collectionName: string,
+  direction: 'push' | 'pull',
+  state: DirectionState,
+  error?: string,
+  didSync?: boolean,
+) => {
+  const existing = directionStateByCollection[collectionName] || {};
+  const now = new Date();
+  const updated: CollectionDirections = {
+    ...existing,
+    [direction]: state,
+    ...(direction === 'push' ? { pushError: error } : { pullError: error }),
+    ...(didSync ? { lastSync: now } : {}),
   };
+  directionStateByCollection[collectionName] = updated;
 
-// Helper to load config
-const getReplicationConfig = async (getToken: () => Promise<string | null>) => {
-  let couchURL = process.env.NEXT_PUBLIC_COUCHDB_URL;
-  let username = '';
-  let password = '';
+  const current = syncState$.getValue();
+  const nextCollectionStatus = {
+    ...current.collectionStatus,
+    [collectionName]: deriveCollectionStatus(updated),
+  };
+  const agg = aggregateSyncStatus(nextCollectionStatus, isAutoSyncEnabled);
+
+  syncState$.next({
+    ...current,
+    ...agg,
+    isAutoSyncEnabled,
+    lastSync: didSync ? now : current.lastSync,
+    collectionStatus: nextCollectionStatus,
+  });
+};
+
+const cancelActiveHandlers = () => {
+  const handlers = activeHandlers;
+  activeHandlers = [];
+  handlers.forEach(({ cancel, closeRemote }) => {
+    try {
+      cancel();
+    } catch {
+      // ignore cancel errors
+    }
+    if (closeRemote) {
+      try {
+        closeRemote();
+      } catch {
+        // ignore close errors
+      }
+    }
+  });
+};
+
+const getStoredAutoSync = (): boolean => {
+  if (typeof window === 'undefined') return false;
+  return localStorage.getItem('autoSyncEnabled') === 'true';
+};
+
+const setStoredAutoSync = (enabled: boolean) => {
+  if (typeof window !== 'undefined') {
+    localStorage.setItem('autoSyncEnabled', enabled.toString());
+  }
+};
+
+const getErrorMessage = (err: any): string => {
+  if (!err) return 'Unknown replication error';
+  if (typeof err === 'string') return err;
+  if (err.status === 401 || err.name === 'unauthorized') return 'Unauthorized (check credentials)';
+  if (err.status === 403 || err.name === 'forbidden') return 'Forbidden (permission denied)';
+  return err.message || err.reason || err.error || 'Unknown replication error';
+};
+
+const loadReplicationConfig = (): ReplicationConfig => {
+  let envParsed = normalizeCouchUrl(process.env.NEXT_PUBLIC_COUCHDB_URL);
+  let couchURL = envParsed.url;
+  let username = envParsed.username;
+  let password = envParsed.password;
   let forceEnable = false;
 
-  if (couchURL) {
-      try {
-          const urlObj = new URL(couchURL);
-          if (urlObj.username && urlObj.password) {
-              username = urlObj.username;
-              password = urlObj.password;
-              urlObj.username = '';
-              urlObj.password = '';
-              couchURL = urlObj.toString();
-              if (couchURL.endsWith('/')) couchURL = couchURL.slice(0, -1);
-          }
-      } catch (e) { console.error('Error parsing NEXT_PUBLIC_COUCHDB_URL', e); }
-  }
-
   if (typeof window !== 'undefined') {
-      try {
-          const stored = localStorage.getItem('couchdb_config');
-          if (stored) {
-              const config = JSON.parse(stored);
-              if (config.enabled && config.url) {
-                  couchURL = config.url;
-                  if (config.username && config.password) {
-                      username = config.username;
-                      password = config.password;
-                  }
-              }
-              if (config.forceEnable) forceEnable = true;
-          }
-      } catch (e) { console.error('Error loading custom couchdb config', e); }
-  }
-
-  // Enforce HTTP for localhost:5984
-  if (couchURL) {
-      try {
-          const url = new URL(couchURL);
-          if (url.protocol === 'https:' && url.hostname === 'localhost' && url.port === '5984') {
-             url.protocol = 'http:';
-             couchURL = url.toString();
-             if (couchURL.endsWith('/')) couchURL = couchURL.slice(0, -1);
-          }
-      } catch (e) { console.error('Error parsing/downgrading URL', e); }
-  }
-  let ajaxOptions: any = {};
-  let authOptions: any = {};
-
-  if (username && password) {
-      authOptions = { username, password };
-  } else {
-      try {
-        const token = await getToken();
-        if (token) {
-            ajaxOptions = { headers: { 'Authorization': `Bearer ${token}` } };
-        }
-      } catch (e) { console.log('Failed to get auth token', e); }
-  }
-
-  return { couchURL, authOptions, ajaxOptions, forceEnable };
-};
-
-// Helper to ensure remote DB exists via PUT
-const ensureRemoteDB = async (url: string, headers: any) => {
     try {
-        const response = await fetch(url, { method: 'PUT', headers });
-        if (response.ok || response.status === 412) { // 201 Created or 412 Precondition Failed (Exists)
-            return true;
+      const stored = localStorage.getItem('couchdb_config');
+      if (stored) {
+        const config = JSON.parse(stored);
+        if (config.enabled && config.url) {
+          // Do NOT inherit env credentials when overriding URL with a custom server
+          const customParsed = normalizeCouchUrl(config.url);
+          couchURL = customParsed.url;
+          username = config.username || customParsed.username || '';
+          password = config.password || customParsed.password || '';
         }
-        console.warn(`Failed to create remote DB ${url}: ${response.status} ${response.statusText}`);
-        return false;
-    } catch (e) {
-        // console.error(`Error creating remote DB ${url}`, e);
-        return false;
-    }
-};
-
-import { sharedDB } from './pouchdb';
-// ... existing imports
-
-  // We need to accept both Personal ID and (Optionally) Viewing ID
-  export const initializeReplication = async (
-      getToken: () => Promise<string | null>, 
-      personalHouseholdId: string, 
-      viewingHouseholdId?: string
-  ) => {
-  cachedGetToken = getToken;
-  cachedHouseholdId = personalHouseholdId; // Default to personal for manual syncs if not specified otherwise
-
-  // Clear existing
-  stopReplication(); // Sets status to DISABLED
-
-  // NEW: Check LocalStorage for Auto-Sync preference
-  if (typeof window !== 'undefined') {
-      const storedAutoSync = localStorage.getItem('autoSyncEnabled');
-      if (storedAutoSync !== null) {
-          isAutoSyncEnabled = storedAutoSync === 'true';
-           // Update subject to match valid state
-           const current = syncState$.getValue();
-           if (current.isAutoSyncEnabled !== isAutoSyncEnabled) {
-               syncState$.next({ ...current, isAutoSyncEnabled });
-           }
+        if (config.forceEnable) {
+          forceEnable = true;
+        }
       }
+    } catch (e) {
+      console.error('Error loading custom couchdb config', e);
+    }
   }
 
-  const { couchURL, authOptions, ajaxOptions, forceEnable } = await getReplicationConfig(getToken);
+  return { couchURL, username, password, forceEnable };
+};
 
-  // 2. Check Environment Restrictions
-  const isReplicationDisabled = process.env.NEXT_PUBLIC_REPLICATION_DISSABLED === 'true';
+const buildAuthHeader = async (
+  config: ReplicationConfig,
+  getToken: () => Promise<string | null>,
+): Promise<string | null> => {
+  if (config.username && config.password) {
+    return encodeBasicAuth(config.username, config.password);
+  }
+  try {
+    const token = await getToken();
+    if (token) {
+      return `Bearer ${token}`;
+    }
+  } catch (e) {
+    console.warn('Failed to get auth token for CouchDB sync', e);
+  }
+  return null;
+};
 
-  if (isReplicationDisabled && !forceEnable) {
+const createAuthedFetch = (
+  config: ReplicationConfig,
+  getToken: () => Promise<string | null>,
+) => {
+  return async (url: RequestInfo | URL, opts?: RequestInit): Promise<Response> => {
+    const headers = new Headers(opts?.headers);
+    if (!headers.has('Authorization')) {
+      const authHeader = await buildAuthHeader(config, getToken);
+      if (authHeader) {
+        headers.set('Authorization', authHeader);
+      }
+    }
+    return fetch(url, { ...opts, headers });
+  };
+};
+
+const fetchWithTimeout = async (
+  url: string,
+  init: RequestInit,
+  timeoutMs = CONNECTION_TIMEOUT_MS,
+): Promise<Response> => {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
+const verifyConnection = async (
+  config: ReplicationConfig,
+  getToken: () => Promise<string | null>,
+): Promise<{ ok: boolean; error?: string }> => {
+  if (!config.couchURL) {
+    return { ok: false, error: 'CouchDB URL is not configured' };
+  }
+
+  const headers: Record<string, string> = {};
+  const authHeader = await buildAuthHeader(config, getToken);
+  if (authHeader) {
+    headers['Authorization'] = authHeader;
+  }
+
+  try {
+    const rootRes = await fetchWithTimeout(config.couchURL, { method: 'GET', headers });
+    if (rootRes.status === 401) {
+      return { ok: false, error: 'Authentication failed (401 Unauthorized)' };
+    }
+    if (rootRes.status === 403) {
+      return { ok: false, error: 'Access denied (403 Forbidden)' };
+    }
+    if (!rootRes.ok) {
+      return { ok: false, error: `Server returned ${rootRes.status} ${rootRes.statusText}` };
+    }
+
+    // CouchDB 3 returns 200 on GET / even with invalid/missing auth.
+    // Probe /_session to verify credentials when auth is configured.
+    if (authHeader) {
+      try {
+        const sessionRes = await fetchWithTimeout(`${config.couchURL}/_session`, {
+          method: 'GET',
+          headers,
+        });
+        if (sessionRes.status === 401) {
+          return { ok: false, error: 'Authentication failed (invalid credentials)' };
+        }
+        if (sessionRes.status === 403) {
+          return { ok: false, error: 'Access denied (403 Forbidden)' };
+        }
+        if (sessionRes.ok) {
+          const data = await sessionRes.json().catch(() => null);
+          if (data?.userCtx && data.userCtx.name === null) {
+            return { ok: false, error: 'Not authenticated with CouchDB' };
+          }
+        }
+      } catch (sessionErr) {
+        console.warn('CouchDB _session check failed:', sessionErr);
+        return { ok: false, error: 'Unable to verify CouchDB session' };
+      }
+    }
+
+    return { ok: true };
+  } catch (e: any) {
+    if (e?.name === 'AbortError') {
+      return { ok: false, error: 'Connection timed out' };
+    }
+    return { ok: false, error: e?.message || 'Connection failed' };
+  }
+};
+
+const ensureRemoteDB = async (
+  remoteURL: string,
+  config: ReplicationConfig,
+  getToken: () => Promise<string | null>,
+): Promise<{ ok: boolean; error?: string }> => {
+  const headers: Record<string, string> = {};
+  const authHeader = await buildAuthHeader(config, getToken);
+  if (authHeader) {
+    headers['Authorization'] = authHeader;
+  }
+
+  try {
+    // Check existence first to avoid unnecessary PUT 403/412 errors for non-admin users
+    const checkRes = await fetchWithTimeout(remoteURL, { method: 'GET', headers });
+    if (checkRes.ok) {
+      return { ok: true };
+    }
+    if (checkRes.status === 401) {
+      return { ok: false, error: 'Unauthorized (401)' };
+    }
+    if (checkRes.status === 403) {
+      return { ok: false, error: 'Forbidden (403)' };
+    }
+    if (checkRes.status !== 404) {
+      return { ok: false, error: `HTTP ${checkRes.status} ${checkRes.statusText}` };
+    }
+
+    const createRes = await fetchWithTimeout(remoteURL, { method: 'PUT', headers });
+    if (createRes.ok || createRes.status === 412) {
+      return { ok: true };
+    }
+    if (createRes.status === 401) {
+      return { ok: false, error: 'Unauthorized to create database (401)' };
+    }
+    if (createRes.status === 403) {
+      return { ok: false, error: 'Forbidden to create database (403)' };
+    }
+    return { ok: false, error: `Failed to create DB (${createRes.status})` };
+  } catch (e: any) {
+    if (e?.name === 'AbortError') {
+      return { ok: false, error: 'Timed out checking remote DB' };
+    }
+    return { ok: false, error: e?.message || 'Network error checking remote DB' };
+  }
+};
+
+const clearSharedDBIfTargetChanged = async (targetHouseholdId: string) => {
+  if (typeof window === 'undefined') return;
+  const previousTarget = localStorage.getItem(SHARED_TARGET_STORAGE_KEY);
+  if (previousTarget && previousTarget !== targetHouseholdId) {
+    try {
+      const all = await sharedDB.allDocs({ include_docs: false });
+      const deletions = all.rows
+        .filter((row) => !row.id.startsWith('_design/'))
+        .map((row) => ({
+          _id: row.id,
+          _rev: row.value.rev,
+          _deleted: true,
+        }));
+      if (deletions.length > 0) {
+        await sharedDB.bulkDocs(deletions);
+      }
+      events.emit(EVENTS.SHARED_CHANGED);
+    } catch (e) {
+      console.error('Failed to clear stale sharedDB docs when switching household:', e);
+    }
+  }
+  localStorage.setItem(SHARED_TARGET_STORAGE_KEY, targetHouseholdId);
+};
+
+const attachNetworkListeners = () => {
+  if (typeof window === 'undefined' || networkListenersAttached) return;
+  networkListenersAttached = true;
+
+  window.addEventListener('offline', () => {
+    if (isAutoSyncEnabled) {
+      patchSyncState({ connected: false, isSyncing: false });
+    }
+  });
+
+  window.addEventListener('online', () => {
+    if (isAutoSyncEnabled && cachedGetToken && cachedHouseholdId) {
+      void initializeReplication(
+        cachedGetToken,
+        cachedHouseholdId,
+        cachedViewingHouseholdId,
+      );
+    }
+  });
+};
+
+type SyncTargetSpec = {
+  name: string;
+  db: PouchDB.Database;
+  remoteDBName: string;
+  pullOnly?: boolean;
+};
+
+const buildSyncTargets = (
+  personalHouseholdId: string,
+  viewingHouseholdId?: string,
+): { targets: SyncTargetSpec[]; sharedTargetId: string; isGuestView: boolean } | null => {
+  const safePersonalId = sanitizeHouseholdId(personalHouseholdId);
+  if (!safePersonalId) {
+    return null;
+  }
+
+  const isGuestView = Boolean(
+    viewingHouseholdId && viewingHouseholdId !== personalHouseholdId,
+  );
+  const sharedTargetId = isGuestView ? viewingHouseholdId! : personalHouseholdId;
+  const safeSharedId = sanitizeHouseholdId(sharedTargetId);
+
+  const targets: SyncTargetSpec[] = PERSONAL_DBS.map(({ name, db }) => ({
+    name,
+    db,
+    remoteDBName: `hh_${safePersonalId}_${name}`,
+  }));
+
+  if (safeSharedId) {
+    targets.push({
+      name: 'shared',
+      db: sharedDB,
+      remoteDBName: `hh_${safeSharedId}_shared`,
+      pullOnly: isGuestView,
+    });
+  }
+
+  return { targets, sharedTargetId, isGuestView };
+};
+
+const startLiveCollectionReplication = async (
+  spec: SyncTargetSpec,
+  config: ReplicationConfig,
+  getToken: () => Promise<string | null>,
+  epoch: number,
+) => {
+  const remoteURL = `${config.couchURL}/${spec.remoteDBName}`;
+  const ensured = await ensureRemoteDB(remoteURL, config, getToken);
+
+  if (epoch !== initEpoch) return;
+
+  if (!ensured.ok) {
+    updateDirectionState(
+      spec.name,
+      spec.pullOnly ? 'pull' : 'push',
+      'ERROR',
+      ensured.error || 'Remote DB unavailable',
+    );
+    return;
+  }
+
+  const remoteDB = new PouchDB(remoteURL, {
+    skip_setup: true,
+    fetch: createAuthedFetch(config, getToken),
+  });
+
+  const baseOpts: any = {
+    live: true,
+    retry: true,
+    batch_size: BATCH_SIZE,
+  };
+
+  let closed = false;
+  const closeRemote = () => {
+    if (closed) return;
+    closed = true;
+    remoteDB.close().catch(() => {});
+  };
+
+  // Pull replication (remote -> local)
+  updateDirectionState(spec.name, 'pull', 'ACTIVE');
+  const pullHandler = spec.db.replicate.from(remoteDB, baseOpts);
+
+  pullHandler
+    .on('active', () => {
+      if (epoch !== initEpoch) return;
+      updateDirectionState(spec.name, 'pull', 'ACTIVE');
+    })
+    .on('change', (info: any) => {
+      if (epoch !== initEpoch) return;
+      const docsWritten = info?.docs_written ?? info?.docs?.length ?? 0;
+      updateDirectionState(spec.name, 'pull', 'ACTIVE', undefined, docsWritten > 0);
+      if (docsWritten > 0) {
+        emitPullEvents(spec.name);
+      }
+    })
+    .on('paused', (err: any) => {
+      if (epoch !== initEpoch) return;
+      if (err) {
+        updateDirectionState(spec.name, 'pull', 'ERROR', getErrorMessage(err));
+      } else {
+        updateDirectionState(spec.name, 'pull', 'PAUSED');
+      }
+    })
+    .on('denied', (err: any) => {
+      if (epoch !== initEpoch) return;
+      console.error(`Pull denied on ${spec.remoteDBName}:`, err);
+      updateDirectionState(spec.name, 'pull', 'ERROR', getErrorMessage(err));
+    })
+    .on('error', (err: any) => {
+      if (epoch !== initEpoch) return;
+      console.error(`Pull error on ${spec.remoteDBName}:`, err);
+      updateDirectionState(spec.name, 'pull', 'ERROR', getErrorMessage(err));
+    });
+
+  activeHandlers.push({
+    cancel: () => pullHandler.cancel(),
+    closeRemote: spec.pullOnly ? closeRemote : undefined,
+  });
+
+  // Push replication (local -> remote) — skipped for Guest read-only shared view
+  if (!spec.pullOnly) {
+    updateDirectionState(spec.name, 'push', 'ACTIVE');
+    const pushHandler = spec.db.replicate.to(remoteDB, {
+      ...baseOpts,
+      filter: isSyncableDoc,
+    });
+
+    pushHandler
+      .on('active', () => {
+        if (epoch !== initEpoch) return;
+        updateDirectionState(spec.name, 'push', 'ACTIVE');
+      })
+      .on('change', (info: any) => {
+        if (epoch !== initEpoch) return;
+        const docsWritten = info?.docs_written ?? info?.docs?.length ?? 0;
+        updateDirectionState(spec.name, 'push', 'ACTIVE', undefined, docsWritten > 0);
+      })
+      .on('paused', (err: any) => {
+        if (epoch !== initEpoch) return;
+        if (err) {
+          updateDirectionState(spec.name, 'push', 'ERROR', getErrorMessage(err));
+        } else {
+          updateDirectionState(spec.name, 'push', 'PAUSED');
+        }
+      })
+      .on('denied', (err: any) => {
+        if (epoch !== initEpoch) return;
+        console.error(`Push denied on ${spec.remoteDBName}:`, err);
+        updateDirectionState(spec.name, 'push', 'ERROR', getErrorMessage(err));
+      })
+      .on('error', (err: any) => {
+        if (epoch !== initEpoch) return;
+        console.error(`Push error on ${spec.remoteDBName}:`, err);
+        updateDirectionState(spec.name, 'push', 'ERROR', getErrorMessage(err));
+      });
+
+    activeHandlers.push({
+      cancel: () => pushHandler.cancel(),
+      closeRemote,
+    });
+  }
+};
+
+const runOneOffDirection = (
+  direction: 'push' | 'pull',
+  spec: SyncTargetSpec,
+  remoteDB: PouchDB.Database,
+  epoch: number,
+): Promise<{ ok: boolean; error?: string; docsWritten: number }> => {
+  return new Promise((resolve) => {
+    let settled = false;
+    let docsWritten = 0;
+
+    const finish = (result: { ok: boolean; error?: string }) => {
+      if (settled) return;
+      settled = true;
+      resolve({ ...result, docsWritten });
+    };
+
+    const handler =
+      direction === 'pull'
+        ? spec.db.replicate.from(remoteDB, { live: false, retry: false, batch_size: BATCH_SIZE })
+        : spec.db.replicate.to(remoteDB, {
+            live: false,
+            retry: false,
+            batch_size: BATCH_SIZE,
+            filter: isSyncableDoc,
+          });
+
+    activeHandlers.push({ cancel: () => handler.cancel() });
+
+    handler
+      .on('change', (info: any) => {
+        const count = info?.docs_written ?? info?.docs?.length ?? 0;
+        docsWritten += count;
+        if (direction === 'pull' && count > 0) {
+          emitPullEvents(spec.name);
+        }
+      })
+      .on('denied', (err: any) => {
+        console.error(`Manual ${direction} denied on ${spec.remoteDBName}:`, err);
+        if (epoch === initEpoch) {
+          updateDirectionState(spec.name, direction, 'ERROR', getErrorMessage(err));
+        }
+      })
+      .on('complete', () => {
+        if (epoch === initEpoch) {
+          updateDirectionState(spec.name, direction, 'IDLE', undefined, docsWritten > 0);
+        }
+        finish({ ok: true });
+      })
+      .on('error', (err: any) => {
+        const msg = getErrorMessage(err);
+        console.error(`Manual ${direction} error on ${spec.remoteDBName}:`, err);
+        if (epoch === initEpoch) {
+          updateDirectionState(spec.name, direction, 'ERROR', msg);
+        }
+        finish({ ok: false, error: msg });
+      });
+  });
+};
+
+// ============================================
+// Public API
+// ============================================
+
+export const stopReplication = () => {
+  initEpoch++;
+  clearPullEventTimers();
+  cancelActiveHandlers();
+  directionStateByCollection = {};
+  patchSyncState({
+    status: 'DISABLED',
+    connected: false,
+    isSyncing: false,
+  });
+};
+
+export const resetReplicationState = () => {
+  stopReplication();
+  cachedGetToken = null;
+  cachedHouseholdId = null;
+  cachedViewingHouseholdId = undefined;
+  isAutoSyncEnabled = false;
+  manualSyncPromise = null;
+  syncState$.next({ ...INITIAL_SYNC_STATE });
+};
+
+export const initializeReplication = async (
+  getToken: () => Promise<string | null>,
+  personalHouseholdId: string,
+  viewingHouseholdId?: string,
+): Promise<ActiveHandlerEntry[]> => {
+  attachNetworkListeners();
+
+  cachedGetToken = getToken;
+  cachedHouseholdId = personalHouseholdId;
+  cachedViewingHouseholdId = viewingHouseholdId;
+
+  // Cancel any prior run and claim a new epoch so overlapping async calls can't duplicate handlers
+  stopReplication();
+  const epoch = initEpoch;
+
+  isAutoSyncEnabled = getStoredAutoSync();
+  patchSyncState({ isAutoSyncEnabled, error: undefined });
+
+  const config = loadReplicationConfig();
+
+  // 1. Env restriction check first
+  if (isReplicationEnvBlocked() && !config.forceEnable) {
     console.warn('CouchDB Sync is disabled via environment variable.');
-    syncState$.next({ ...syncState$.getValue(), status: 'BLOCKED', connected: false });
+    patchSyncState({ status: 'BLOCKED', connected: false, isSyncing: false, error: undefined });
     return [];
   }
 
-  // ... (URL checks same as before)
-  if (!couchURL) {
-      console.error('CouchDB URL is not defined.');
-      syncState$.next({ ...syncState$.getValue(), status: 'ERROR', error: 'No URL', connected: false });
-      return [];
-  }
-
+  // 2. Respect user auto-sync preference before validating URL/connecting
   if (!isAutoSyncEnabled) {
-      console.log('Auto-sync is disabled by user setting, skipping initialization');
-      syncState$.next({ ...syncState$.getValue(), status: 'DISABLED', connected: false });
-      return [];
+    patchSyncState({ status: 'DISABLED', connected: false, isSyncing: false, error: undefined });
+    return [];
   }
 
-  const isConnected = await verifyConnection(couchURL, authOptions, ajaxOptions);
-  if (!isConnected) {
-      console.error('Connection verification failed.');
-      syncState$.next({ ...syncState$.getValue(), status: 'ERROR', error: 'Connection Failed', connected: false });
-      return [];
-  }
-
-  // 6. Define Collections & Targets
-  // Strategy: 
-  // - Sync Personal DBs (txs, accounts, etc.) -> hh_{personal}_...
-  // - Sync Shared DB -> hh_{viewing OR personal}_shared
-  
-  const personalDBs = [
-      { name: 'accounts', db: accountsDB },
-      { name: 'transactions', db: transactionsDB },
-      { name: 'categories', db: categoriesDB },
-      { name: 'creditcards', db: creditcardsDB },
-      { name: 'loans', db: loansDB },
-      { name: 'budgets', db: budgetsDB },
-      { name: 'portfolio', db: portfolioDB },
-      { name: 'pantry', db: pantryDB },
-  ];
-
-  const initialCollectionStatus: Record<string, CollectionSyncStatus> = {
-      ...Object.fromEntries(personalDBs.map(({ name }) => [name, { state: 'IDLE' as const }])),
-      shared: { state: 'IDLE' as const },
-  };
-  syncState$.next({ ...syncState$.getValue(), collectionStatus: initialCollectionStatus });
-
-  // 1. Sync Personal Data
-  for (const { name, db } of personalDBs) {
-      const safeId = personalHouseholdId.replace(/[^a-zA-Z0-9_-]/g, '').toLowerCase();
-      const remoteDBName = `hh_${safeId}_${name}`;
-      await startSingleSync(db, name, remoteDBName, couchURL, authOptions, ajaxOptions);
-  }
-
-  // 2. Sync Shared Data (Target depends on Viewing vs Publishing)
-  // If we are VIEWING another household, we sync sharedDB with THAT household's shared DB.
-  // If we are NOT viewing (just normal usage), we sync sharedDB with OUR OWN shared DB (to publish/backup it).
-  
-  const sharedTargetId = viewingHouseholdId || personalHouseholdId;
-  const safeSharedId = sharedTargetId.replace(/[^a-zA-Z0-9_-]/g, '').toLowerCase();
-  const remoteSharedName = `hh_${safeSharedId}_shared`;
-
-  // Note: Guest View needs Read-Only? Or Sync? Sync is fine for now as it's local PouchDB cache.
-  // Ideally if Guest, we might want one-way FROM remote (replication.from).
-  // But let's stick to .sync for simplicity unless we want to prevent local edits propagating (which UI prevents anyway).
-    await startSingleSync(sharedDB, 'shared', remoteSharedName, couchURL, authOptions, ajaxOptions);
-
-  // Set initial connected state
-  syncState$.next({ ...syncState$.getValue(), connected: true, status: 'ACTIVE' });
-
-  return activeReplications;
-};
-
-// Helper to start a sync for one DB
-async function startSingleSync(
-    db: any,
-    collectionName: string,
-    remoteDBName: string,
-    couchURL: string,
-    authOptions: any,
-    ajaxOptions: any
-) {
-      const remoteURL = `${couchURL}/${remoteDBName}`;
-
-      let createHeaders: any = {};
-      if (authOptions.username && authOptions.password) {
-          createHeaders['Authorization'] = 'Basic ' + btoa(authOptions.username + ':' + authOptions.password);
-      }
-      if (ajaxOptions.headers) {
-          createHeaders = { ...createHeaders, ...ajaxOptions.headers };
-      }
-      
-      await ensureRemoteDB(remoteURL, createHeaders);
-
-      const syncOptions: any = {
-        live: true,
-        retry: true,
-        batch_size: 60
-      };
-
-      if (Object.keys(authOptions).length > 0) syncOptions.auth = authOptions;
-      if (Object.keys(ajaxOptions).length > 0) syncOptions.ajax = ajaxOptions;
-
-      const syncHandler = db.sync(remoteURL, syncOptions);
-
-     const updateCollectionStatus = (patch: Partial<CollectionSyncStatus>) => {
-         const current = syncState$.getValue();
-           const existing = current.collectionStatus[collectionName] || { state: 'IDLE' as const };
-         syncState$.next({
-             ...current,
-             collectionStatus: {
-                ...current.collectionStatus,
-                    [collectionName]: {
-                    ...existing,
-                    ...patch,
-                },
-             },
-         });
-     };
-
-     updateCollectionStatus({ state: 'ACTIVE' });
-
-     // Attach event aliases to the main subject
-      syncHandler.on('change', () => {
-         updateCollectionStatus({ state: 'ACTIVE', lastSync: new Date(), error: undefined });
-           syncState$.next({ ...syncState$.getValue(), status: 'ACTIVE', connected: true, lastSync: new Date() });
-      }).on('paused', () => {
-         updateCollectionStatus({ state: 'PAUSED' });
-           syncState$.next({ ...syncState$.getValue(), status: 'PAUSED', connected: true });
-      }).on('error', (err: any) => {
-           console.error(`Sync error on ${remoteDBName}:`, err);
-         updateCollectionStatus({
-            state: 'ERROR',
-            error: err?.message || 'Unknown replication error',
-         });
-           // Don't fail global state immediately for one DB?
-           // syncState$.next({ ...syncState$.getValue(), status: 'ERROR', error: err, connected: false });
-      });
-
-      activeReplications.push(syncHandler);
-}
-
-export const triggerManualSync = async () => {
-    console.log('Manual sync triggered...');
-    if (!cachedGetToken || !cachedHouseholdId) {
-        console.error('Cannot sync: No cached token getter or household ID set');
-        return;
-    }
-
-    // If auto-sync is enabled, restarting initialization is essentially a manual "check now"
-    if (isAutoSyncEnabled) {
-        await initializeReplication(cachedGetToken, cachedHouseholdId);
-        return;
-    }
-
-    // If auto-sync is disabled, we do a ONE-OFF sync
-    const { couchURL, authOptions, ajaxOptions, forceEnable } = await getReplicationConfig(cachedGetToken);
-
-    const isReplicationDisabled = process.env.NEXT_PUBLIC_REPLICATION_DISSABLED === 'true';
-    if (isReplicationDisabled && !forceEnable) {
-        console.warn('Sync is BLOCKED by env var.');
-        return;
-    }
-
-    if (!couchURL) return;
-
-    // Verify first
-    syncState$.next({ ...syncState$.getValue(), status: 'ACTIVE', connected: false }); // Show "Syncing..."
-    const isConnected = await verifyConnection(couchURL, authOptions, ajaxOptions);
-    if (!isConnected) {
-         syncState$.next({ ...syncState$.getValue(), status: 'ERROR', error: 'Connection Failed', connected: false });
-         return;
-    }
-
-    const collections = [
-        { name: 'accounts', db: accountsDB },
-        { name: 'transactions', db: transactionsDB },
-        { name: 'categories', db: categoriesDB },
-        { name: 'creditcards', db: creditcardsDB },
-        { name: 'loans', db: loansDB },
-        { name: 'budgets', db: budgetsDB },
-        { name: 'portfolio', db: portfolioDB },
-        { name: 'pantry', db: pantryDB },
-    ];
-
-    syncState$.next({
-        ...syncState$.getValue(),
-        collectionStatus: {
-            ...syncState$.getValue().collectionStatus,
-            ...Object.fromEntries(collections.map(({ name }) => [name, { state: 'ACTIVE' as const, error: undefined }])),
-        },
+  // 3. Validate config URL
+  if (!config.couchURL) {
+    patchSyncState({
+      status: 'ERROR',
+      error: 'CouchDB URL is not configured',
+      connected: false,
+      isSyncing: false,
     });
+    return [];
+  }
 
-    let completed = 0;
+  // 4. Verify household ID and build targets
+  const targetPlan = buildSyncTargets(personalHouseholdId, viewingHouseholdId);
+  if (!targetPlan) {
+    patchSyncState({
+      status: 'ERROR',
+      error: 'Invalid household ID',
+      connected: false,
+      isSyncing: false,
+    });
+    return [];
+  }
 
-    for (const { name, db } of collections) {
-         // CouchDB requires lowercase
-         const safeId = cachedHouseholdId.replace(/[^a-zA-Z0-9_-]/g, '').toLowerCase();
-         const remoteDBName = `hh_${safeId}_${name}`;
-         const remoteURL = `${couchURL}/${remoteDBName}`;
-       
-       // Ensure remote DB exists before syncing manual
-       let createHeaders: any = {};
-       if (Object.keys(authOptions).length > 0 && authOptions.username) {
-             createHeaders['Authorization'] = 'Basic ' + btoa(authOptions.username + ':' + authOptions.password);
-       }
-       if (Object.keys(ajaxOptions).length > 0 && ajaxOptions.headers) {
-             createHeaders = { ...createHeaders, ...ajaxOptions.headers };
-       }
-       
-       await ensureRemoteDB(remoteURL, createHeaders);
-       
-       const syncOptions: any = { live: false, retry: false, batch_size: 60 }; // ONE-OFF
-       if (Object.keys(authOptions).length > 0) syncOptions.auth = authOptions;
-       if (Object.keys(ajaxOptions).length > 0) syncOptions.ajax = ajaxOptions;
+  // 5. Verify CouchDB reachability & authentication
+  patchSyncState({ status: 'ACTIVE', connected: false, isSyncing: true, error: undefined });
+  const verification = await verifyConnection(config, getToken);
+  if (epoch !== initEpoch) return [];
 
-       db.sync(remoteURL, syncOptions).on('complete', () => {
-           const current = syncState$.getValue();
-           syncState$.next({
-               ...current,
-               collectionStatus: {
-                   ...current.collectionStatus,
-                   [name]: { state: 'IDLE', lastSync: new Date() },
-               },
-           });
-           completed++;
-           if (completed === collections.length) {
-                syncState$.next({ ...syncState$.getValue(), status: 'DISABLED', connected: true, lastSync: new Date() });
-           }
-       }).on('error', (err) => {
-           console.error(`Manual sync error ${name}`, err);
-           const current = syncState$.getValue();
-           syncState$.next({
-               ...current,
-               collectionStatus: {
-                   ...current.collectionStatus,
-                   [name]: { state: 'ERROR', error: (err as any)?.message || 'Manual sync failed' },
-               },
-           });
-           // Don't fail all?
-       });
-    }
+  if (!verification.ok) {
+    patchSyncState({
+      status: 'ERROR',
+      error: verification.error || 'Connection Failed',
+      connected: false,
+      isSyncing: false,
+    });
+    return [];
+  }
+
+  // 6. Prevent cross-household stale doc bleed in local sharedDB
+  await clearSharedDBIfTargetChanged(targetPlan.sharedTargetId);
+  if (epoch !== initEpoch) return [];
+
+  // 7. Reset collection statuses and start replications
+  directionStateByCollection = {};
+  const initialCollectionStatus: Record<string, CollectionSyncStatus> = Object.fromEntries(
+    targetPlan.targets.map(({ name }) => [name, { state: 'IDLE' as const }]),
+  );
+  patchSyncState({ collectionStatus: initialCollectionStatus });
+
+  await Promise.all(
+    targetPlan.targets.map((spec) =>
+      startLiveCollectionReplication(spec, config, getToken, epoch),
+    ),
+  );
+
+  if (epoch !== initEpoch) return [];
+
+  // Re-aggregate actual status after all handlers started (do NOT blindly force ACTIVE/connected)
+  const current = syncState$.getValue();
+  const agg = aggregateSyncStatus(current.collectionStatus, isAutoSyncEnabled);
+  syncState$.next({ ...current, ...agg, isAutoSyncEnabled });
+
+  return [...activeHandlers];
 };
 
+export const triggerManualSync = async (): Promise<boolean> => {
+  if (!cachedGetToken || !cachedHouseholdId) {
+    patchSyncState({
+      status: 'ERROR',
+      error: 'Not signed in — cannot sync yet',
+      connected: false,
+      isSyncing: false,
+    });
+    return false;
+  }
 
-const performToggle = async (enable: boolean) => {
-     if (enable) {
-         // Optimistic update? No, let's verify first to avoid flicker if it fails.
-         // But we need to update UI to show "Checking..." ideally.
-         // For now, we update to "SYNCING" or similar? Or just keep disabled until verified?
-         // User requested: "disabled the sync entairly but user can enable in setting before enable it will verify couchdb is up or not"
+  if (isAutoSyncEnabled) {
+    const handlers = await initializeReplication(
+      cachedGetToken,
+      cachedHouseholdId,
+      cachedViewingHouseholdId,
+    );
+    return handlers.length > 0 && syncState$.getValue().status !== 'ERROR';
+  }
 
-         // We need the URL and Creds to verify. We usually get them in initializeReplication.
-         // Refactor: We can't verify HERE easily without duplicating the config loading logic.
-         // SOLUTION: We'll let initializeReplication handle verification failure gracefully BUT
-         // since we are toggling ON, we want to know if it SUCCEEDED.
+  if (manualSyncPromise) {
+    return manualSyncPromise;
+  }
 
-         // We'll rely on initializeReplication to do the right thing,
-         // but we want to fail back to disabled if it fails?
-         // Actually, initializeReplication calls verify? No.
+  manualSyncPromise = (async () => {
+    const getToken = cachedGetToken!;
+    const householdId = cachedHouseholdId!;
+    const viewingId = cachedViewingHouseholdId;
 
-         // Let's try to initialize.
-         if (cachedGetToken) {
-             // We set state to ACTIVE/SYNCING temporarily or let initializeReplication do it.
-             syncState$.next({ ...syncState$.getValue(), status: 'ACTIVE', connected: false, isAutoSyncEnabled: true });
+    stopReplication();
+    const epoch = initEpoch;
 
-             // Initialize will return empty array if it fails?
-             // We should modify initializeReplication to possibly THROW or we check result.
-             // But initializeReplication currently handles its own config loading.
-
-             // We'll rely on initializeReplication to do the right thing,
-             // but we want to fail back to disabled if it fails?
-             // Actually, initializeReplication calls verify? No.
-
-             // Let's try to initialize.
-             // We need cachedHouseholdId here too.
-             if (cachedHouseholdId) {
-                 const handlers = await initializeReplication(cachedGetToken, cachedHouseholdId);
-                 if (handlers.length === 0) {
-                     // It returned empty either because disabled (which we just enabled) OR execution failed before creating handlers?
-                     // initializeReplication returns empty if no URL etc.
-                     // We can check if status became ERROR or remains DISABLED?
-                     const current = syncState$.getValue();
-                     if (current.status === 'DISABLED' || current.status === 'PAUSED') {
-                          // It seems it failed to start.
-                          // Revert toggle
-                          syncState$.next({ ...syncState$.getValue(), isAutoSyncEnabled: false, status: 'DISABLED' });
-                          isAutoSyncEnabled = false;
-                          // Maybe alert user?
-                     }
-                 }
-             } else {
-                 console.warn('Cannot enable auto-sync: No cached household ID');
-             }
-         } else {
-             console.warn('Cannot enable auto-sync: No cached token getter');
-         }
-     } else {
-         stopReplication();
-         syncState$.next({ ...syncState$.getValue(), isAutoSyncEnabled: false, status: 'DISABLED' });
-     }
-}
-
-// Redefine to use the helper
-export const setAutoSync = async (enable: boolean) => {
-    if (typeof window !== 'undefined') {
-        localStorage.setItem('autoSyncEnabled', enable.toString());
+    const config = loadReplicationConfig();
+    if (isReplicationEnvBlocked() && !config.forceEnable) {
+      patchSyncState({ status: 'BLOCKED', connected: false, isSyncing: false, error: undefined });
+      return false;
     }
-    isAutoSyncEnabled = enable;
-    await performToggle(enable);
+
+    if (!config.couchURL) {
+      patchSyncState({
+        status: 'ERROR',
+        error: 'CouchDB URL is not configured',
+        connected: false,
+        isSyncing: false,
+      });
+      return false;
+    }
+
+    const targetPlan = buildSyncTargets(householdId, viewingId);
+    if (!targetPlan) {
+      patchSyncState({
+        status: 'ERROR',
+        error: 'Invalid household ID',
+        connected: false,
+        isSyncing: false,
+      });
+      return false;
+    }
+
+    patchSyncState({ status: 'ACTIVE', connected: false, isSyncing: true, error: undefined });
+    const verification = await verifyConnection(config, getToken);
+    if (epoch !== initEpoch) return false;
+
+    if (!verification.ok) {
+      patchSyncState({
+        status: 'ERROR',
+        error: verification.error || 'Connection Failed',
+        connected: false,
+        isSyncing: false,
+      });
+      return false;
+    }
+
+    await clearSharedDBIfTargetChanged(targetPlan.sharedTargetId);
+    if (epoch !== initEpoch) return false;
+
+    directionStateByCollection = {};
+    const initialCollectionStatus: Record<string, CollectionSyncStatus> = Object.fromEntries(
+      targetPlan.targets.map(({ name }) => [name, { state: 'ACTIVE' as const }]),
+    );
+    patchSyncState({ collectionStatus: initialCollectionStatus });
+
+    let anyError = false;
+    let firstError: string | undefined;
+
+    await Promise.allSettled(
+      targetPlan.targets.map(async (spec) => {
+        const remoteURL = `${config.couchURL}/${spec.remoteDBName}`;
+        const ensured = await ensureRemoteDB(remoteURL, config, getToken);
+        if (epoch !== initEpoch) return;
+
+        if (!ensured.ok) {
+          anyError = true;
+          firstError = firstError || `${spec.name}: ${ensured.error || 'Remote DB unavailable'}`;
+          updateDirectionState(
+            spec.name,
+            spec.pullOnly ? 'pull' : 'push',
+            'ERROR',
+            ensured.error || 'Remote DB unavailable',
+          );
+          return;
+        }
+
+        const remoteDB = new PouchDB(remoteURL, {
+          skip_setup: true,
+          fetch: createAuthedFetch(config, getToken),
+        });
+
+        try {
+          const ops = spec.pullOnly
+            ? [runOneOffDirection('pull', spec, remoteDB, epoch)]
+            : [
+                runOneOffDirection('pull', spec, remoteDB, epoch),
+                runOneOffDirection('push', spec, remoteDB, epoch),
+              ];
+
+          const results = await Promise.all(ops);
+          for (const res of results) {
+            if (!res.ok) {
+              anyError = true;
+              firstError = firstError || `${spec.name}: ${res.error || 'Sync failed'}`;
+            }
+          }
+        } finally {
+          remoteDB.close().catch(() => {});
+        }
+      }),
+    );
+
+    if (epoch !== initEpoch) return false;
+
+    // Clear finished one-off handlers
+    activeHandlers = [];
+
+    const now = new Date();
+    if (anyError) {
+      patchSyncState({
+        status: 'ERROR',
+        error: firstError || 'One or more collections failed to sync',
+        connected: false,
+        isSyncing: false,
+      });
+      return false;
+    }
+
+    patchSyncState({
+      status: 'DISABLED',
+      error: undefined,
+      connected: true,
+      isSyncing: false,
+      lastSync: now,
+    });
+    return true;
+  })().finally(() => {
+    manualSyncPromise = null;
+  });
+
+  return manualSyncPromise;
+};
+
+export const setAutoSync = async (enable: boolean): Promise<boolean> => {
+  if (!enable) {
+    setStoredAutoSync(false);
+    isAutoSyncEnabled = false;
+    stopReplication();
+    patchSyncState({
+      isAutoSyncEnabled: false,
+      status: 'DISABLED',
+      error: undefined,
+      connected: false,
+      isSyncing: false,
+    });
+    return true;
+  }
+
+  // Verify preconditions & connection BEFORE persisting autoSyncEnabled = true
+  if (!cachedGetToken || !cachedHouseholdId) {
+    patchSyncState({
+      status: 'ERROR',
+      error: 'Please sign in before enabling auto-sync',
+      isAutoSyncEnabled: false,
+      connected: false,
+      isSyncing: false,
+    });
+    return false;
+  }
+
+  const config = loadReplicationConfig();
+  if (isReplicationEnvBlocked() && !config.forceEnable) {
+    patchSyncState({
+      status: 'BLOCKED',
+      isAutoSyncEnabled: false,
+      connected: false,
+      isSyncing: false,
+      error: undefined,
+    });
+    return false;
+  }
+
+  if (!config.couchURL) {
+    patchSyncState({
+      status: 'ERROR',
+      error: 'CouchDB URL is not configured',
+      isAutoSyncEnabled: false,
+      connected: false,
+      isSyncing: false,
+    });
+    return false;
+  }
+
+  patchSyncState({ status: 'ACTIVE', connected: false, isSyncing: true, error: undefined });
+  const verification = await verifyConnection(config, cachedGetToken);
+  if (!verification.ok) {
+    setStoredAutoSync(false);
+    isAutoSyncEnabled = false;
+    patchSyncState({
+      status: 'ERROR',
+      error: verification.error || 'Connection Failed',
+      isAutoSyncEnabled: false,
+      connected: false,
+      isSyncing: false,
+    });
+    return false;
+  }
+
+  setStoredAutoSync(true);
+  isAutoSyncEnabled = true;
+
+  const handlers = await initializeReplication(
+    cachedGetToken,
+    cachedHouseholdId,
+    cachedViewingHouseholdId,
+  );
+  if (handlers.length === 0) {
+    // Initialization failed — revert persisted preference
+    setStoredAutoSync(false);
+    isAutoSyncEnabled = false;
+    const current = syncState$.getValue();
+    patchSyncState({
+      isAutoSyncEnabled: false,
+      status: current.status === 'BLOCKED' ? 'BLOCKED' : 'ERROR',
+      connected: false,
+      isSyncing: false,
+    });
+    return false;
+  }
+
+  return true;
 };
