@@ -9,12 +9,14 @@
  * 100% offline, instant, zero network/API keys required.
  */
 
-import type { PantryBaseUnit, PantryCategory } from '../db-types';
+import type { Category, PantryBaseUnit, PantryCategory } from '../db-types';
 import {
+  formatPantryQuantity,
   PANTRY_CATEGORY_META,
   parseGroceryDescription,
   type ParsedPantryCandidate,
 } from '../pantry-parser';
+import { roundCurrency, suggestCategoryForSplitNote } from '../split-utils';
 import {
   fuzzyMatchCatalogWasm,
   loadPantryWasm,
@@ -49,6 +51,13 @@ export interface ReceiptWasmResult {
   engine: 'wasm' | 'ts-fallback';
 }
 
+export interface ReceiptSplitLine {
+  amount: number;
+  categoryName?: string;
+  subCategoryName?: string;
+  note?: string;
+}
+
 const KNOWN_STORES: Array<{ re: RegExp; name: string }> = [
   { re: /\bzepto\b/i, name: 'Zepto' },
   { re: /\bblinkit\b/i, name: 'Blinkit' },
@@ -66,6 +75,9 @@ const KNOWN_STORES: Array<{ re: RegExp; name: string }> = [
 ];
 
 const TOTAL_LINE_RE = /\b(grand\s*total|net\s*total|order\s*total|bill\s*total|amount\s*paid|total\s*amount|total)\b/i;
+const TRAILING_TOTAL_RE =
+  /^(.*?)\s+\b(grand\s*total|net\s*total|order\s*total|bill\s*total|amount\s*paid|total\s*amount|total)\b\s*[:\-–=]?\s*(.+)$/i;
+const NON_ITEM_TOTAL_PREFIX_RE = /^(?:sub|net|grand|order|bill|item|cart|bag|final)$/i;
 const IGNORE_LINE_RE =
   /\b(sub\s*total|gst|cgst|sgst|tax|delivery\s*(?:fee|charge)|handling\s*(?:fee|charge)|platform\s*fee|packaging\s*(?:fee|charge)|discount|coupon|promo|savings?|saved|tip|order\s*id|invoice\s*(?:no|#|number)|thank\s*you)\b/i;
 
@@ -74,6 +86,17 @@ function detectStoreName(text: string): string | undefined {
     if (s.re.test(text)) return s.name;
   }
   return undefined;
+}
+
+function stripLeadingStorePrefix(line: string): string {
+  const match = /^([^:\-–]{2,28})[:\-–]\s+(.+)$/.exec(line);
+  if (!match) return line;
+  const left = match[1].trim();
+  const right = match[2].trim();
+  if (right && KNOWN_STORES.some((s) => s.re.test(left))) {
+    return right;
+  }
+  return line;
 }
 
 function stripQtyAndPrice(line: string): string {
@@ -155,8 +178,28 @@ export async function parseReceiptTextWasm(
     items.push(item);
   };
 
-  for (const line of lines) {
-    if (TOTAL_LINE_RE.test(line)) {
+  for (const rawLine of lines) {
+    let line = stripLeadingStorePrefix(rawLine);
+
+    if (/\bsub\s*total\b/i.test(line)) {
+      continue;
+    }
+
+    // Handle inline trailing total on the same chunk (e.g. "1 kg Tomato rs.50 total rs.450")
+    const trailingTotal = TRAILING_TOTAL_RE.exec(line);
+    if (trailingTotal) {
+      const before = trailingTotal[1].trim();
+      const after = trailingTotal[3].trim();
+      if (before && !NON_ITEM_TOTAL_PREFIX_RE.test(before)) {
+        const amt = extractAmountLocal(after, smartAddWasm);
+        if (amt && amt > 0) totalAmount = amt;
+        line = before;
+      } else {
+        const amt = extractAmountLocal(after, smartAddWasm);
+        if (amt && amt > 0) totalAmount = amt;
+        continue;
+      }
+    } else if (TOTAL_LINE_RE.test(line)) {
       const amt = extractAmountLocal(line, smartAddWasm);
       if (amt && amt > 0) totalAmount = amt;
       continue;
@@ -184,6 +227,31 @@ export async function parseReceiptTextWasm(
           offline.items.length === 1 && !base.quantity && wasmQty ? wasmQty : null;
         const priceForItem =
           offline.items.length === 1 ? base.price ?? linePrice : base.price;
+
+        // Upgrade non-catalog items with a close catalog typo match (e.g. "Banna" -> "Banana")
+        if (!base.matchedCatalog && pantryWasm && base.canonicalName.length >= 3) {
+          const nameLower = base.canonicalName.toLowerCase();
+          const maxDist = nameLower.length >= 6 ? 2 : 1;
+          const fuzzy = fuzzyMatchCatalogWasm(nameLower, maxDist, pantryWasm);
+          if (fuzzy) {
+            const cat = fuzzy.item;
+            const meta = PANTRY_CATEGORY_META[cat.pantryCategory];
+            pushUnique({
+              canonicalName: cat.canonicalName,
+              pantryCategory: cat.pantryCategory,
+              quantity: qtyOverride ? qtyOverride.quantity : base.quantity,
+              baseUnit: qtyOverride ? qtyOverride.baseUnit : base.baseUnit ?? cat.defaultUnit,
+              rawQuantity: base.rawQuantity,
+              rawText: base.rawText,
+              price: priceForItem,
+              shelfLifeDays: cat.shelfLifeDays ?? meta.defaultShelfLifeDays,
+              confidence: fuzzy.distance === 0 ? 0.9 : fuzzy.distance === 1 ? 0.82 : 0.72,
+              isStaple: cat.isStaple,
+            });
+            continue;
+          }
+        }
+
         pushUnique({
           ...mapParsedItem(base, priceForItem),
           quantity: qtyOverride ? qtyOverride.quantity : base.quantity,
@@ -237,4 +305,105 @@ export async function parseReceiptTextWasm(
     items,
     engine: usingWasm ? 'wasm' : 'ts-fallback',
   };
+}
+
+const PANTRY_CATEGORY_SPLIT_HINTS: Record<PantryCategory, string[]> = {
+  FRUITS: ['fruit', 'produce', 'fresh'],
+  VEGETABLES: ['veg', 'veggie', 'sabzi', 'produce', 'fresh'],
+  NON_VEG: ['non veg', 'non-veg', 'nonveg', 'meat', 'poultry', 'chicken', 'fish', 'egg', 'protein'],
+  DAIRY: ['dairy', 'milk', 'bakery'],
+  ESSENTIALS: ['essential', 'household', 'cleaning', 'toilet', 'home', 'personal'],
+  GROCERIES: ['grocer', 'kirana', 'provision', 'supermarket', 'pantry', 'staple'],
+};
+
+const normalizeHintText = (s: string) =>
+  s.toLowerCase().replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+
+function matchCategoryByPantryGroup(
+  item: ReceiptWasmItem,
+  categories: Category[],
+  fallbackCategoryName?: string,
+): { categoryName?: string; subCategoryName?: string } {
+  const active = categories.filter((c) => c.isActive !== false && (!c.type || c.type === 'EXPENSE'));
+  const hints = PANTRY_CATEGORY_SPLIT_HINTS[item.pantryCategory] || [];
+
+  // 1. Prefer sub-category match (e.g. Groceries > Fruits)
+  for (const hint of hints) {
+    const normHint = normalizeHintText(hint);
+    for (const cat of active) {
+      const sub = (cat.subCategories || []).find((sc) =>
+        normalizeHintText(sc.name).includes(normHint),
+      );
+      if (sub) return { categoryName: cat.name, subCategoryName: sub.name };
+    }
+  }
+
+  // 2. Then parent category match (e.g. Fruits, Vegetables, Non-Veg)
+  for (const hint of hints) {
+    const normHint = normalizeHintText(hint);
+    const cat = active.find((c) => normalizeHintText(c.name).includes(normHint));
+    if (cat) return { categoryName: cat.name };
+  }
+
+  // 3. Fallback to general offline split category suggestion
+  const suggested = suggestCategoryForSplitNote(item.canonicalName, active);
+  if (suggested) {
+    const cat = active.find((c) => c.id === suggested.categoryId);
+    const sub = suggested.subCategoryId
+      ? cat?.subCategories?.find((sc) => sc.id === suggested.subCategoryId)
+      : undefined;
+    if (cat) return { categoryName: cat.name, subCategoryName: sub?.name };
+  }
+
+  // 4. Fallback to the overall bill category (e.g. Groceries)
+  return { categoryName: fallbackCategoryName };
+}
+
+/**
+ * Converts an itemized receipt into split transaction lines when at least two
+ * line items carry explicit prices. Adds a remainder line when the stated bill
+ * total exceeds the sum of extracted item prices (e.g. delivery fee or tax).
+ */
+export function buildSplitsFromReceiptItems(
+  receipt: ReceiptWasmResult,
+  categories: Category[],
+  fallbackCategoryName?: string,
+): ReceiptSplitLine[] | undefined {
+  const pricedItems = receipt.items.filter(
+    (item) => typeof item.price === 'number' && Number.isFinite(item.price) && item.price > 0,
+  );
+  if (pricedItems.length < 2) return undefined;
+
+  const splits: ReceiptSplitLine[] = pricedItems.map((item) => {
+    const qty = formatPantryQuantity(item.quantity, item.baseUnit);
+    const note = qty ? `${qty} ${item.canonicalName}` : item.canonicalName;
+    const target = matchCategoryByPantryGroup(item, categories, fallbackCategoryName);
+    return {
+      amount: roundCurrency(item.price!),
+      categoryName: target.categoryName,
+      ...(target.subCategoryName ? { subCategoryName: target.subCategoryName } : {}),
+      note,
+    };
+  });
+
+  const pricedSum = roundCurrency(splits.reduce((sum, s) => sum + s.amount, 0));
+  if (receipt.totalAmount && receipt.totalAmount > 0) {
+    const diff = roundCurrency(receipt.totalAmount - pricedSum);
+    if (diff > 0.01) {
+      const unpricedNames = receipt.items
+        .filter((item) => !item.price || item.price <= 0)
+        .map((item) => item.canonicalName);
+      const note =
+        unpricedNames.length > 0
+          ? `Other items (${unpricedNames.slice(0, 3).join(', ')})`
+          : 'Fees / charges / other';
+      splits.push({
+        amount: diff,
+        categoryName: fallbackCategoryName,
+        note,
+      });
+    }
+  }
+
+  return splits;
 }

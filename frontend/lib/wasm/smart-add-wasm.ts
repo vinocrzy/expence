@@ -48,6 +48,7 @@ export interface ParseResult {
   splits?: Array<{
     amount: number;
     categoryName?: string;
+    subCategoryName?: string;
     note?: string;
   }>;
   pantryItems?: ExtractedPantryItem[];
@@ -587,34 +588,53 @@ function parseSplits(
   if (rawParts.length < 2) return undefined;
 
   const parsed: Array<{ amount: number; categoryName?: string; note?: string; isTotal: boolean }> = [];
-  for (const part of rawParts) {
-    const isTotal = /\btotal\b/i.test(part);
-    const paise = extractAmountPaiseWithWasmOrTS(wasm, part);
-    if (paise <= BigInt(0)) continue;
-    const amt = fromPaiseRound2(paise);
-    const catMatch = matchOneWithWasmOrTS(wasm, part, categories);
-    let categoryName = catMatch.idx >= 0 ? categories[catMatch.idx] : undefined;
-    if (!categoryName) {
-      const grp = wasm
-        ? withWasmAlloc(wasm, encoder.encode(part).byteLength, (pPtr) => {
-            const b = encoder.encode(part);
-            writeWasmBytes(wasm, pPtr, b);
-            return wasm.sa_suggest_category_group(pPtr, b.byteLength);
-          })
-        : suggestGroupTS(part);
-      categoryName = resolveCategoryByGroup(grp, categories);
+  for (const rawPart of rawParts) {
+    let part = rawPart;
+    let inlineTotalPart: string | null = null;
+    const trailingTotal =
+      /^(.*?)\s+\b(grand\s*total|net\s*total|order\s*total|bill\s*total|amount\s*paid|total\s*amount|total)\b\s*[:\-–=]?\s*(.+)$/i.exec(
+        rawPart,
+      );
+    if (trailingTotal && trailingTotal[1].trim() && !/^(?:sub|net|grand|order|bill|item|cart|bag|final)$/i.test(trailingTotal[1].trim())) {
+      part = trailingTotal[1].trim();
+      inlineTotalPart = trailingTotal[3].trim();
     }
-    const note = part
-      .replace(/(?:(?:rs\.?|inr|₹|\$|€|£)\s*)?\d[\d,]*(?:\.\d+)?\s*(?:k|lakhs?|lacs?)?/gi, '')
-      .replace(/\b(for|total|split|spent|paid|on|at)\b/gi, '')
-      .replace(/\s+/g, ' ')
-      .trim();
-    parsed.push({
-      amount: amt,
-      categoryName,
-      note: note ? note.charAt(0).toUpperCase() + note.slice(1) : undefined,
-      isTotal,
-    });
+
+    const isTotal = !inlineTotalPart && /\btotal\b/i.test(part);
+    const paise = extractAmountPaiseWithWasmOrTS(wasm, part);
+    if (paise > BigInt(0)) {
+      const amt = fromPaiseRound2(paise);
+      const catMatch = matchOneWithWasmOrTS(wasm, part, categories);
+      let categoryName = catMatch.idx >= 0 ? categories[catMatch.idx] : undefined;
+      if (!categoryName) {
+        const grp = wasm
+          ? withWasmAlloc(wasm, encoder.encode(part).byteLength, (pPtr) => {
+              const b = encoder.encode(part);
+              writeWasmBytes(wasm, pPtr, b);
+              return wasm.sa_suggest_category_group(pPtr, b.byteLength);
+            })
+          : suggestGroupTS(part);
+        categoryName = resolveCategoryByGroup(grp, categories);
+      }
+      const note = part
+        .replace(/(?:(?:rs\.?|inr|₹|\$|€|£)\s*)?\d[\d,]*(?:\.\d+)?\s*(?:k|lakhs?|lacs?)?/gi, '')
+        .replace(/\b(for|total|split|spent|paid|on|at)\b/gi, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+      parsed.push({
+        amount: amt,
+        categoryName,
+        note: note ? note.charAt(0).toUpperCase() + note.slice(1) : undefined,
+        isTotal,
+      });
+    }
+
+    if (inlineTotalPart) {
+      const totalPaise = extractAmountPaiseWithWasmOrTS(wasm, inlineTotalPart);
+      if (totalPaise > BigInt(0)) {
+        parsed.push({ amount: fromPaiseRound2(totalPaise), isTotal: true });
+      }
+    }
   }
 
   const items = parsed.filter((p) => !p.isTotal);

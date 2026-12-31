@@ -17,7 +17,12 @@ import {
 } from 'lucide-react';
 import { Category, Transaction, TransactionSplit } from '../lib/db-types';
 import { categoryService, transactionService, budgetService, getHouseholdId } from '../lib/localdb-services';
-import { buildDefaultSplitDescription, createEmptySplit, normalizeSplits } from '../lib/split-utils';
+import {
+  buildDefaultSplitDescription,
+  createEmptySplit,
+  normalizeSplits,
+  suggestCategoryForSplitNote,
+} from '../lib/split-utils';
 import { events, EVENTS } from '../lib/events';
 import { usePiggyWithdrawalGuard } from './piggy/PiggyWithdrawalGuard';
 import SplitTransactionForm from './SplitTransactionForm';
@@ -156,6 +161,7 @@ function TransactionModal({
   const [splits, setSplits] = useState<TransactionSplit[]>([]);
   const [isSplitValid, setIsSplitValid] = useState(true);
   const [splitTotal, setSplitTotal] = useState(0);
+  const [splitFormKey, setSplitFormKey] = useState(0);
 
   // Progressive disclosure panels
   const [assistPanel, setAssistPanel] = useState<AssistPanel>('NONE');
@@ -220,15 +226,33 @@ function TransactionModal({
     }
 
     if (data.isSplit && data.splits) {
+      const targetType = data.type && data.type !== 'TRANSFER' ? data.type : type;
+      const typedCategories = categories.filter((c) => !c.type || c.type === targetType);
       setIsSplit(true);
       const mappedSplits: TransactionSplit[] = data.splits.map((s) => {
-        const splitCat = categories.find(
-          (c) => c.name.toLowerCase() === (s.categoryName || '').toLowerCase(),
-        );
-        return createEmptySplit(s.amount, splitCat?.id || '', s.note || '');
+        const splitCat = s.categoryName
+          ? typedCategories.find((c) => c.name.toLowerCase() === s.categoryName!.toLowerCase()) ||
+            categories.find((c) => c.name.toLowerCase() === s.categoryName!.toLowerCase())
+          : undefined;
+        let resolvedCatId = splitCat?.id || '';
+        let resolvedSubId =
+          splitCat && s.subCategoryName
+            ? splitCat.subCategories?.find(
+                (sc) => sc.name.toLowerCase() === s.subCategoryName!.toLowerCase(),
+              )?.id
+            : undefined;
+        if (!resolvedCatId && s.note) {
+          const fallback = suggestCategoryForSplitNote(s.note, typedCategories, recentTransactions);
+          if (fallback) {
+            resolvedCatId = fallback.categoryId;
+            resolvedSubId = fallback.subCategoryId;
+          }
+        }
+        return createEmptySplit(s.amount, resolvedCatId, s.note || '', resolvedSubId);
       });
       setSplits(mappedSplits);
       setSplitTotal(data.amount || 0);
+      setSplitFormKey((k) => k + 1);
     }
 
     if (data.pantryItems && data.pantryItems.length > 0) {
@@ -241,7 +265,11 @@ function TransactionModal({
     // Build crisp confirmation pill
     const parts: string[] = [];
     if (data.amount) parts.push(`${currencySymbol}${data.amount.toLocaleString('en-IN')}`);
-    if (data.categoryName) parts.push(data.categoryName);
+    if (data.isSplit && data.splits?.length) {
+      parts.push(`Split (${data.splits.length} items)`);
+    } else if (data.categoryName) {
+      parts.push(data.categoryName);
+    }
     if (data.pantryItems?.length) {
       parts.push(`${data.pantryItems.length} pantry item${data.pantryItems.length === 1 ? '' : 's'}`);
     }
@@ -699,6 +727,7 @@ function TransactionModal({
                     >
                       <TransactionBillImport
                         categories={categories.map((c) => c.name)}
+                        categoryObjects={categories}
                         accounts={accounts.map((a) => a.name)}
                         recentTransactions={smartRecentContext}
                         onExtracted={handleSmartParsed}
@@ -784,6 +813,7 @@ function TransactionModal({
                   </button>
                 </div>
                 <SplitTransactionForm
+                  key={splitFormKey}
                   categories={filteredCategories}
                   currencySymbol={currencySymbol}
                   initialAmount={

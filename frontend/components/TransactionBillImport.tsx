@@ -11,18 +11,23 @@ import {
   AlertCircle,
 } from 'lucide-react';
 import { runReceiptOcrWasm } from '../lib/wasm/receipt-ocr';
-import { parseReceiptTextWasm } from '../lib/wasm/receipt-wasm';
+import {
+  buildSplitsFromReceiptItems,
+  parseReceiptTextWasm,
+} from '../lib/wasm/receipt-wasm';
 import {
   parseTransactionSmart,
   type ExtractedPantryItem,
   type ParseResult,
 } from '../lib/wasm/smart-add-wasm';
+import type { Category } from '../lib/db-types';
 import { formatPantryQuantity } from '../lib/pantry-parser';
 
 type Mode = 'PHOTO' | 'TEXT';
 
 interface TransactionBillImportProps {
   categories: string[];
+  categoryObjects?: Category[];
   accounts: string[];
   recentTransactions?: Array<{
     description?: string;
@@ -34,6 +39,7 @@ interface TransactionBillImportProps {
 
 export default function TransactionBillImport({
   categories,
+  categoryObjects,
   accounts,
   recentTransactions,
   onExtracted,
@@ -124,18 +130,46 @@ export default function TransactionBillImport({
       categoryName = categories.find((c) => /grocer|kirana|provision|supermarket|veg/i.test(c));
     }
 
-    if (!amount && !pantryItems?.length && !categoryName) {
+    // Build split lines from itemized receipt prices (or pass through smart split bills)
+    const fallbackCategoryObjects: Category[] =
+      categoryObjects && categoryObjects.length > 0
+        ? categoryObjects
+        : categories.map((name, idx) => ({
+            id: `cat-${idx}`,
+            name,
+            type: 'EXPENSE' as const,
+            householdId: '',
+          }));
+    const receiptSplits = buildSplitsFromReceiptItems(
+      receipt,
+      fallbackCategoryObjects,
+      categoryName,
+    );
+    const splits =
+      receiptSplits && receiptSplits.length >= 2
+        ? receiptSplits
+        : smart?.isSplit && smart.splits && smart.splits.length >= 2
+          ? smart.splits
+          : undefined;
+    const isSplit = Boolean(splits && splits.length >= 2);
+    const resolvedAmount =
+      amount ??
+      (splits ? Math.round(splits.reduce((s, item) => s + item.amount, 0) * 100) / 100 : undefined);
+
+    if (!resolvedAmount && !pantryItems?.length && !categoryName) {
       return null;
     }
 
     return {
-      amount,
+      amount: resolvedAmount,
       date,
       description,
       type: (receipt.items.length > 0 ? 'EXPENSE' : smart?.type || 'EXPENSE') as ParseResult['type'],
       categoryName,
       accountName: smart?.accountName,
       transferAccountName: smart?.transferAccountName,
+      isSplit: isSplit || undefined,
+      splits,
       pantryItems,
       confidence: smart?.confidence,
       source: smart?.source,
@@ -334,7 +368,7 @@ export default function TransactionBillImport({
 
       <div className="flex items-center justify-between gap-2">
         <span className="text-[10px] text-gray-500">
-          {mode === 'PHOTO' ? 'First scan caches ~4 MB OCR model' : 'Auto-fills amount, date, category & pantry'}
+          {mode === 'PHOTO' ? 'First scan caches ~4 MB OCR model' : 'Auto-fills amount, splits, category & pantry'}
         </span>
         <button
           type="button"

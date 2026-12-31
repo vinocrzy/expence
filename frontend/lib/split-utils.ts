@@ -359,8 +359,12 @@ const KEYWORD_GROUPS: Array<{ keywords: string[]; categoryHints: string[] }> = [
     categoryHints: ['fruit', 'produce', 'fresh', 'grocer'],
   },
   {
-    keywords: ['veg', 'veggie', 'vegetable', 'tomato', 'onion', 'potato', 'carrot', 'spinach', 'greens', 'coriander', 'pepper', 'beans', 'okra', 'cabbage', 'cauliflower', 'garlic', 'ginger', 'lemon', 'chilli', 'broccoli'],
+    keywords: ['veg', 'veggie', 'vegetable', 'tomato', 'onion', 'potato', 'carrot', 'spinach', 'greens', 'coriander', 'pepper', 'beans', 'okra', 'cabbage', 'cauliflower', 'garlic', 'ginger', 'lemon', 'chilli', 'broccoli', 'mushroom'],
     categoryHints: ['veg', 'produce', 'fresh', 'grocer'],
+  },
+  {
+    keywords: ['chicken', 'mutton', 'lamb', 'fish', 'salmon', 'prawn', 'shrimp', 'crab', 'meat', 'poultry', 'egg', 'non veg', 'nonveg'],
+    categoryHints: ['non veg', 'non-veg', 'nonveg', 'meat', 'poultry', 'fish', 'protein', 'grocer'],
   },
   {
     keywords: ['milk', 'curd', 'yogurt', 'paneer', 'cheese', 'butter', 'ghee', 'egg', 'bread', 'rice', 'dal', 'lentil', 'atta', 'flour', 'oil', 'sugar', 'salt', 'tea', 'coffee', 'spice', 'masala', 'pasta', 'noodle', 'oats', 'cereal', 'grocer', 'supermarket', 'mart', 'ration', 'provision', 'kitchen', 'staple'],
