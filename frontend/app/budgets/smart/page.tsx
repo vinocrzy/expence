@@ -22,11 +22,13 @@ import {
   SlidersHorizontal,
   Landmark,
   PiggyBank,
+  PartyPopper,
+  Tag,
 } from 'lucide-react';
 import Navbar from '@/components/Navbar';
 import NativeHeader from '@/components/dashboard/NativeHeader';
 import Select from '@/components/ui/Select';
-import { useCategories, useBudgets } from '@/hooks/useLocalData';
+import { useCategories, useBudgets, useTransactions } from '@/hooks/useLocalData';
 import { budgetService } from '@/lib/localdb-services';
 import type {
   Category,
@@ -40,13 +42,18 @@ import type {
 } from '@/lib/db-types';
 import {
   CADENCE_LABELS,
+  OCCASION_PRESETS,
   buildSmartTemplates,
   getEffectiveOccurrenceAmount,
   getIncomeMonthlyEquivalent,
   getMonthlyReserve,
+  getNextMonthOccurrence,
+  isOccasionItem,
+  suggestOccasionRangeFromTransactions,
   syncSmartBudgetTotals,
   toYearMonth,
   addMonthsToYearMonth,
+  type OccasionPreset,
 } from '@/lib/smart-budget-engine';
 
 const fmtINR = (n: number) => `₹${Math.round(n).toLocaleString('en-IN')}`;
@@ -68,6 +75,7 @@ function SmartBudgetBuilderInner() {
 
   const { categories, loading: catsLoading } = useCategories();
   const { addBudget, updateBudget } = useBudgets();
+  const { transactions } = useTransactions();
 
   const [loading, setLoading] = useState(Boolean(editId));
   const [saving, setSaving] = useState(false);
@@ -285,6 +293,7 @@ function SmartBudgetBuilderInner() {
         id,
         name: '',
         bucket,
+        itemKind: bucket === 'SINKING' ? 'BILL' : undefined,
         amountMode: bucket === 'SINKING' ? 'RANGE' : 'EXACT',
         amount: 0,
         minAmount: bucket === 'SINKING' ? 0 : undefined,
@@ -295,6 +304,52 @@ function SmartBudgetBuilderInner() {
         isEssential: true,
       },
     ]);
+  };
+
+  const addOccasion = (preset?: OccasionPreset) => {
+    const id = uid('occasion');
+    const now = new Date();
+    const matchTerms = preset
+      ? [...preset.matchTags, ...preset.matchKeywords]
+      : [];
+    const history =
+      preset && transactions.length > 0
+        ? suggestOccasionRangeFromTransactions(matchTerms, transactions, now)
+        : null;
+    const minAmt = history ? history.suggestedMin : preset?.minAmount ?? 3000;
+    const maxAmt = history ? history.suggestedMax : preset?.maxAmount ?? 6000;
+
+    setItems((prev) => [
+      ...prev,
+      {
+        id,
+        name: preset?.name ?? '',
+        bucket: 'SINKING',
+        itemKind: 'OCCASION',
+        amountMode: 'RANGE',
+        amount: maxAmt,
+        minAmount: minAmt,
+        maxAmount: maxAmt,
+        rangeStrategy: 'CONSERVATIVE',
+        cadenceMonths: 12,
+        nextDueMonth: preset
+          ? getNextMonthOccurrence(preset.defaultMonth, now)
+          : addMonthsToYearMonth(toYearMonth(now), 2),
+        isVariableDate: preset?.isVariableDate ?? false,
+        matchTags: preset ? [...preset.matchTags] : undefined,
+        matchKeywords: preset ? [...preset.matchKeywords] : undefined,
+        reserveBalanceOffset: 0,
+        isEssential: false,
+        notes: history
+          ? `Pre-filled from ${history.yearLabel} actuals (₹${history.totalSpent.toLocaleString('en-IN')} across ${history.count} tx).`
+          : preset?.notes,
+      },
+    ]);
+    setExpandedItemIds((prev) => {
+      const next = new Set(prev);
+      next.add(id);
+      return next;
+    });
   };
 
   const updateItem = (id: string, patch: Partial<SmartBudgetItem>) =>
@@ -470,6 +525,18 @@ function SmartBudgetBuilderInner() {
         : 'Link Expense Category';
     const selectedCat = categoryPool.find((c) => c.id === item.categoryId);
     const isSinking = item.bucket === 'SINKING';
+    const isOccasion = isOccasionItem(item);
+    const occasionHistory =
+      isOccasion && transactions.length > 0
+        ? suggestOccasionRangeFromTransactions(
+            [
+              ...(item.matchTags ?? []),
+              ...(item.matchKeywords ?? []),
+              ...(item.name.trim() ? [item.name.trim()] : []),
+            ],
+            transactions,
+          )
+        : null;
 
     return (
       <motion.div
@@ -767,6 +834,63 @@ function SmartBudgetBuilderInner() {
                   className="w-full bg-[#1c1c1e] border border-white/10 rounded-xl px-2.5 py-2 text-white placeholder-gray-600 focus:outline-none"
                 />
               </div>
+
+              {isOccasion && (
+                <>
+                  <div className="sm:col-span-2 lg:col-span-2">
+                    <label className="text-[10px] font-bold uppercase tracking-wider text-pink-400/90 flex items-center gap-1 mb-1">
+                      <Tag className="w-3 h-3" /> Match Transaction Tags (prevents double-counting)
+                    </label>
+                    <input
+                      type="text"
+                      value={(item.matchTags ?? []).join(', ')}
+                      onChange={(e) =>
+                        updateItem(item.id, {
+                          matchTags: parseKeywords(e.target.value),
+                        })
+                      }
+                      placeholder="e.g. Valentine's Day, Diwali"
+                      className="w-full bg-[#1c1c1e] border border-pink-500/20 rounded-xl px-2.5 py-2 text-white placeholder-gray-600 focus:outline-none"
+                    />
+                  </div>
+                  <div className="flex items-end">
+                    <label className="flex items-center gap-2 text-[11px] text-gray-300 cursor-pointer bg-[#1c1c1e] border border-white/10 rounded-xl px-3 py-2 w-full">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(item.isVariableDate)}
+                        onChange={(e) =>
+                          updateItem(item.id, { isVariableDate: e.target.checked })
+                        }
+                        className="accent-pink-500"
+                      />
+                      <span>Floating festival date (shifts yearly)</span>
+                    </label>
+                  </div>
+                  {occasionHistory && (
+                    <div className="sm:col-span-2 lg:col-span-3 flex flex-wrap items-center justify-between gap-2 bg-pink-500/10 border border-pink-500/20 rounded-xl px-3 py-2">
+                      <span className="text-[11px] text-pink-100">
+                        Last year ({occasionHistory.yearLabel}): spent{' '}
+                        <strong className="font-mono">{fmtINR(occasionHistory.totalSpent)}</strong>{' '}
+                        across {occasionHistory.count} tagged tx.
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          updateItem(item.id, {
+                            amountMode: 'RANGE',
+                            minAmount: occasionHistory.suggestedMin,
+                            maxAmount: occasionHistory.suggestedMax,
+                            amount: occasionHistory.suggestedMax,
+                          })
+                        }
+                        className="px-2.5 py-1 rounded-lg bg-pink-500/25 hover:bg-pink-500/35 text-pink-100 text-[10px] font-bold transition-colors"
+                      >
+                        Use {fmtINR(occasionHistory.suggestedMin)}–{fmtINR(occasionHistory.suggestedMax)}
+                      </button>
+                    </div>
+                  )}
+                </>
+              )}
             </motion.div>
           )}
         </AnimatePresence>
@@ -1136,10 +1260,13 @@ function SmartBudgetBuilderInner() {
           </button>
         </section>
 
-        {/* Expense Buckets: FIXED / VARIABLE / SINKING */}
+        {/* Expense Buckets: DEBT / FIXED / VARIABLE / SINKING (+ Special Occasions) / INVESTMENT */}
         {bucketConfig.map((cfg) => {
           const Icon = cfg.icon;
-          const bucketItems = items.filter((i) => i.bucket === cfg.bucket);
+          const bucketItems =
+            cfg.bucket === 'SINKING'
+              ? items.filter((i) => i.bucket === 'SINKING' && !isOccasionItem(i))
+              : items.filter((i) => i.bucket === cfg.bucket);
           const bucketTotal = bucketItems.reduce(
             (s, i) => s + getMonthlyReserve(i),
             0,
@@ -1191,6 +1318,82 @@ function SmartBudgetBuilderInner() {
             </section>
           );
         })}
+
+        {/* Special Occasions & Seasonal Reserve */}
+        {(() => {
+          const occasionList = items.filter(isOccasionItem);
+          const occasionTotal = occasionList.reduce(
+            (s, i) => s + getMonthlyReserve(i),
+            0,
+          );
+          const existingNames = new Set(
+            occasionList.map((o) => o.name.trim().toLowerCase()),
+          );
+          return (
+            <section className="bg-[#1c1c1e]/80 backdrop-blur-xl border border-pink-500/20 rounded-3xl p-5 space-y-4">
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-center gap-3">
+                  <div className="w-10 h-10 rounded-2xl border bg-pink-500/15 border-pink-500/25 flex items-center justify-center shrink-0 text-pink-300">
+                    <PartyPopper className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h2 className="text-base font-bold text-white">
+                      Special Occasions &amp; Festivals
+                    </h2>
+                    <p className="text-xs text-gray-400">
+                      New Year, Valentine&apos;s Day, Diwali, Anniversary — spot quiet months (like March) and save before peak months hit.
+                    </p>
+                  </div>
+                </div>
+                <span className="text-sm font-bold font-mono shrink-0 text-pink-300">
+                  {fmtINR(occasionTotal)}/mo
+                </span>
+              </div>
+
+              {/* 1-Tap Occasion Presets */}
+              <div className="flex flex-wrap gap-1.5">
+                {OCCASION_PRESETS.map((preset) => {
+                  const alreadyAdded = existingNames.has(preset.name.toLowerCase());
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      disabled={alreadyAdded}
+                      onClick={() => addOccasion(preset)}
+                      className={clsx(
+                        'px-2.5 py-1 rounded-full text-[11px] font-semibold border transition-colors',
+                        alreadyAdded
+                          ? 'bg-emerald-500/10 border-emerald-500/20 text-emerald-300/70 cursor-default'
+                          : 'bg-pink-500/10 border-pink-500/25 text-pink-200 hover:bg-pink-500/20',
+                      )}
+                    >
+                      {alreadyAdded ? `✓ ${preset.name}` : `+ ${preset.name}`}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="space-y-2.5">
+                <AnimatePresence initial={false}>
+                  {occasionList.map(renderItemRow)}
+                </AnimatePresence>
+                {occasionList.length === 0 && (
+                  <p className="text-xs text-gray-500 text-center py-4 bg-black/30 rounded-2xl border border-dashed border-pink-500/15">
+                    Tap any preset above or add a custom occasion (auto-matches transaction tags!).
+                  </p>
+                )}
+              </div>
+
+              <button
+                type="button"
+                onClick={() => addOccasion()}
+                className="w-full py-2.5 border border-dashed border-pink-500/25 hover:border-pink-400/50 rounded-2xl text-xs font-bold text-pink-200/80 hover:text-pink-100 flex items-center justify-center gap-1.5 transition-colors"
+              >
+                <Plus className="w-3.5 h-3.5" /> Add Custom Occasion
+              </button>
+            </section>
+          );
+        })()}
       </main>
 
       {/* Sticky Save Footer */}

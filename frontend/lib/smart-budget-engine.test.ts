@@ -8,8 +8,10 @@ import {
   getExpectedReserveBalance,
   getIncomeMonthlyEquivalent,
   getMonthlyReserve,
+  getNextMonthOccurrence,
   isItemDueInMonth,
   simulateSmartBudget,
+  suggestOccasionRangeFromTransactions,
   syncSmartBudgetTotals,
 } from './smart-budget-engine';
 
@@ -253,5 +255,171 @@ describe('smart-budget-engine', () => {
     expect(addMonthsToYearMonth('2026-12', 1)).toBe('2027-01');
     expect(addMonthsToYearMonth('2026-12', 3)).toBe('2027-03');
     expect(addMonthsToYearMonth('2027-01', -1)).toBe('2026-12');
+  });
+
+  it('tracks special occasions with runway-aware catch-up math, tag priority, and quiet vs heavy months', () => {
+    const budget: Budget = {
+      id: 'b-occ',
+      name: 'Occasion Plan',
+      budgetMode: 'RECURRING',
+      budgetStrategy: 'SMART',
+      status: 'ACTIVE',
+      householdId: 'h1',
+      smartIncomeSources: [
+        {
+          id: 'inc-1',
+          name: 'Salary',
+          expectedAmount: 100000,
+          isGuaranteed: true,
+          frequency: 'MONTHLY',
+        },
+      ],
+      smartItems: [
+        {
+          id: 'fix-rent',
+          name: 'Rent',
+          bucket: 'FIXED',
+          amountMode: 'EXACT',
+          amount: 20000,
+          cadenceMonths: 1,
+        },
+        {
+          id: 'var-dining',
+          name: 'Groceries & Dining',
+          bucket: 'VARIABLE',
+          amountMode: 'EXACT',
+          amount: 8000,
+          cadenceMonths: 1,
+          categoryId: 'cat-groceries',
+        },
+        {
+          id: 'bill-lic',
+          name: 'LIC',
+          bucket: 'SINKING',
+          amountMode: 'EXACT',
+          amount: 12000,
+          cadenceMonths: 12,
+          nextDueMonth: '2027-08',
+        },
+        {
+          id: 'occ-valentine',
+          name: "Valentine's Day",
+          bucket: 'SINKING',
+          itemKind: 'OCCASION',
+          amountMode: 'RANGE',
+          amount: 6000,
+          minAmount: 3000,
+          maxAmount: 6000,
+          rangeStrategy: 'CONSERVATIVE',
+          cadenceMonths: 12,
+          nextDueMonth: '2027-02',
+          reserveBalanceOffset: 0,
+          matchTags: ["Valentine's Day"],
+        },
+        {
+          id: 'occ-diwali',
+          name: 'Diwali',
+          bucket: 'SINKING',
+          itemKind: 'OCCASION',
+          amountMode: 'RANGE',
+          amount: 24000,
+          minAmount: 12000,
+          maxAmount: 24000,
+          rangeStrategy: 'CONSERVATIVE',
+          cadenceMonths: 12,
+          nextDueMonth: '2027-10',
+          isVariableDate: true,
+          reserveBalanceOffset: 0,
+          matchTags: ['Diwali'],
+        },
+      ],
+    };
+
+    // Jan 2027: Valentine's Day is next month (2 months incl. Jan & Feb) with ₹0 saved!
+    const janSnap = calculateSmartBudgetSnapshot(budget, [], sampleCategories, new Date('2027-01-10'));
+    // Legacy SINKING bill without itemKind stays in sinkingBillItems
+    expect(janSnap.sinkingBillItems.map((i) => i.item.id)).toEqual(['bill-lic']);
+    expect(janSnap.occasionItems.map((i) => i.item.id)).toEqual(['occ-valentine', 'occ-diwali']);
+
+    const valJan = janSnap.occasionItems.find((i) => i.item.id === 'occ-valentine')!;
+    expect(valJan.monthlyPlanned).toBe(500); // steady 12-mo reserve
+    expect(valJan.reserveSavedSoFar).toBe(0); // honest explicit offset
+    expect(valJan.runwayMonthlyNeeded).toBe(3000); // ₹6,000 / 2 months (Jan + Feb)
+    expect(valJan.isCatchUpRequired).toBe(true);
+    expect(janSnap.insights.some((ins) => ins.id === 'occasion-soon-occ-valentine')).toBe(true);
+
+    // Forecast intensity: Feb = HEAVY (Valentine's), Mar = QUIET (0 occasions), Oct = PEAK (Diwali ₹24k)
+    const febM = janSnap.forecast.find((m) => m.yearMonth === '2027-02')!;
+    const marM = janSnap.forecast.find((m) => m.yearMonth === '2027-03')!;
+    const octM = janSnap.forecast.find((m) => m.yearMonth === '2027-10')!;
+    expect(febM.occasionSpendDue).toBe(6000);
+    expect(febM.monthIntensity).toBe('HEAVY');
+    expect(marM.occasionSpendDue).toBe(0);
+    expect(marM.monthIntensity).toBe('QUIET');
+    expect(octM.occasionSpendDue).toBe(24000);
+    expect(octM.monthIntensity).toBe('PEAK');
+
+    // March 2027: Quiet month insight fires!
+    const marSnap = calculateSmartBudgetSnapshot(budget, [], sampleCategories, new Date('2027-03-10'));
+    expect(marSnap.isQuietMonth).toBe(true);
+    expect(marSnap.insights.some((ins) => ins.id === 'occasion-quiet-month')).toBe(true);
+
+    // Feb 2027: A dinner tagged "Valentine's Day" inside cat-groceries matches OCCASION, NOT variable!
+    const febTxs: Transaction[] = [
+      {
+        id: 'tx-val-dinner',
+        amount: 4500,
+        type: 'EXPENSE',
+        description: 'Special Dinner',
+        date: '2027-02-14T20:00:00Z',
+        accountId: 'a1',
+        householdId: 'h1',
+        categoryId: 'cat-groceries',
+        tags: ["Valentine's Day"],
+      },
+    ];
+    const febSnap = calculateSmartBudgetSnapshot(budget, febTxs, sampleCategories, new Date('2027-02-15'));
+    const valFeb = febSnap.occasionItems.find((i) => i.item.id === 'occ-valentine')!;
+    expect(valFeb.actualSpent).toBe(4500);
+    expect(valFeb.status).toBe('SAVED_BUFFER'); // ₹4,500 vs ₹6,000 ceiling
+    expect(valFeb.varianceFromCeiling).toBe(1500);
+    expect(febSnap.actualVariableSpent).toBe(0); // zero double-counting!
+  });
+
+  it('suggests next occurrence month and learns occasion ranges from past tagged transactions', () => {
+    const ref = new Date('2027-01-15');
+    expect(getNextMonthOccurrence(1, ref)).toBe('2027-02'); // Feb upcoming this year
+    expect(getNextMonthOccurrence(0, ref)).toBe('2027-01'); // Jan current month
+    expect(getNextMonthOccurrence(1, new Date('2027-03-15'))).toBe('2028-02'); // Next year
+
+    const historyTxs: Transaction[] = [
+      {
+        id: 'h1',
+        amount: 12000,
+        type: 'EXPENSE',
+        description: 'Festive clothes',
+        date: '2026-10-25T10:00:00Z',
+        accountId: 'a1',
+        householdId: 'h1',
+        tags: ['Diwali'],
+      },
+      {
+        id: 'h2',
+        amount: 6000,
+        type: 'EXPENSE',
+        description: 'Sweets and crackers',
+        date: '2026-10-29T10:00:00Z',
+        accountId: 'a1',
+        householdId: 'h1',
+        tags: ['Deepavali'],
+      },
+    ];
+    const suggestion = suggestOccasionRangeFromTransactions(['Diwali', 'Deepavali'], historyTxs, ref);
+    expect(suggestion).not.toBeNull();
+    expect(suggestion!.totalSpent).toBe(18000);
+    expect(suggestion!.count).toBe(2);
+    expect(suggestion!.yearLabel).toBe('2026');
+    expect(suggestion!.suggestedMin).toBeLessThan(18000);
+    expect(suggestion!.suggestedMax).toBeGreaterThan(18000);
   });
 });

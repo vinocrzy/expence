@@ -276,6 +276,7 @@ export interface SmartIncomeSource {
 }
 
 export type SmartItemBucket = 'FIXED' | 'VARIABLE' | 'SINKING' | 'DEBT' | 'INVESTMENT';
+export type SmartItemKind = 'BILL' | 'OCCASION';
 export type SmartAmountMode = 'EXACT' | 'RANGE';
 export type SmartRangeStrategy = 'CONSERVATIVE' | 'AVERAGE' | 'MINIMUM';
 export type SmartCadenceMonths = 1 | 2 | 3 | 6 | 12;
@@ -284,6 +285,8 @@ export interface SmartBudgetItem {
   id: string;
   name: string;
   bucket: SmartItemBucket;
+  /** Optional subtype for SINKING items: 'BILL' (default, e.g. EB/LIC) or 'OCCASION' (e.g. Valentine's, Diwali, Anniversary) */
+  itemKind?: SmartItemKind;
   amountMode: SmartAmountMode;
   /** Used when amountMode === 'EXACT' (or as fallback target) */
   amount: number;
@@ -298,12 +301,16 @@ export interface SmartBudgetItem {
   nextDueMonth?: string;
   /** Optional day of month bill is due (1-31) */
   dueDay?: number;
+  /** true for floating-date festivals (e.g. Diwali, Pongal, Eid) whose month may shift yearly */
+  isVariableDate?: boolean;
   /** Optional linked EXPENSE category ID */
   categoryId?: string;
   /** Optional linked sub-category ID (e.g. Groceries > Fruits) */
   subCategoryId?: string;
   /** Optional keywords for smart offline description matching (e.g. ['eb', 'tneb']) */
   matchKeywords?: string[];
+  /** Optional tags matched against Transaction.tags (case-insensitive) to avoid double-counting occasions */
+  matchTags?: string[];
   /** Already saved reserve balance when setting up mid-cycle */
   reserveBalanceOffset?: number;
   isEssential?: boolean;

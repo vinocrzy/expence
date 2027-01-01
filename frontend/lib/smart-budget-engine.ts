@@ -41,6 +41,9 @@ export const INCOME_FREQUENCY_MONTHS: Record<SmartIncomeFrequency, number> = {
   YEARLY: 12,
 };
 
+export const isOccasionItem = (item: SmartBudgetItem): boolean =>
+  item.bucket === 'SINKING' && item.itemKind === 'OCCASION';
+
 export const CADENCE_LABELS: Record<SmartCadenceMonths, string> = {
   1: 'Monthly',
   2: 'Every 2 months',
@@ -273,6 +276,7 @@ interface ExpensePieceRef {
   categoryId: string;
   subCategoryId?: string;
   text: string;
+  normalizedTags: string[];
 }
 
 const matchesKeyword = (text: string, keywords?: string[]): boolean => {
@@ -283,15 +287,38 @@ const matchesKeyword = (text: string, keywords?: string[]): boolean => {
   });
 };
 
+const matchesTag = (normalizedTxTags: string[], item: SmartBudgetItem): boolean => {
+  if (normalizedTxTags.length === 0) return false;
+  const candidateTags: string[] = [...(item.matchTags ?? [])];
+  // Auto-match occasion name against transaction tags even if user didn't add explicit matchTags
+  if (isOccasionItem(item) && item.name.trim()) {
+    candidateTags.push(item.name);
+  }
+  if (candidateTags.length === 0) return false;
+  return candidateTags.some((raw) => {
+    const target = normalizeText(raw);
+    if (target.length < 2) return false;
+    return normalizedTxTags.some(
+      (txTag) =>
+        txTag === target ||
+        (target.length >= 3 && (txTag.includes(target) || target.includes(txTag))),
+    );
+  });
+};
+
 /**
  * Scores how well a single expense piece matches a SmartBudgetItem.
- * Higher score wins so specific matches (sub-category + keyword) always beat
- * broad parent-category matches (e.g. "Groceries › Fruits" beats "Groceries").
+ * Higher score wins so tag matches (e.g. "Valentine's Day") and specific sub-category
+ * matches always beat broad parent-category matches — preventing double-counting!
  */
 function scorePieceMatch(piece: ExpensePieceRef, item: SmartBudgetItem): number {
   const hasCat = Boolean(item.categoryId);
   const hasSub = Boolean(item.subCategoryId);
   const hasKw = Boolean(item.matchKeywords && item.matchKeywords.length > 0);
+
+  // Highest priority: explicit occasion/event tag match (so a Valentine's dinner tagged
+  // "Valentine's Day" fills the occasion fund instead of inflating normal Dining!)
+  if (matchesTag(piece.normalizedTags, item)) return 120;
 
   const subMatches = hasSub && piece.subCategoryId === item.subCategoryId;
   const catMatches = hasCat && piece.categoryId === item.categoryId;
@@ -379,6 +406,12 @@ export interface SmartItemSnapshot {
   /** Sinking fund projected reserve ready (offset + accrued slices up to viewed month) */
   reserveSavedSoFar: number;
   reserveShortfall: number;
+  /** true when item is a SINKING item with itemKind === 'OCCASION' */
+  isOccasion: boolean;
+  /** Runway-aware monthly save needed from NOW until due month (fixes short first-year runway like Jan -> Feb!) */
+  runwayMonthlyNeeded: number;
+  /** true when runwayMonthlyNeeded is meaningfully above the steady smoothed monthly reserve */
+  isCatchUpRequired: boolean;
   status: SmartItemStatus;
   matchedTransactions: Transaction[];
 }
@@ -386,11 +419,21 @@ export interface SmartItemSnapshot {
 export interface SmartInsight {
   id: string;
   severity: 'success' | 'info' | 'warning' | 'danger';
-  category: 'STRESS_TEST' | 'SPIKE' | 'PACING' | 'VARIANCE' | 'INCOME' | 'SAVINGS' | 'UNPLANNED';
+  category:
+    | 'STRESS_TEST'
+    | 'SPIKE'
+    | 'PACING'
+    | 'VARIANCE'
+    | 'INCOME'
+    | 'SAVINGS'
+    | 'UNPLANNED'
+    | 'OCCASION';
   title: string;
   description: string;
   metric?: string;
 }
+
+export type SmartMonthIntensity = 'QUIET' | 'NORMAL' | 'HEAVY' | 'PEAK';
 
 export interface SmartMonthForecast {
   yearMonth: string;
@@ -399,11 +442,20 @@ export interface SmartMonthForecast {
   guaranteedIncome: number;
   fixedOutflow: number;
   variableOutflow: number;
+  /** Fixed + Debt + Variable + Investment (base non-sinking monthly outflow for stacked bars) */
+  nonSinkingOutflow: number;
   /** Actual periodic bills due in this month (creates cashflow spikes!) */
   sinkingBillsDue: number;
-  /** Smoothed monthly reserve contribution */
+  /** Essential non-occasion periodic bills due this month (e.g. EB, LIC) */
+  essentialSinkingBillsDue: number;
+  /** Special occasion spending due this month (e.g. Valentine's Day, Diwali, Anniversary) */
+  occasionSpendDue: number;
+  /** Smoothed monthly reserve contribution (bills + occasions) */
   sinkingReserveContribution: number;
+  /** Smoothed monthly reserve contribution for occasions alone */
+  occasionReserveContribution: number;
   dueBillNames: string[];
+  dueOccasionNames: string[];
   /** Total cash leaving bank account this month */
   totalCashOutflow: number;
   /** Smoothed monthly budget cost */
@@ -411,7 +463,9 @@ export interface SmartMonthForecast {
   netCashflow: number;
   netCashflowBaseOnly: number;
   isSpikeMonth: boolean;
-  /** Running reserve pool balance after paying due bills */
+  /** Relative month intensity badge: QUIET (low spend), NORMAL, HEAVY, or PEAK */
+  monthIntensity: SmartMonthIntensity;
+  /** Running reserve pool balance after paying due bills & occasions */
   reservePoolBalance: number;
 }
 
@@ -436,6 +490,10 @@ export interface SmartBudgetSnapshot {
   fixedItems: SmartItemSnapshot[];
   variableItems: SmartItemSnapshot[];
   sinkingItems: SmartItemSnapshot[];
+  /** Essential non-occasion sinking bills (e.g. EB, LIC) */
+  sinkingBillItems: SmartItemSnapshot[];
+  /** Special occasions & seasonal goals (e.g. New Year, Valentine's, Diwali, Anniversary) */
+  occasionItems: SmartItemSnapshot[];
   debtItems: SmartItemSnapshot[];
   investmentItems: SmartItemSnapshot[];
 
@@ -447,6 +505,16 @@ export interface SmartBudgetSnapshot {
   sinkingReserveTotal: number;
   sinkingReserveAvgTotal: number;
   sinkingBillsDueThisMonth: number;
+  /** Monthly smoothed reserve for essential periodic bills only */
+  billSinkingReserveTotal: number;
+  /** Monthly smoothed reserve for special occasions only */
+  occasionReserveTotal: number;
+  /** Runway-aware monthly save needed across upcoming unfunded occasions */
+  occasionRunwayMonthlyTotal: number;
+  /** Occasion spend scheduled in the viewed month */
+  occasionDueThisMonth: number;
+  /** Essential periodic bill spend scheduled in the viewed month */
+  billSinkingDueThisMonth: number;
   debtTotal: number;
   investmentTotal: number;
 
@@ -505,6 +573,14 @@ export interface SmartBudgetSnapshot {
   isBaseIncomeSelfSufficient: boolean;
   /** Upcoming spike warning inside next 3 months, if any */
   nextSpikeMonth: SmartMonthForecast | null;
+  /** true when user has occasions planned and this month has no occasions or bill spike */
+  isQuietMonth: boolean;
+  /** Soonest upcoming (or current-month) occasion snapshot */
+  nextOccasion: SmartItemSnapshot | null;
+  /** Next quiet month (0 occasions due) in the 12-month forecast */
+  nextQuietMonth: SmartMonthForecast | null;
+  /** Minimum projected reserve pool balance across the 12-month horizon */
+  occasionPoolMinBalance: number;
 
   insights: SmartInsight[];
   forecast: SmartMonthForecast[];
@@ -649,6 +725,7 @@ export function calculateSmartBudgetSnapshot(
           categoryId: piece.categoryId,
           subCategoryId: piece.subCategoryId,
           text: normalizeText(`${tx.description || ''} ${piece.note || ''}`),
+          normalizedTags: (tx.tags ?? []).map(normalizeText).filter(Boolean),
         };
 
         let bestItem: SmartBudgetItem | null = null;
@@ -703,17 +780,45 @@ export function calculateSmartBudgetSnapshot(
     const expectedRes = getExpectedReserveBalance(item, yearMonth, strategyOverride);
     const nextDueYM = getNextDueYearMonth(item, yearMonth);
 
-    // Reserve saved: user's starting offset + accrued slices (minus paid this month if due & paid)
+    const isOccasion = isOccasionItem(item);
+
+    // Reserve saved:
+    //  • For regular BILL sinking funds: user's starting offset + accrued slices (unchanged legacy math)
+    //  • For OCCASION items with explicit reserveBalanceOffset: use actual offset honestly so a
+    //    newly added Feb Valentine's plan in Jan shows ₹0 saved & catch-up runway instead of pretending
+    //    you already saved 11/12 months!
     const baseReserve = Math.max(0, Number(item.reserveBalanceOffset) || 0);
-    const rawReserve = item.bucket === 'SINKING'
-      ? Math.min(occurrenceTarget, baseReserve + expectedRes.expectedSaved)
-      : monthlyPlanned;
+    const hasExplicitOccasionOffset = isOccasion && item.reserveBalanceOffset !== undefined;
+    const rawReserve =
+      item.bucket === 'SINKING'
+        ? hasExplicitOccasionOffset
+          ? Math.min(occurrenceTarget, baseReserve)
+          : Math.min(occurrenceTarget, baseReserve + expectedRes.expectedSaved)
+        : monthlyPlanned;
     const reserveSavedSoFar =
       item.bucket === 'SINKING' && isDueThisMonth && actualSpent > 0
         ? Math.max(0, roundRupee(rawReserve - actualSpent))
         : roundRupee(rawReserve);
     const reserveShortfall =
-      item.bucket === 'SINKING' ? Math.max(0, occurrenceTarget - reserveSavedSoFar) : 0;
+      item.bucket === 'SINKING'
+        ? isDueThisMonth && actualSpent > 0
+          ? 0
+          : Math.max(0, occurrenceTarget - reserveSavedSoFar)
+        : 0;
+
+    // Runway-aware monthly save needed from NOW until due month (inclusive of due month)
+    const monthsLeftInclNow = Math.max(1, expectedRes.monthsUntilDue + 1);
+    const runwayMonthlyNeeded =
+      item.bucket === 'SINKING'
+        ? isDueThisMonth && actualSpent > 0
+          ? 0
+          : roundRupee(reserveShortfall / monthsLeftInclNow)
+        : monthlyPlanned;
+    const isCatchUpRequired =
+      item.bucket === 'SINKING' &&
+      !(isDueThisMonth && actualSpent > 0) &&
+      reserveShortfall > 0 &&
+      runwayMonthlyNeeded > monthlyPlanned * 1.15;
 
     // Relevant comparison target
     const targetForStatus =
@@ -774,6 +879,9 @@ export function calculateSmartBudgetSnapshot(
       nextDueYM,
       reserveSavedSoFar,
       reserveShortfall,
+      isOccasion,
+      runwayMonthlyNeeded,
+      isCatchUpRequired,
       status,
       matchedTransactions: match.txs,
     };
@@ -782,6 +890,10 @@ export function calculateSmartBudgetSnapshot(
   const fixedItems = items.filter((i) => i.bucket === 'FIXED').map(buildSnapshot);
   const variableItems = items.filter((i) => i.bucket === 'VARIABLE').map(buildSnapshot);
   const sinkingItems = items.filter((i) => i.bucket === 'SINKING').map(buildSnapshot);
+  const sinkingBillItems = sinkingItems.filter((s) => !s.isOccasion);
+  const occasionItems = sinkingItems
+    .filter((s) => s.isOccasion)
+    .sort((a, b) => a.monthsUntilDue - b.monthsUntilDue);
   const debtItems = items.filter((i) => i.bucket === 'DEBT').map(buildSnapshot);
   const investmentItems = items.filter((i) => i.bucket === 'INVESTMENT').map(buildSnapshot);
 
@@ -796,6 +908,18 @@ export function calculateSmartBudgetSnapshot(
     0,
   );
   const sinkingBillsDueThisMonth = sinkingItems
+    .filter((x) => x.isDueThisMonth)
+    .reduce((s, x) => s + x.occurrenceTarget, 0);
+  const billSinkingReserveTotal = sinkingBillItems.reduce((s, x) => s + x.monthlyPlanned, 0);
+  const occasionReserveTotal = occasionItems.reduce((s, x) => s + x.monthlyPlanned, 0);
+  const occasionRunwayMonthlyTotal = occasionItems.reduce(
+    (s, x) => s + x.runwayMonthlyNeeded,
+    0,
+  );
+  const occasionDueThisMonth = occasionItems
+    .filter((x) => x.isDueThisMonth)
+    .reduce((s, x) => s + x.occurrenceTarget, 0);
+  const billSinkingDueThisMonth = sinkingBillItems
     .filter((x) => x.isDueThisMonth)
     .reduce((s, x) => s + x.occurrenceTarget, 0);
   const debtTotal = debtItems.reduce((s, x) => s + x.monthlyPlanned, 0);
@@ -903,33 +1027,69 @@ export function calculateSmartBudgetSnapshot(
   // Seed reserve pool with already-accumulated expected reserves prior to this month
   // (plus user offsets) so the pool shows how sinking funds smooth every spike cleanly.
   let runningPool = sinkingItems.reduce((sum, s) => {
+    const offset = Math.max(0, Number(s.item.reserveBalanceOffset) || 0);
+    // For occasions with explicit reserveBalanceOffset, trust the honest saved balance
+    if (s.isOccasion && s.item.reserveBalanceOffset !== undefined) {
+      return sum + offset;
+    }
     const cadence = Math.max(1, Number(s.item.cadenceMonths) || 1);
     const monthsUntil = s.monthsUntilDue;
     const preSlices = Math.max(0, cadence - monthsUntil - 1);
     const exactPre = preSlices * getExactMonthlyReserve(s.item, strategyOverride);
-    const offset = Math.max(0, Number(s.item.reserveBalanceOffset) || 0);
     return sum + exactPre + offset;
   }, 0);
+
+  const nonSinkingOutflow = fixedTotal + debtTotal + variableTotal + investmentTotal;
+  const avgOccasionPerOccurrence =
+    occasionItems.length > 0
+      ? occasionItems.reduce((s, o) => s + o.occurrenceTarget, 0) / occasionItems.length
+      : 0;
+  let occasionPoolMinBalance = Number.POSITIVE_INFINITY;
 
   for (let mOffset = 0; mOffset < 12; mOffset++) {
     const ym = addMonthsToYearMonth(yearMonth, mOffset);
     const dueBills = sinkingItems.filter((s) =>
       isItemDueInMonth(s.item, ym, yearMonth),
     );
-    const sinkingBillsDue = dueBills.reduce((s, b) => s + b.occurrenceTarget, 0);
+    const dueEssentialBills = dueBills.filter((b) => !b.isOccasion);
+    const dueOccasions = dueBills.filter((b) => b.isOccasion);
+
+    const essentialSinkingBillsDue = dueEssentialBills.reduce(
+      (s, b) => s + b.occurrenceTarget,
+      0,
+    );
+    const occasionSpendDue = dueOccasions.reduce((s, b) => s + b.occurrenceTarget, 0);
+    const sinkingBillsDue = essentialSinkingBillsDue + occasionSpendDue;
+
     const exactReserveAdd = sinkingItems.reduce(
       (s, b) => s + getExactMonthlyReserve(b.item, strategyOverride),
       0,
     );
     runningPool = runningPool + exactReserveAdd - sinkingBillsDue;
+    if (runningPool < occasionPoolMinBalance) {
+      occasionPoolMinBalance = runningPool;
+    }
 
-    const totalCashOutflow =
-      fixedTotal + debtTotal + variableTotal + sinkingBillsDue + investmentTotal;
+    const totalCashOutflow = nonSinkingOutflow + sinkingBillsDue;
     const smoothedOutflow = monthlyPlannedOutflow;
-    // Spike month = actual sinking bills due exceed the smoothed monthly reserve by >= 20%
+    // Spike month = actual sinking bills + occasions due exceed smoothed monthly reserve significantly
     const isSpikeMonth =
       sinkingBillsDue > 0 &&
       (dueBills.length >= 2 || sinkingBillsDue >= sinkingReserveTotal * 1.25);
+
+    // Month Intensity (highlights Quiet months like March vs Heavy/Peak like Feb or Diwali!)
+    let monthIntensity: SmartMonthIntensity = 'NORMAL';
+    if (
+      dueOccasions.length >= 2 ||
+      (occasionSpendDue > 0 && occasionSpendDue >= Math.max(avgOccasionPerOccurrence * 1.3, occasionReserveTotal * 3)) ||
+      (occasionSpendDue > 0 && isSpikeMonth && essentialSinkingBillsDue > 0)
+    ) {
+      monthIntensity = 'PEAK';
+    } else if (occasionSpendDue > 0 || isSpikeMonth) {
+      monthIntensity = 'HEAVY';
+    } else if (occasionItems.length > 0 && occasionSpendDue === 0) {
+      monthIntensity = 'QUIET';
+    }
 
     forecast.push({
       yearMonth: ym,
@@ -938,22 +1098,43 @@ export function calculateSmartBudgetSnapshot(
       guaranteedIncome: guaranteedIncomeTotal,
       fixedOutflow: fixedTotal,
       variableOutflow: variableTotal,
+      nonSinkingOutflow,
       sinkingBillsDue,
+      essentialSinkingBillsDue,
+      occasionSpendDue,
       sinkingReserveContribution: sinkingReserveTotal,
+      occasionReserveContribution: occasionReserveTotal,
       dueBillNames: dueBills.map((b) => b.item.name),
+      dueOccasionNames: dueOccasions.map((b) => b.item.name),
       totalCashOutflow,
       smoothedOutflow,
       netCashflow: roundRupee(expectedIncomeTotal - totalCashOutflow),
       netCashflowBaseOnly: roundRupee(guaranteedIncomeTotal - totalCashOutflow),
       isSpikeMonth,
+      monthIntensity,
       reservePoolBalance: roundRupee(runningPool),
     });
   }
+
+  occasionPoolMinBalance = Number.isFinite(occasionPoolMinBalance)
+    ? roundRupee(occasionPoolMinBalance)
+    : 0;
 
   const nextSpikeMonth =
     forecast.slice(0, 6).find((m) => m.isSpikeMonth) ??
     forecast.find((m) => m.isSpikeMonth) ??
     null;
+  const currentForecast = forecast[0] ?? null;
+  const isQuietMonth =
+    occasionItems.length > 0 &&
+    occasionDueThisMonth === 0 &&
+    !(currentForecast?.isSpikeMonth ?? false);
+  const nextOccasion =
+    occasionItems.find((o) => !(o.isDueThisMonth && o.actualSpent > 0)) ??
+    occasionItems[0] ??
+    null;
+  const nextQuietMonth =
+    forecast.slice(1).find((m) => m.monthIntensity === 'QUIET') ?? null;
 
   // ── 6. Smart Actionable Insights ──────────────────────────────────────────
   const insights: SmartInsight[] = [];
@@ -1013,22 +1194,91 @@ export function calculateSmartBudgetSnapshot(
     });
   }
 
+  // C2. Special Occasion awareness (Quiet month opportunity, upcoming countdown, pool shortfall)
+  if (occasionItems.length > 0) {
+    // 1. Pre-occasion countdown for any occasion within 2 months
+    const soonOccasion = occasionItems.find(
+      (o) => o.monthsUntilDue <= 2 && !(o.isDueThisMonth && o.actualSpent > 0),
+    );
+    if (soonOccasion) {
+      const timing =
+        soonOccasion.monthsUntilDue === 0
+          ? 'this month'
+          : soonOccasion.monthsUntilDue === 1
+          ? 'next month'
+          : `in ${soonOccasion.monthsUntilDue} months`;
+      const shortfallMsg =
+        soonOccasion.reserveShortfall > 0
+          ? soonOccasion.isCatchUpRequired
+            ? `Saved ₹${soonOccasion.reserveSavedSoFar.toLocaleString('en-IN')} of ₹${soonOccasion.occurrenceTarget.toLocaleString('en-IN')} — set aside ₹${soonOccasion.runwayMonthlyNeeded.toLocaleString('en-IN')}/mo to be fully ready (steady rate after: ₹${soonOccasion.monthlyPlanned.toLocaleString('en-IN')}/mo).`
+            : `Saved ₹${soonOccasion.reserveSavedSoFar.toLocaleString('en-IN')} of ₹${soonOccasion.occurrenceTarget.toLocaleString('en-IN')} — ₹${soonOccasion.runwayMonthlyNeeded.toLocaleString('en-IN')}/mo keeps you on track.`
+          : `Fully funded at ₹${soonOccasion.reserveSavedSoFar.toLocaleString('en-IN')} — your regular monthly budget stays protected.`;
+      insights.push({
+        id: `occasion-soon-${soonOccasion.item.id}`,
+        severity: soonOccasion.isCatchUpRequired
+          ? 'warning'
+          : soonOccasion.reserveShortfall === 0
+          ? 'success'
+          : 'info',
+        category: 'OCCASION',
+        title: `${soonOccasion.item.name} is ${timing} (${formatYearMonthLabel(soonOccasion.nextDueYM)})`,
+        description: shortfallMsg,
+        metric:
+          soonOccasion.reserveShortfall > 0
+            ? `₹${soonOccasion.runwayMonthlyNeeded.toLocaleString('en-IN')}/mo`
+            : 'Funded',
+      });
+    }
+
+    // 2. Quiet-Month Opportunity (e.g. March has 0 occasions!)
+    if (isQuietMonth && nextOccasion) {
+      const nextLabel = formatYearMonthLabel(nextOccasion.nextDueYM);
+      insights.push({
+        id: 'occasion-quiet-month',
+        severity: 'success',
+        category: 'OCCASION',
+        title: `${formatYearMonthLabel(yearMonth, 'long')} is a quiet month`,
+        description: `No special occasions scheduled this month — great window to pre-fund ${nextOccasion.item.name} (₹${nextOccasion.occurrenceTarget.toLocaleString('en-IN')} in ${nextLabel}) or boost your Piggy Bank.`,
+        metric: 'Low Spend',
+      });
+    }
+
+    // 3. Occasion/Sinking Pool shortfall warning if 12-month pool dips negative
+    if (occasionPoolMinBalance < -100) {
+      const lowestMonth = forecast.reduce((minM, m) =>
+        m.reservePoolBalance < minM.reservePoolBalance ? m : minM,
+      );
+      insights.push({
+        id: 'occasion-pool-dip',
+        severity: 'warning',
+        category: 'OCCASION',
+        title: `Reserve pool dips negative in ${lowestMonth.label}`,
+        description: `Upcoming bills & occasions push your pool to -₹${Math.abs(lowestMonth.reservePoolBalance).toLocaleString('en-IN')}. Add a starting reserve offset or increase monthly occasion savings ahead of ${lowestMonth.label}.`,
+        metric: `-₹${Math.abs(lowestMonth.reservePoolBalance).toLocaleString('en-IN')}`,
+      });
+    }
+  }
+
   // D. Variable range buffer savings (e.g. EB bill ₹3,600 vs ₹5,000 ceiling!)
   for (const s of sinkingItems) {
     if (s.status === 'SAVED_BUFFER' && s.varianceFromCeiling > 0) {
       insights.push({
         id: `buffer-${s.item.id}`,
         severity: 'success',
-        category: 'VARIANCE',
-        title: `${s.item.name} came in under budget`,
-        description: `Paid ₹${s.actualSpent.toLocaleString('en-IN')} against your ₹${s.occurrenceMax.toLocaleString('en-IN')} ceiling — ₹${s.varianceFromCeiling.toLocaleString('en-IN')} buffer freed up!`,
+        category: s.isOccasion ? 'OCCASION' : 'VARIANCE',
+        title: s.isOccasion
+          ? `${s.item.name} finished under budget!`
+          : `${s.item.name} came in under budget`,
+        description: s.isOccasion
+          ? `Spent ₹${s.actualSpent.toLocaleString('en-IN')} against your ₹${s.occurrenceMax.toLocaleString('en-IN')} ceiling — ₹${s.varianceFromCeiling.toLocaleString('en-IN')} stays in your Occasion Pool for the next celebration!`
+          : `Paid ₹${s.actualSpent.toLocaleString('en-IN')} against your ₹${s.occurrenceMax.toLocaleString('en-IN')} ceiling — ₹${s.varianceFromCeiling.toLocaleString('en-IN')} buffer freed up!`,
         metric: `+₹${s.varianceFromCeiling.toLocaleString('en-IN')}`,
       });
     } else if (s.status === 'OVER_BUDGET') {
       insights.push({
         id: `over-${s.item.id}`,
         severity: 'danger',
-        category: 'VARIANCE',
+        category: s.isOccasion ? 'OCCASION' : 'VARIANCE',
         title: `${s.item.name} exceeded planned ceiling`,
         description: `Paid ₹${s.actualSpent.toLocaleString('en-IN')} vs ₹${s.occurrenceMax.toLocaleString('en-IN')} target (+₹${(s.actualSpent - s.occurrenceMax).toLocaleString('en-IN')}). Consider raising its range max.`,
         metric: `-₹${(s.actualSpent - s.occurrenceMax).toLocaleString('en-IN')}`,
@@ -1123,6 +1373,8 @@ export function calculateSmartBudgetSnapshot(
     fixedItems,
     variableItems,
     sinkingItems,
+    sinkingBillItems,
+    occasionItems,
     debtItems,
     investmentItems,
     fixedTotal,
@@ -1132,6 +1384,11 @@ export function calculateSmartBudgetSnapshot(
     sinkingReserveTotal,
     sinkingReserveAvgTotal,
     sinkingBillsDueThisMonth,
+    billSinkingReserveTotal,
+    occasionReserveTotal,
+    occasionRunwayMonthlyTotal,
+    occasionDueThisMonth,
+    billSinkingDueThisMonth,
     debtTotal,
     investmentTotal,
     livingExpenseOutflow,
@@ -1172,6 +1429,10 @@ export function calculateSmartBudgetSnapshot(
     liveNetCashflow,
     isBaseIncomeSelfSufficient,
     nextSpikeMonth,
+    isQuietMonth,
+    nextOccasion,
+    nextQuietMonth,
+    occasionPoolMinBalance,
     insights,
     forecast,
   };
@@ -1624,4 +1885,190 @@ export function buildSmartTemplates(
       },
     },
   ];
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// SPECIAL OCCASIONS PRESETS & "LEARN FROM LAST YEAR" HELPERS
+// ─────────────────────────────────────────────────────────────────────────────
+
+export interface OccasionPreset {
+  id: string;
+  name: string;
+  /** Default 0-indexed month (0 = Jan ... 11 = Dec) */
+  defaultMonth: number;
+  minAmount: number;
+  maxAmount: number;
+  isVariableDate: boolean;
+  matchTags: string[];
+  matchKeywords: string[];
+  notes: string;
+}
+
+export const OCCASION_PRESETS: OccasionPreset[] = [
+  {
+    id: 'new-year',
+    name: 'New Year',
+    defaultMonth: 0,
+    minAmount: 3000,
+    maxAmount: 6000,
+    isVariableDate: false,
+    matchTags: ['New Year', 'NYE'],
+    matchKeywords: ['new year', 'nye'],
+    notes: 'Celebration, dinner, and gifts at the start of the year.',
+  },
+  {
+    id: 'pongal',
+    name: 'Pongal / Sankranti',
+    defaultMonth: 0,
+    minAmount: 4000,
+    maxAmount: 8000,
+    isVariableDate: true,
+    matchTags: ['Pongal', 'Sankranti'],
+    matchKeywords: ['pongal', 'sankranti'],
+    notes: 'Harvest festival shopping, sweets, and family gifts.',
+  },
+  {
+    id: 'valentines-day',
+    name: "Valentine's Day",
+    defaultMonth: 1,
+    minAmount: 3000,
+    maxAmount: 6000,
+    isVariableDate: false,
+    matchTags: ["Valentine's Day", 'Valentine'],
+    matchKeywords: ['valentine', 'rose', 'date night'],
+    notes: 'Gifts, flowers, and dinner — keep your Feb budget protected!',
+  },
+  {
+    id: 'wedding-anniversary',
+    name: 'Wedding Anniversary',
+    defaultMonth: 5,
+    minAmount: 5000,
+    maxAmount: 12000,
+    isVariableDate: false,
+    matchTags: ['Anniversary', 'Wedding Anniversary'],
+    matchKeywords: ['anniversary'],
+    notes: 'Update Next Due Month to match your anniversary month.',
+  },
+  {
+    id: 'birthday',
+    name: 'Birthday Celebration',
+    defaultMonth: 6,
+    minAmount: 3000,
+    maxAmount: 8000,
+    isVariableDate: false,
+    matchTags: ['Birthday'],
+    matchKeywords: ['birthday', 'bday', 'cake'],
+    notes: 'Update Next Due Month to your target birthday month.',
+  },
+  {
+    id: 'diwali',
+    name: 'Diwali',
+    defaultMonth: 9,
+    minAmount: 12000,
+    maxAmount: 25000,
+    isVariableDate: true,
+    matchTags: ['Diwali', 'Deepavali'],
+    matchKeywords: ['diwali', 'deepavali', 'cracker', 'sweets'],
+    notes: 'Floating festival date (Oct/Nov) — update Next Due Month each year.',
+  },
+  {
+    id: 'christmas',
+    name: 'Christmas',
+    defaultMonth: 11,
+    minAmount: 4000,
+    maxAmount: 8000,
+    isVariableDate: false,
+    matchTags: ['Christmas', 'Xmas'],
+    matchKeywords: ['christmas', 'xmas', 'santa'],
+    notes: 'Gifts, treats, and year-end celebrations.',
+  },
+  {
+    id: 'annual-trip',
+    name: 'Annual Trip / Holiday',
+    defaultMonth: 10,
+    minAmount: 15000,
+    maxAmount: 30000,
+    isVariableDate: true,
+    matchTags: ['Trip', 'Vacation', 'Holiday'],
+    matchKeywords: ['trip', 'vacation', 'flight', 'hotel', 'resort'],
+    notes: 'Save gradually all year for a stress-free getaway.',
+  },
+];
+
+/**
+ * Returns the next YYYY-MM on or after `refDate`'s month for the given 0-indexed month (0=Jan..11=Dec).
+ */
+export function getNextMonthOccurrence(
+  targetMonth0Indexed: number,
+  refDate: Date = new Date(),
+): string {
+  const safeMonth = ((targetMonth0Indexed % 12) + 12) % 12;
+  const curMonth = refDate.getMonth();
+  const year = safeMonth >= curMonth ? refDate.getFullYear() : refDate.getFullYear() + 1;
+  return `${year}-${String(safeMonth + 1).padStart(2, '0')}`;
+}
+
+export interface OccasionHistorySuggestion {
+  totalSpent: number;
+  count: number;
+  suggestedMin: number;
+  suggestedMax: number;
+  yearLabel: string;
+}
+
+/**
+ * Scans past EXPENSE transactions matching an occasion's tags or keywords
+ * and suggests a realistic min–max budget range ("Learn from last year").
+ */
+export function suggestOccasionRangeFromTransactions(
+  matchTerms: string[],
+  transactions: Transaction[],
+  refDate: Date = new Date(),
+): OccasionHistorySuggestion | null {
+  const normalizedTerms = matchTerms.map(normalizeText).filter((t) => t.length >= 2);
+  if (normalizedTerms.length === 0 || transactions.length === 0) return null;
+
+  const cutoff = new Date(refDate);
+  cutoff.setMonth(cutoff.getMonth() - 18);
+
+  const matching = transactions.filter((tx) => {
+    if (tx.type !== 'EXPENSE') return false;
+    const d = new Date(tx.date);
+    if (Number.isNaN(d.getTime()) || d < cutoff || d > refDate) return false;
+    const normTags = (tx.tags ?? []).map(normalizeText).filter(Boolean);
+    const normDesc = normalizeText(tx.description || '');
+    return normalizedTerms.some(
+      (term) =>
+        normTags.some((tg) => tg === term || (term.length >= 3 && (tg.includes(term) || term.includes(tg)))) ||
+        (term.length >= 3 && normDesc.includes(term)),
+    );
+  });
+
+  if (matching.length === 0) return null;
+
+  // Group by calendar year and use the most recent year with spend
+  const byYear = new Map<number, number[]>();
+  for (const tx of matching) {
+    const yr = new Date(tx.date).getFullYear();
+    const list = byYear.get(yr) ?? [];
+    list.push(Number(tx.amount) || 0);
+    byYear.set(yr, list);
+  }
+  const latestYear = Math.max(...byYear.keys());
+  const amounts = byYear.get(latestYear) ?? [];
+  const totalSpent = roundRupee(amounts.reduce((s, a) => s + a, 0));
+  if (totalSpent <= 0) return null;
+
+  // Round suggested range nicely to nearest ₹500
+  const round500 = (n: number) => Math.max(500, Math.round(n / 500) * 500);
+  const suggestedMin = round500(totalSpent * 0.85);
+  const suggestedMax = round500(Math.max(totalSpent * 1.15, suggestedMin + 500));
+
+  return {
+    totalSpent,
+    count: amounts.length,
+    suggestedMin,
+    suggestedMax,
+    yearLabel: String(latestYear),
+  };
 }

@@ -23,6 +23,8 @@ import {
   Wallet,
   Landmark,
   PiggyBank,
+  PartyPopper,
+  Tag,
 } from 'lucide-react';
 import MoneyAllocationBar from '@/components/dashboard/MoneyAllocationBar';
 import {
@@ -34,7 +36,6 @@ import {
   YAxis,
   Tooltip,
   CartesianGrid,
-  Cell,
   ReferenceLine,
 } from 'recharts';
 import type {
@@ -246,13 +247,17 @@ export default function SmartBudgetDashboard({
       danger: 'bg-red-500/10 border-red-500/25 text-red-100',
     };
     const Icon =
-      insight.severity === 'success'
+      insight.category === 'OCCASION'
+        ? PartyPopper
+        : insight.severity === 'success'
         ? ShieldCheck
         : insight.severity === 'danger' || insight.severity === 'warning'
         ? AlertTriangle
         : Info;
     const iconColor =
-      insight.severity === 'success'
+      insight.category === 'OCCASION' && insight.severity === 'info'
+        ? 'text-pink-400'
+        : insight.severity === 'success'
         ? 'text-emerald-400'
         : insight.severity === 'danger'
         ? 'text-red-400'
@@ -288,6 +293,7 @@ export default function SmartBudgetDashboard({
 
   const renderItemCard = (itemSnap: SmartItemSnapshot) => {
     const isSinking = itemSnap.item.bucket === 'SINKING';
+    const isOccasion = itemSnap.isOccasion;
     const isVariable = itemSnap.item.bucket === 'VARIABLE';
     const isDebt = itemSnap.item.bucket === 'DEBT';
     const isInvestment = itemSnap.item.bucket === 'INVESTMENT';
@@ -320,6 +326,8 @@ export default function SmartBudgetDashboard({
       ? 'bg-amber-400'
       : isDebt
       ? 'bg-purple-500'
+      : isOccasion
+      ? 'bg-gradient-to-r from-pink-500 to-rose-400'
       : isSinking
       ? 'bg-indigo-500'
       : isVariable
@@ -338,6 +346,16 @@ export default function SmartBudgetDashboard({
                 {itemSnap.item.name}
               </p>
               {statusPill(itemSnap)}
+              {isOccasion && itemSnap.item.isVariableDate && (
+                <span className="px-1.5 py-0.5 rounded-full text-[9px] font-bold bg-pink-500/15 text-pink-300 border border-pink-500/20 whitespace-nowrap">
+                  Variable Date
+                </span>
+              )}
+              {isOccasion && itemSnap.isCatchUpRequired && (
+                <span className="px-1.5 py-0.5 rounded-full text-[9px] font-bold bg-amber-500/15 text-amber-300 border border-amber-500/25 whitespace-nowrap">
+                  Save {fmtINR(itemSnap.runwayMonthlyNeeded)}/mo
+                </span>
+              )}
             </div>
             <div className="flex flex-wrap items-center gap-2 text-[11px] text-gray-400 mt-1">
               {isSinking && (
@@ -357,6 +375,12 @@ export default function SmartBudgetDashboard({
                 <span className="text-gray-500">
                   · {itemSnap.categoryIcon ? `${itemSnap.categoryIcon} ` : ''}
                   {itemSnap.categoryName}
+                </span>
+              )}
+              {isOccasion && itemSnap.item.matchTags && itemSnap.item.matchTags.length > 0 && (
+                <span className="inline-flex items-center gap-1 text-[10px] text-pink-300/80">
+                  <Tag className="w-2.5 h-2.5" />
+                  {itemSnap.item.matchTags.slice(0, 2).join(', ')}
                 </span>
               )}
             </div>
@@ -411,8 +435,10 @@ export default function SmartBudgetDashboard({
               : isSinking
               ? itemSnap.isDueThisMonth && itemSnap.actualSpent > 0
                 ? itemSnap.varianceFromCeiling > 0 && isRange
-                  ? `Under max by ${fmtINR(itemSnap.varianceFromCeiling)}`
+                  ? `Under max by ${fmtINR(itemSnap.varianceFromCeiling)}${isOccasion ? ' · stays in pool' : ''}`
                   : 'Settled for this cycle'
+                : isOccasion && itemSnap.isCatchUpRequired
+                ? `Catch-up: ${fmtINR(itemSnap.runwayMonthlyNeeded)}/mo now (steady ${fmtINR(itemSnap.monthlyPlanned)}/mo)`
                 : `Reserve target: ${fmtINR(itemSnap.monthlyPlanned)}/mo`
               : itemSnap.remaining >= 0
               ? `${fmtINR(itemSnap.remaining)} left`
@@ -747,6 +773,66 @@ export default function SmartBudgetDashboard({
                   <ArrowUpRight className="w-4 h-4 text-purple-300 shrink-0" />
                 </button>
               )}
+
+              {/* Occasion Radar / Quiet Month Awareness */}
+              {snap.occasionItems.length > 0 && (
+                <button
+                  onClick={() => setTab(snap.isQuietMonth ? 'forecast' : 'buckets')}
+                  className={clsx(
+                    'w-full p-3.5 rounded-2xl border flex items-center justify-between gap-3 text-left transition-colors',
+                    snap.isQuietMonth
+                      ? 'bg-emerald-500/10 border-emerald-500/25 hover:bg-emerald-500/15'
+                      : 'bg-pink-500/10 border-pink-500/25 hover:bg-pink-500/15',
+                  )}
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <PartyPopper
+                      className={clsx(
+                        'w-4 h-4 shrink-0',
+                        snap.isQuietMonth ? 'text-emerald-300' : 'text-pink-300',
+                      )}
+                    />
+                    <div className="min-w-0">
+                      {snap.isQuietMonth ? (
+                        <>
+                          <p className="text-xs font-bold text-white truncate">
+                            Quiet Month · No Occasions Due
+                          </p>
+                          <p className="text-[10px] text-emerald-200/80 truncate">
+                            {snap.nextOccasion
+                              ? `Great time to save for ${snap.nextOccasion.item.name} (${formatYearMonthLabel(snap.nextOccasion.nextDueYM)})`
+                              : 'Extra room in your monthly plan'}
+                          </p>
+                        </>
+                      ) : snap.nextOccasion ? (
+                        <>
+                          <p className="text-xs font-bold text-white truncate">
+                            {snap.nextOccasion.item.name} ·{' '}
+                            {snap.nextOccasion.monthsUntilDue === 0
+                              ? 'This Month'
+                              : snap.nextOccasion.monthsUntilDue === 1
+                              ? 'Next Month'
+                              : `In ${snap.nextOccasion.monthsUntilDue} mo`}
+                          </p>
+                          <p className="text-[10px] text-pink-200/80 truncate">
+                            {fmtINR(snap.nextOccasion.reserveSavedSoFar)} /{' '}
+                            {fmtINR(snap.nextOccasion.occurrenceTarget)} saved
+                            {snap.nextOccasion.isCatchUpRequired
+                              ? ` · Save ${fmtINR(snap.nextOccasion.runwayMonthlyNeeded)}/mo`
+                              : ''}
+                          </p>
+                        </>
+                      ) : null}
+                    </div>
+                  </div>
+                  <ArrowUpRight
+                    className={clsx(
+                      'w-4 h-4 shrink-0',
+                      snap.isQuietMonth ? 'text-emerald-300' : 'text-pink-300',
+                    )}
+                  />
+                </button>
+              )}
             </div>
 
             {/* Smart Guidance Insights */}
@@ -823,7 +909,39 @@ export default function SmartBudgetDashboard({
             )}
           </section>
 
-          {/* Sinking Funds */}
+          {/* Special Occasions & Seasonal Funds */}
+          {snap.occasionItems.length > 0 && (
+            <section className="bg-[#1c1c1e]/80 backdrop-blur-xl border border-pink-500/20 rounded-3xl p-5 space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-9 h-9 rounded-xl bg-pink-500/15 border border-pink-500/25 flex items-center justify-center text-pink-300">
+                    <PartyPopper className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <h3 className="text-sm font-bold text-white">
+                      Special Occasions &amp; Seasonal Fund
+                    </h3>
+                    <p className="text-[11px] text-gray-400">
+                      Steady target {fmtINR(snap.occasionReserveTotal)}/mo
+                      {snap.occasionRunwayMonthlyTotal > snap.occasionReserveTotal * 1.15
+                        ? ` · Catch-up now: ${fmtINR(snap.occasionRunwayMonthlyTotal)}/mo`
+                        : ' · Keeps heavy months stress-free'}
+                    </p>
+                  </div>
+                </div>
+                <span className="text-xs font-mono text-pink-300 font-bold shrink-0">
+                  {snap.occasionDueThisMonth > 0
+                    ? `${fmtINR(snap.occasionDueThisMonth)} due this mo`
+                    : 'Quiet Month'}
+                </span>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                {snap.occasionItems.map(renderItemCard)}
+              </div>
+            </section>
+          )}
+
+          {/* Sinking Funds (Periodic Bills) */}
           <section className="bg-[#1c1c1e]/80 backdrop-blur-xl border border-white/5 rounded-3xl p-5 space-y-4">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2.5">
@@ -831,17 +949,17 @@ export default function SmartBudgetDashboard({
                   <CalendarClock className="w-4 h-4" />
                 </div>
                 <div>
-                  <h3 className="text-sm font-bold text-white">Periodic Bills & Sinking Funds</h3>
+                  <h3 className="text-sm font-bold text-white">Periodic Bills &amp; Sinking Funds</h3>
                   <p className="text-[11px] text-gray-400">
-                    Reserve {fmtINR(snap.sinkingReserveTotal)}/mo so bi-monthly & quarterly bills never shock your budget.
+                    Reserve {fmtINR(snap.billSinkingReserveTotal)}/mo so bi-monthly &amp; quarterly bills never shock your budget.
                   </p>
                 </div>
               </div>
             </div>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-              {snap.sinkingItems.map(renderItemCard)}
+              {snap.sinkingBillItems.map(renderItemCard)}
             </div>
-            {snap.sinkingItems.length === 0 && (
+            {snap.sinkingBillItems.length === 0 && (
               <p className="text-xs text-gray-500">No periodic bills added yet.</p>
             )}
           </section>
@@ -930,24 +1048,72 @@ export default function SmartBudgetDashboard({
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
               <div>
                 <h3 className="text-base font-bold text-white">
-                  12-Month Cashflow & Spike Protection
+                  12-Month Cashflow, Bills &amp; Occasions
                 </h3>
                 <p className="text-xs text-gray-400">
-                  Amber/purple bars mark spike months when periodic bills overlap. The dashed line is your smoothed monthly plan ({fmtINR(snap.monthlyPlannedOutflow)}/mo).
+                  Spot quiet low-spend months (save ahead!) and heavy occasion/bill spikes. Dashed line is your smoothed plan ({fmtINR(snap.monthlyPlannedOutflow)}/mo).
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-3 text-[10px] font-bold text-gray-400">
                 <span className="flex items-center gap-1.5">
-                  <span className="w-2.5 h-2.5 rounded-sm bg-blue-500" /> Regular Month
+                  <span className="w-2.5 h-2.5 rounded-sm bg-blue-500" /> Base Monthly
                 </span>
                 <span className="flex items-center gap-1.5">
-                  <span className="w-2.5 h-2.5 rounded-sm bg-amber-400" /> Spike Month
+                  <span className="w-2.5 h-2.5 rounded-sm bg-amber-400" /> Periodic Bills
                 </span>
+                {snap.occasionItems.length > 0 && (
+                  <span className="flex items-center gap-1.5">
+                    <span className="w-2.5 h-2.5 rounded-sm bg-pink-500" /> Occasions
+                  </span>
+                )}
                 <span className="flex items-center gap-1.5">
                   <span className="w-3 h-0.5 bg-emerald-400" /> Reserve Pool
                 </span>
               </div>
             </div>
+
+            {/* Quiet vs Heavy vs Peak 12-Month Intensity Strip */}
+            {snap.occasionItems.length > 0 && (
+              <div className="grid grid-cols-4 sm:grid-cols-6 lg:grid-cols-12 gap-1.5">
+                {snap.forecast.map((m) => {
+                  const pillCls =
+                    m.monthIntensity === 'PEAK'
+                      ? 'bg-pink-500/20 border-pink-500/35 text-pink-200'
+                      : m.monthIntensity === 'HEAVY'
+                      ? 'bg-amber-500/15 border-amber-500/30 text-amber-200'
+                      : m.monthIntensity === 'QUIET'
+                      ? 'bg-emerald-500/10 border-emerald-500/25 text-emerald-200'
+                      : 'bg-white/[0.03] border-white/10 text-gray-300';
+                  const tagText =
+                    m.monthIntensity === 'PEAK'
+                      ? 'Peak'
+                      : m.monthIntensity === 'HEAVY'
+                      ? 'Heavy'
+                      : m.monthIntensity === 'QUIET'
+                      ? 'Quiet'
+                      : 'Normal';
+                  return (
+                    <div
+                      key={m.yearMonth}
+                      className={clsx(
+                        'rounded-xl border px-2 py-1.5 text-center',
+                        pillCls,
+                      )}
+                      title={
+                        m.dueOccasionNames.length > 0
+                          ? `${m.label}: ${m.dueOccasionNames.join(', ')} (${fmtINR(m.occasionSpendDue)})`
+                          : `${m.label}: ${tagText}`
+                      }
+                    >
+                      <p className="text-[10px] font-bold text-white/90 truncate">
+                        {m.label.split(' ')[0]}
+                      </p>
+                      <p className="text-[9px] font-semibold opacity-90">{tagText}</p>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
 
             <div className="h-72 w-full">
               <ResponsiveContainer width="100%" height="100%">
@@ -976,18 +1142,36 @@ export default function SmartBudgetDashboard({
                     strokeDasharray="4 4"
                     label={{ value: 'Smoothed', fill: '#c084fc', fontSize: 10, position: 'insideTopRight' }}
                   />
-                  <Bar dataKey="totalCashOutflow" name="Cash Outflow" radius={[8, 8, 0, 0]} maxBarSize={32}>
-                    {snap.forecast.map((entry, idx) => (
-                      <Cell
-                        key={`cell-${idx}`}
-                        fill={entry.isSpikeMonth ? '#f59e0b' : '#3b82f6'}
-                      />
-                    ))}
-                  </Bar>
+                  <Bar
+                    dataKey="nonSinkingOutflow"
+                    stackId="outflow"
+                    name="Base Monthly"
+                    fill="#3b82f6"
+                    radius={[0, 0, 0, 0]}
+                    maxBarSize={32}
+                  />
+                  <Bar
+                    dataKey="essentialSinkingBillsDue"
+                    stackId="outflow"
+                    name="Periodic Bills"
+                    fill="#f59e0b"
+                    radius={snap.occasionItems.length === 0 ? [8, 8, 0, 0] : [0, 0, 0, 0]}
+                    maxBarSize={32}
+                  />
+                  {snap.occasionItems.length > 0 && (
+                    <Bar
+                      dataKey="occasionSpendDue"
+                      stackId="outflow"
+                      name="Special Occasions"
+                      fill="#ec4899"
+                      radius={[8, 8, 0, 0]}
+                      maxBarSize={32}
+                    />
+                  )}
                   <Line
                     type="monotone"
                     dataKey="reservePoolBalance"
-                    name="Sinking Reserve Pool"
+                    name="Sinking & Occasion Pool"
                     stroke="#34d399"
                     strokeWidth={2.5}
                     dot={{ r: 3, fill: '#34d399' }}
@@ -999,8 +1183,24 @@ export default function SmartBudgetDashboard({
 
           {/* Month-by-Month Schedule Table */}
           <div className="bg-[#1c1c1e]/80 backdrop-blur-xl border border-white/5 rounded-3xl overflow-hidden">
-            <div className="px-5 py-4 border-b border-white/5">
-              <h3 className="text-sm font-bold text-white">Upcoming Periodic Bills Calendar</h3>
+            <div className="px-5 py-4 border-b border-white/5 flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-sm font-bold text-white">
+                Upcoming Bills &amp; Occasions Calendar
+              </h3>
+              {snap.sinkingItems.length > 0 && (
+                <span
+                  className={clsx(
+                    'px-2.5 py-0.5 rounded-full text-[10px] font-bold border',
+                    snap.occasionPoolMinBalance >= 0
+                      ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/25'
+                      : 'bg-amber-500/15 text-amber-300 border-amber-500/25',
+                  )}
+                >
+                  {snap.occasionPoolMinBalance >= 0
+                    ? `Pool Healthy (Min ${fmtINR(snap.occasionPoolMinBalance)})`
+                    : `Pool Dip Alert (${fmtINR(snap.occasionPoolMinBalance)})`}
+                </span>
+              )}
             </div>
             <div className="divide-y divide-white/5">
               {snap.forecast.map((m) => (
@@ -1008,19 +1208,37 @@ export default function SmartBudgetDashboard({
                   key={m.yearMonth}
                   className={clsx(
                     'px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs',
-                    m.isSpikeMonth && 'bg-amber-500/[0.06]',
+                    m.monthIntensity === 'PEAK'
+                      ? 'bg-pink-500/[0.07]'
+                      : m.isSpikeMonth || m.monthIntensity === 'HEAVY'
+                      ? 'bg-amber-500/[0.06]'
+                      : m.monthIntensity === 'QUIET'
+                      ? 'bg-emerald-500/[0.03]'
+                      : '',
                   )}
                 >
-                  <div className="flex items-center gap-3 min-w-0">
+                  <div className="flex flex-wrap items-center gap-2 min-w-0">
                     <span className="font-bold text-white w-16 shrink-0">{m.label}</span>
-                    {m.isSpikeMonth && (
+                    {m.monthIntensity === 'PEAK' && (
+                      <span className="px-2 py-0.5 rounded-full bg-pink-500/20 text-pink-300 text-[10px] font-bold shrink-0">
+                        PEAK
+                      </span>
+                    )}
+                    {m.monthIntensity === 'HEAVY' && (
                       <span className="px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-300 text-[10px] font-bold shrink-0">
-                        SPIKE
+                        {m.dueOccasionNames.length > 0 ? 'OCCASION' : 'SPIKE'}
+                      </span>
+                    )}
+                    {m.monthIntensity === 'QUIET' && (
+                      <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 text-[10px] font-bold shrink-0">
+                        QUIET
                       </span>
                     )}
                     <span className="text-gray-400 truncate">
                       {m.dueBillNames.length > 0
                         ? m.dueBillNames.join(' · ')
+                        : m.monthIntensity === 'QUIET'
+                        ? 'No occasions — great month to save ahead'
                         : 'Regular monthly bills only'}
                     </span>
                   </div>
