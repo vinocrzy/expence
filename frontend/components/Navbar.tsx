@@ -29,6 +29,7 @@ import { useState, useCallback, useMemo, useEffect, useRef } from 'react';
 import QuickActionSheet from './QuickActionSheet';
 import { motion, AnimatePresence } from 'framer-motion';
 import { useAccounts, useCreditCards } from '../hooks/useLocalData';
+import { useSubscriptionAlertCount } from '../hooks/useSubscriptions';
 import SyncStatusIndicator from './ui/SyncStatus';
 import { setCurrentUser } from '../lib/localdb-services';
 
@@ -54,6 +55,7 @@ export default function Navbar() {
   const moreMenuRef = useRef<HTMLDivElement>(null);
   const { accounts } = useAccounts();
   const { creditCards } = useCreditCards();
+  const subAlertCount = useSubscriptionAlertCount();
 
   const isFinanceOpen = openMenu === 'finance' || hoveredMenu === 'finance';
   const isMoreOpen = openMenu === 'more' || hoveredMenu === 'more';
@@ -205,10 +207,11 @@ export default function Navbar() {
     },
     {
       href: '/recurring',
-      label: 'Subscriptions & EMIs',
-      desc: 'Recurring schedules',
+      label: 'Subscriptions & Bills',
+      desc: 'Renewals, alerts & projections',
       icon: RefreshCw,
       iconBg: 'bg-emerald-500/15 text-emerald-400',
+      badge: subAlertCount,
     },
     {
       href: '/settings/categories',
@@ -369,6 +372,11 @@ export default function Navbar() {
                       className={desktopNavLinkClass(isMoreActive || isMoreOpen)}
                     >
                       More
+                      {subAlertCount > 0 && (
+                        <span className="ml-0.5 inline-flex items-center justify-center min-w-[16px] h-4 px-1 rounded-full bg-amber-500 text-black text-[10px] font-bold leading-none">
+                          {subAlertCount}
+                        </span>
+                      )}
                       <ChevronDown
                         className={`h-3.5 w-3.5 opacity-70 transition-transform duration-150 ${
                           isMoreOpen ? 'rotate-180' : ''
@@ -411,9 +419,15 @@ export default function Navbar() {
                                   >
                                     <Icon className="w-4 h-4" />
                                   </span>
-                                  <span className="min-w-0">
-                                    <span className="block text-sm font-medium leading-tight">
-                                      {item.label}
+                                  <span className="min-w-0 flex-1">
+                                    <span className="flex items-center justify-between gap-2 text-sm font-medium leading-tight">
+                                      <span className="truncate">{item.label}</span>
+                                      {typeof (item as { badge?: number }).badge === 'number' &&
+                                        (item as { badge?: number }).badge! > 0 && (
+                                          <span className="inline-flex items-center justify-center min-w-[18px] h-[18px] px-1 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/30 text-[10px] font-bold">
+                                            {(item as { badge?: number }).badge}
+                                          </span>
+                                        )}
                                     </span>
                                     <span className="block text-[11px] text-gray-500 leading-tight mt-0.5">
                                       {item.desc}
@@ -452,9 +466,15 @@ export default function Navbar() {
                                   >
                                     <Icon className="w-4 h-4" />
                                   </span>
-                                  <span className="min-w-0">
-                                    <span className="block text-sm font-medium leading-tight">
-                                      {item.label}
+                                  <span className="min-w-0 flex-1">
+                                    <span className="flex items-center justify-between gap-2 text-sm font-medium leading-tight">
+                                      <span className="truncate">{item.label}</span>
+                                      {typeof (item as { badge?: number }).badge === 'number' &&
+                                        (item as { badge?: number }).badge! > 0 && (
+                                          <span className="inline-flex items-center justify-center min-w-[18px] h-[18px] px-1 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/30 text-[10px] font-bold">
+                                            {(item as { badge?: number }).badge}
+                                          </span>
+                                        )}
                                     </span>
                                     <span className="block text-[11px] text-gray-500 leading-tight mt-0.5">
                                       {item.desc}
@@ -608,7 +628,14 @@ export default function Navbar() {
                 : 'text-gray-400 hover:text-gray-200 active:scale-95'
             }`}
           >
-            <MoreHorizontal className="h-5 w-5 stroke-[2.2]" />
+            <div className="relative">
+              <MoreHorizontal className="h-5 w-5 stroke-[2.2]" />
+              {subAlertCount > 0 && (
+                <span className="absolute -top-1 -right-1.5 min-w-[14px] h-[14px] px-0.5 rounded-full bg-amber-500 text-black text-[9px] font-bold flex items-center justify-center leading-none">
+                  {subAlertCount}
+                </span>
+              )}
+            </div>
             <span
               className={`text-[10px] leading-none mt-1 font-semibold ${
                 isMobileMenuOpen || isMoreActive ? 'text-purple-300' : 'text-gray-500'
@@ -705,8 +732,14 @@ export default function Navbar() {
                             <Icon className="h-5 w-5" />
                           </div>
                           <div className="flex-1 min-w-0">
-                            <span className="block text-sm font-semibold text-white">
-                              {item.label}
+                            <span className="flex items-center gap-2 text-sm font-semibold text-white">
+                              <span>{item.label}</span>
+                              {typeof (item as { badge?: number }).badge === 'number' &&
+                                (item as { badge?: number }).badge! > 0 && (
+                                  <span className="inline-flex items-center justify-center min-w-[18px] h-[18px] px-1 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/30 text-[10px] font-bold">
+                                    {(item as { badge?: number }).badge}
+                                  </span>
+                                )}
                             </span>
                             <span className="block text-xs text-gray-500">{item.desc}</span>
                           </div>
@@ -738,8 +771,14 @@ export default function Navbar() {
                             <Icon className="h-5 w-5" />
                           </div>
                           <div className="flex-1 min-w-0">
-                            <span className="block text-sm font-semibold text-white">
-                              {item.label}
+                            <span className="flex items-center gap-2 text-sm font-semibold text-white">
+                              <span>{item.label}</span>
+                              {typeof (item as { badge?: number }).badge === 'number' &&
+                                (item as { badge?: number }).badge! > 0 && (
+                                  <span className="inline-flex items-center justify-center min-w-[18px] h-[18px] px-1 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/30 text-[10px] font-bold">
+                                    {(item as { badge?: number }).badge}
+                                  </span>
+                                )}
                             </span>
                             <span className="block text-xs text-gray-500">{item.desc}</span>
                           </div>

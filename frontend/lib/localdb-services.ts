@@ -32,6 +32,7 @@ import type {
   HouseholdSettings,
   SalaryCycleSettings,
   PantrySettings,
+  SubscriptionSettings,
 } from './db-types';
 import { applyRollover, calculateEnvelopeState, getBudgetPeriodWindow } from './budget-engine';
 import { getSplitPreviewLabel, normalizeSplits, validateSplitPayload } from './split-utils';
@@ -1158,116 +1159,208 @@ export const loanService = {
 // ============================================
 import { recurringDB } from './pouchdb';
 import { RecurringTransaction } from './db-types';
+import { events, EVENTS } from './events';
+import {
+  advanceDueDate,
+  calendarDaysBetween,
+  getEffectiveReminderDays,
+  getEffectiveStatus,
+  isLiveStatus,
+} from './subscription-engine';
 
 export const recurringService = {
   async getAll(householdId: string): Promise<RecurringTransaction[]> {
     const result = await recurringDB.find({
-        selector: { householdId: { $eq: householdId } }
+      selector: { householdId: { $eq: householdId } },
     });
     return result.docs as unknown as RecurringTransaction[];
   },
 
-  async getAllActive(householdId: string, options?: { includeIncognito?: boolean }): Promise<RecurringTransaction[]> {
-      const result = await recurringDB.find({
-          selector: { 
-              householdId: { $eq: householdId },
-              status: { $eq: 'ACTIVE' }
-          }
-      });
-      const active = result.docs as unknown as RecurringTransaction[];
-      if (options?.includeIncognito) return active;
-      const { incognitoMode, incognitoIds } = await getIncognitoFilterContext(householdId);
-      return filterVisibleRecurring(active, incognitoIds, incognitoMode);
+  async getAllActive(
+    householdId: string,
+    options?: { includeIncognito?: boolean },
+  ): Promise<RecurringTransaction[]> {
+    const result = await recurringDB.find({
+      selector: { householdId: { $eq: householdId } },
+    });
+    const active = (result.docs as unknown as RecurringTransaction[]).filter((item) =>
+      isLiveStatus(getEffectiveStatus(item)),
+    );
+    if (options?.includeIncognito) return active;
+    const { incognitoMode, incognitoIds } = await getIncognitoFilterContext(householdId);
+    return filterVisibleRecurring(active, incognitoIds, incognitoMode);
   },
 
-  async getUpcoming(householdId: string, daysIdx: number = 30, options?: { includeIncognito?: boolean }): Promise<RecurringTransaction[]> {
-      const result = await recurringDB.find({
-          selector: { 
-              householdId: { $eq: householdId },
-              status: { $eq: 'ACTIVE' },
-              nextDueDate: { $gt: new Date().toISOString() }, // Future dates
-              // ideal query would be range: now to now+30 days. PouchDB selectors are tricky with ranges sometimes.
-              // Let's fetch all active and filter in memory for complex date math if index isn't perfect
-          }
-      });
-      let allActive = result.docs as unknown as RecurringTransaction[];
-      if (!options?.includeIncognito) {
-          const { incognitoMode, incognitoIds } = await getIncognitoFilterContext(householdId);
-          allActive = filterVisibleRecurring(allActive, incognitoIds, incognitoMode);
-      }
-      
-      const now = new Date();
-      const limitDate = new Date();
-      limitDate.setDate(limitDate.getDate() + daysIdx);
+  async getUpcoming(
+    householdId: string,
+    daysAhead: number = 30,
+    options?: { includeIncognito?: boolean; includeOverdue?: boolean },
+  ): Promise<RecurringTransaction[]> {
+    const includeOverdue = options?.includeOverdue ?? true;
+    const [allActive, settings] = await Promise.all([
+      this.getAllActive(householdId, options),
+      householdSettingsService.get(householdId),
+    ]);
 
-      return allActive.filter(r => {
-          const d = new Date(r.nextDueDate);
-          return d >= now && d <= limitDate;
-      }).sort((a,b) => new Date(a.nextDueDate).getTime() - new Date(b.nextDueDate).getTime());
+    const now = new Date();
+    return allActive
+      .filter((r) => {
+        const status = getEffectiveStatus(r);
+        const targetIso =
+          status === 'TRIAL' && r.trialEndsAt ? r.trialEndsAt : r.nextDueDate;
+        const d = new Date(targetIso);
+        if (Number.isNaN(d.getTime())) return false;
+        const days = calendarDaysBetween(now, d);
+        const reminderWindow = Math.max(
+          daysAhead,
+          getEffectiveReminderDays(r, settings?.subscriptions),
+        );
+        if (days < 0) return includeOverdue;
+        return days <= reminderWindow;
+      })
+      .sort(
+        (a, b) =>
+          new Date(a.nextDueDate).getTime() - new Date(b.nextDueDate).getTime(),
+      );
   },
 
-  async create(data: Omit<RecurringTransaction, 'id' | 'createdAt' | 'updatedAt' | 'householdId'>): Promise<RecurringTransaction> {
-      const householdId = await getHouseholdId();
-      const now = new Date().toISOString();
-      const id = generateId();
-      
-      const recurring: RecurringTransaction = {
-          ...data,
-          id,
-          householdId,
-          status: 'ACTIVE',
-          createdAt: now,
-          updatedAt: now
-      };
-      const docToSave = { ...recurring, _id: id };
-      const response = await recurringDB.put(docToSave);
-      return { ...recurring, _rev: response.rev };
+  async create(
+    data: Omit<RecurringTransaction, 'id' | 'createdAt' | 'updatedAt' | 'householdId'>,
+  ): Promise<RecurringTransaction> {
+    const householdId = await getHouseholdId();
+    const now = new Date().toISOString();
+    const id = generateId();
+    const anchorDay =
+      data.billingAnchorDay ??
+      (() => {
+        const d = new Date(data.nextDueDate || data.startDate || now);
+        return Number.isNaN(d.getTime()) ? new Date().getDate() : d.getDate();
+      })();
+
+    const recurring: RecurringTransaction = {
+      ...data,
+      id,
+      householdId,
+      billingAnchorDay: anchorDay,
+      status: data.status ?? 'ACTIVE',
+      priceHistory:
+        data.priceHistory && data.priceHistory.length > 0
+          ? data.priceHistory
+          : [{ date: now, amount: data.amount, note: 'Initial amount' }],
+      createdAt: now,
+      updatedAt: now,
+    };
+    const docToSave = { ...recurring, _id: id };
+    const response = await recurringDB.put(docToSave);
+    events.emit(EVENTS.RECURRING_CHANGED);
+    return { ...recurring, _rev: response.rev };
   },
 
-  async update(id: string, data: Partial<RecurringTransaction>): Promise<RecurringTransaction> {
-      const doc = await recurringDB.get(id) as any;
-      const updated = { ...doc, ...data, updatedAt: new Date().toISOString(), _id: id, _rev: doc._rev };
-      const response = await recurringDB.put(updated);
-      return { ...updated, _rev: response.rev };
+  async update(
+    id: string,
+    data: Partial<RecurringTransaction>,
+  ): Promise<RecurringTransaction> {
+    const doc = (await recurringDB.get(id)) as any;
+    const now = new Date().toISOString();
+    let priceHistory = data.priceHistory ?? doc.priceHistory;
+    if (
+      typeof data.amount === 'number' &&
+      data.amount !== doc.amount &&
+      !data.priceHistory
+    ) {
+      const existing = Array.isArray(doc.priceHistory)
+        ? doc.priceHistory
+        : [{ date: doc.createdAt || now, amount: doc.amount, note: 'Initial amount' }];
+      priceHistory = [
+        ...existing,
+        { date: now, amount: data.amount, note: 'Plan amount updated' },
+      ];
+    }
+
+    const updated = {
+      ...doc,
+      ...data,
+      priceHistory,
+      updatedAt: now,
+      _id: id,
+      _rev: doc._rev,
+    };
+    const response = await recurringDB.put(updated);
+    events.emit(EVENTS.RECURRING_CHANGED);
+    return { ...updated, _rev: response.rev };
   },
 
   async delete(id: string): Promise<void> {
-      try { await recurringDB.remove(await recurringDB.get(id)); } catch(e) {}
+    try {
+      await recurringDB.remove(await recurringDB.get(id));
+      events.emit(EVENTS.RECURRING_CHANGED);
+    } catch (e) {}
   },
 
-  // Mark as Paid: Create actual transaction and update next due date
-  async processPayment(id: string, accountId: string, actualDate: string = new Date().toISOString()): Promise<void> {
-      const recurring = await recurringDB.get(id) as unknown as RecurringTransaction;
-      if (!recurring) throw new Error('Recurring item not found');
+  // Mark as Paid: Create actual transaction and advance next due date without drift
+  async processPayment(
+    id: string,
+    accountId: string,
+    actualDate: string = new Date().toISOString(),
+    options?: { amount?: number; note?: string },
+  ): Promise<RecurringTransaction> {
+    const recurring = (await recurringDB.get(id)) as unknown as RecurringTransaction;
+    if (!recurring) throw new Error('Recurring item not found');
 
-      // 1. Create the actual transaction
-      await transactionService.create({
-          amount: recurring.amount, // User can override in UI if needed, but this is quick action
-          type: recurring.type,
-          description: `Recurring: ${recurring.name}`,
-          date: actualDate,
-          categoryId: recurring.categoryId,
-          accountId: accountId || recurring.accountId || '', // Use selected account or default
-          householdId: recurring.householdId // redundant for create but needed for type omit? create handles householdId normally
-          // wait, create omits householdId.
-      } as any); 
+    const paidAmount =
+      typeof options?.amount === 'number' && options.amount > 0
+        ? options.amount
+        : recurring.amount;
+    const targetAccountId = accountId || recurring.accountId || '';
 
-      // 2. Update Next Due Date
-      const currentDue = new Date(recurring.nextDueDate);
-      let nextDue = new Date(currentDue);
+    const createdTx = await transactionService.create({
+      amount: paidAmount,
+      type: recurring.type,
+      description: options?.note?.trim()
+        ? `${recurring.name} · ${options.note.trim()}`
+        : `Subscription: ${recurring.name}`,
+      date: actualDate,
+      categoryId: recurring.categoryId,
+      subCategoryId: recurring.subCategoryId,
+      accountId: targetAccountId,
+      tags: ['subscription'],
+    } as any);
 
-      switch(recurring.frequency) {
-          case 'MONTHLY': nextDue.setMonth(nextDue.getMonth() + 1); break;
-          case 'QUARTERLY': nextDue.setMonth(nextDue.getMonth() + 3); break;
-          case 'YEARLY': nextDue.setFullYear(nextDue.getFullYear() + 1); break;
-          case 'WEEKLY': nextDue.setDate(nextDue.getDate() + 7); break; 
-      }
+    const anchorDay =
+      recurring.billingAnchorDay ?? new Date(recurring.nextDueDate).getDate();
+    const nextDue = advanceDueDate(
+      recurring.nextDueDate,
+      recurring.frequency,
+      anchorDay,
+      recurring.customIntervalDays,
+    );
 
-      await this.update(id, {
-          lastPaidDate: actualDate,
-          nextDueDate: nextDue.toISOString()
-      });
-  }
+    const linkedTxIds = Array.from(
+      new Set([...(recurring.linkedTxIds || []), createdTx.id]),
+    );
+
+    let priceHistory = recurring.priceHistory;
+    if (paidAmount !== recurring.amount) {
+      const base = Array.isArray(recurring.priceHistory)
+        ? recurring.priceHistory
+        : [{ date: recurring.createdAt || actualDate, amount: recurring.amount, note: 'Initial amount' }];
+      priceHistory = [
+        ...base,
+        { date: actualDate, amount: paidAmount, note: 'Paid different amount' },
+      ];
+    }
+
+    return this.update(id, {
+      status: recurring.status === 'TRIAL' ? 'ACTIVE' : recurring.status ?? 'ACTIVE',
+      lastPaidDate: actualDate,
+      lastPaidAmount: paidAmount,
+      nextDueDate: nextDue.toISOString(),
+      billingAnchorDay: anchorDay,
+      snoozedUntil: undefined,
+      linkedTxIds,
+      priceHistory,
+    });
+  },
 };
 
 
@@ -1653,7 +1746,11 @@ export const householdSettingsService = {
 
   async upsert(
     householdId: string,
-    patch: Partial<SalaryCycleSettings> & { incognitoMode?: boolean; pantry?: PantrySettings },
+    patch: Partial<SalaryCycleSettings> & {
+      incognitoMode?: boolean;
+      pantry?: PantrySettings;
+      subscriptions?: SubscriptionSettings;
+    },
   ): Promise<HouseholdSettings> {
     const docId = this._docId(householdId);
     const now = new Date().toISOString();
@@ -1675,6 +1772,9 @@ export const householdSettingsService = {
       incognitoMode: patch.incognitoMode ?? existing?.incognitoMode ?? false,
       incomeSourceRules: existing?.incomeSourceRules ?? [],
       ...(patch.pantry || existing?.pantry ? { pantry: patch.pantry ?? existing?.pantry } : {}),
+      ...(patch.subscriptions || existing?.subscriptions
+        ? { subscriptions: patch.subscriptions ?? existing?.subscriptions }
+        : {}),
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,
       _id: docId,

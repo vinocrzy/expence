@@ -441,6 +441,8 @@ export interface HouseholdSettings {
   incomeSourceRules?: IncomeSourceRule[];
   /** Virtual Pantry / Smart Grocery Inventory preferences */
   pantry?: PantrySettings;
+  /** Subscriptions & Recurring preferences */
+  subscriptions?: SubscriptionSettings;
   createdAt?: string;
   updatedAt?: string;
   _rev?: string;
@@ -544,25 +546,94 @@ export interface PantrySettings {
   lookbackDays: number;
 }
 
+export interface SubscriptionSettings {
+  /** Optional dedicated monthly subscription spend cap (INR). */
+  monthlyCap?: number;
+  /** Default early renewal reminder window in days. */
+  defaultReminderDays?: number;
+  /** Opt-in browser Notification API reminders while the app is open/visited. */
+  browserNotifications?: boolean;
+  /** ISO date (YYYY-MM-DD) when the daily browser notification digest was last shown. */
+  lastAlertDigestDate?: string;
+}
+
+export type RecurringKind =
+  | 'SUBSCRIPTION'
+  | 'UTILITY'
+  | 'INSURANCE'
+  | 'EMI'
+  | 'SIP'
+  | 'INCOME';
+
+export type RecurringFrequency =
+  | 'DAILY'
+  | 'WEEKLY'
+  | 'MONTHLY'
+  | 'BI_MONTHLY'
+  | 'QUARTERLY'
+  | 'HALF_YEARLY'
+  | 'YEARLY'
+  | 'CUSTOM';
+
+export type RecurringStatus =
+  | 'ACTIVE'
+  | 'TRIAL'
+  | 'PAUSED'
+  | 'CANCELLED'
+  | 'COMPLETED';
+
+export interface SubscriptionPriceChange {
+  date: string; // ISO
+  amount: number;
+  note?: string;
+}
+
 export interface RecurringTransaction {
   id: string;
-  name: string; // "LIC Policy", "Car Loan EMI"
+  name: string; // "Netflix", "Amazon Prime", "LIC Policy", "Car Loan EMI"
   amount: number;
-  type: 'EXPENSE' | 'INVESTMENT' | 'DEBT' | 'INCOME' | 'TRANSFER'; // Added INCOME/TRANSFER for flexibility
-  frequency: 'MONTHLY' | 'YEARLY' | 'QUARTERLY' | 'WEEKLY' | 'DAILY';
+  type: 'EXPENSE' | 'INVESTMENT' | 'DEBT' | 'INCOME' | 'TRANSFER';
+  frequency: RecurringFrequency;
+  /** Used when frequency === 'CUSTOM' */
+  customIntervalDays?: number;
+  /** Preferred day of month (1-31) to prevent month-end drift (e.g. Jan 31 -> Feb 28 -> Mar 31) */
+  billingAnchorDay?: number;
   startDate: string;
   nextDueDate: string;
   categoryId?: string;
-  subCategoryId?: string; // Sub-category ID
-  accountId?: string; // Source account to debit from
-  autoPay?: boolean; // If true, system might auto-create tx (future feature)
-  status?: 'ACTIVE' | 'PAUSED' | 'COMPLETED';
+  subCategoryId?: string;
+  accountId?: string; // Bank account or credit card ID
+  autoPay?: boolean;
+  status?: RecurringStatus;
   description?: string;
   lastPaidDate?: string;
+  lastPaidAmount?: number;
   householdId: string;
   userId?: string;
   createdAt?: string;
   updatedAt?: string;
   _rev?: string;
   _id?: string;
+
+  // ── Subscription-specific metadata (all optional for legacy compatibility) ──
+  kind?: RecurringKind;
+  provider?: string; // Normalized service/provider name (e.g. "Netflix")
+  planName?: string; // e.g. "Standard 1080p", "Prime Annual"
+  brandColor?: string; // Hex color for badge accent
+  icon?: string; // Emoji or short monogram
+  reminderDaysBefore?: number; // Early renewal alert window in days
+  snoozedUntil?: string; // ISO date until which early alert is snoozed
+  trialEndsAt?: string; // ISO date for free-trial expiry alert
+  pausedAt?: string;
+  cancelledAt?: string;
+  cancelUrl?: string;
+  /** Total members sharing a family/group plan (e.g. 4 for Netflix/YouTube Family). */
+  sharedMembers?: number;
+  /** Your personal share of the bill if split with others. */
+  myShareAmount?: number;
+  /** Audit trail of subscription amount changes / price hikes. */
+  priceHistory?: SubscriptionPriceChange[];
+  /** Linked transaction IDs created or reconciled for this subscription. */
+  linkedTxIds?: string[];
+  notes?: string;
 }

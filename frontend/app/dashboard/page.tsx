@@ -13,6 +13,8 @@ import {
   usePiggyBank,
 } from '../../hooks/useLocalData';
 import { recurringService, getHouseholdId } from '../../lib/localdb-services';
+import { calendarDaysBetween, getEffectiveAmount } from '../../lib/subscription-engine';
+import { getBrandColor, getBrandMonogram } from '../../lib/subscription-catalog';
 import {
   computeCashFlowSummary,
   computePiggyNetFlow,
@@ -96,17 +98,24 @@ export default function DashboardPage() {
       try {
         const householdId = await getHouseholdId();
         if (!householdId) return;
-        const upcoming = await recurringService.getUpcoming(householdId, 14);
+        const upcoming = await recurringService.getUpcoming(householdId, 14, {
+          includeOverdue: true,
+        });
         if (active) setUpcomingTxs(upcoming);
       } catch (error) {
         console.error('Failed to load upcoming payments:', error);
       }
     }
     loadUpcoming();
-    const unsub = events.on(EVENTS.TRANSACTIONS_CHANGED, loadUpcoming);
+    const unsubs = [
+      events.on(EVENTS.RECURRING_CHANGED, loadUpcoming),
+      events.on(EVENTS.ACCOUNTS_CHANGED, loadUpcoming),
+      events.on(EVENTS.CREDIT_CARDS_CHANGED, loadUpcoming),
+      events.on(EVENTS.SETTINGS_CHANGED, loadUpcoming),
+    ];
     return () => {
       active = false;
-      unsub();
+      unsubs.forEach((fn) => fn());
     };
   }, [authLoading]);
 
@@ -420,7 +429,7 @@ export default function DashboardPage() {
               </Link>
             </motion.div>
 
-            {/* Upcoming Bills & EMIs (only when due soon) */}
+            {/* Upcoming & Overdue Subscriptions / Bills */}
             {upcomingTxs.length > 0 && !isLoading && (
               <motion.div
                 variants={fadeInUp}
@@ -429,7 +438,10 @@ export default function DashboardPage() {
                 <div className="flex justify-between items-center">
                   <h3 className="font-bold text-white text-base flex items-center gap-2">
                     <RefreshCw className="w-4 h-4 text-emerald-400" />
-                    Upcoming (14D)
+                    Renewals & Bills
+                    <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/30">
+                      {upcomingTxs.length}
+                    </span>
                   </h3>
                   <Link
                     href="/recurring"
@@ -439,33 +451,63 @@ export default function DashboardPage() {
                   </Link>
                 </div>
                 <div className="divide-y divide-white/5">
-                  {upcomingTxs.slice(0, 3).map((tx: any) => (
-                    <div
-                      key={tx.id}
-                      className="flex items-center justify-between gap-3 py-2.5 first:pt-1 last:pb-0"
-                    >
-                      <div className="flex items-center gap-3 min-w-0">
-                        <div className="w-8 h-8 rounded-xl bg-white/5 flex items-center justify-center text-xs font-bold text-white shrink-0">
-                          {tx.name?.[0] || '₹'}
+                  {upcomingTxs.slice(0, 4).map((tx: any) => {
+                    const targetIso =
+                      tx.status === 'TRIAL' && tx.trialEndsAt
+                        ? tx.trialEndsAt
+                        : tx.nextDueDate;
+                    const days = calendarDaysBetween(new Date(), new Date(targetIso));
+                    const isOverdue = days < 0;
+                    const isToday = days === 0;
+                    const statusLabel = isOverdue
+                      ? `Overdue ${Math.abs(days)}d`
+                      : isToday
+                        ? 'Due Today'
+                        : tx.status === 'TRIAL'
+                          ? `Trial ends in ${days}d`
+                          : days === 1
+                            ? 'Due Tomorrow'
+                            : `Due ${new Date(targetIso).toLocaleDateString('en-IN', {
+                                day: 'numeric',
+                                month: 'short',
+                              })}`;
+                    return (
+                      <div
+                        key={tx.id}
+                        className="flex items-center justify-between gap-3 py-2.5 first:pt-1 last:pb-0"
+                      >
+                        <div className="flex items-center gap-3 min-w-0">
+                          <div
+                            className="w-8 h-8 rounded-xl flex items-center justify-center text-[11px] font-bold text-white shrink-0"
+                            style={{ backgroundColor: getBrandColor(tx) }}
+                          >
+                            {getBrandMonogram(tx)}
+                          </div>
+                          <div className="min-w-0">
+                            <p className="font-medium text-white text-sm truncate">
+                              {tx.name}
+                            </p>
+                            <p
+                              className={`text-[11px] font-medium ${
+                                isOverdue
+                                  ? 'text-red-400'
+                                  : isToday
+                                    ? 'text-amber-400'
+                                    : tx.status === 'TRIAL'
+                                      ? 'text-purple-300'
+                                      : 'text-gray-500'
+                              }`}
+                            >
+                              {statusLabel}
+                            </p>
+                          </div>
                         </div>
-                        <div className="min-w-0">
-                          <p className="font-medium text-white text-sm truncate">
-                            {tx.name}
-                          </p>
-                          <p className="text-[11px] text-gray-500">
-                            Due{' '}
-                            {new Date(tx.nextDueDate).toLocaleDateString('en-IN', {
-                              day: 'numeric',
-                              month: 'short',
-                            })}
-                          </p>
-                        </div>
+                        <span className="font-bold font-mono tabular-nums text-white text-sm shrink-0">
+                          {fmtINR(getEffectiveAmount(tx))}
+                        </span>
                       </div>
-                      <span className="font-bold font-mono tabular-nums text-white text-sm shrink-0">
-                        {fmtINR(tx.amount)}
-                      </span>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               </motion.div>
             )}
