@@ -247,6 +247,7 @@ export default function ExpensesOverviewTab({
             debt={summary.debt}
             investment={summary.investment}
             piggySaved={piggySaved}
+            creditCardPayments={summary.creditCardPayments}
             title="Income Allocation Breakdown"
             subtitle={`${win.label} · Total outflow ${formatINR(summary.totalOutflow)} (Living + Debt + Invest)`}
           />

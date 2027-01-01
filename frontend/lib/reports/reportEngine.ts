@@ -709,6 +709,7 @@ export function buildReport(
       let totalExpense = 0;
       let totalInvestment = 0;
       let totalDebt = 0;
+      let totalCardPayments = 0;
 
       const ledgerRows: ReportRow[] = [];
 
@@ -718,16 +719,23 @@ export function buildReport(
         const dateKey = normalizeDateKey(tx.date);
 
         if (tx.type === 'TRANSFER') {
+          const isCardPayment = Boolean(tx.transferAccountId && lookup.cardIds.has(tx.transferAccountId));
+          if (isCardPayment) {
+            totalCardPayments = roundCurrency(totalCardPayments + tx.amount);
+          }
           if (filters.includeTransfers !== false) {
-            const desc = tx.description || `Transfer to ${destName}`;
-            if (matchesSearch([desc, accountName, destName, 'TRANSFER'], filters.searchQuery)) {
+            const desc = tx.description || (isCardPayment ? `Card Payment · ${destName}` : `Transfer to ${destName}`);
+            const searchTokens = isCardPayment
+              ? [desc, accountName, destName, 'TRANSFER', 'CARD PAYMENT', 'DEBT']
+              : [desc, accountName, destName, 'TRANSFER'];
+            if (matchesSearch(searchTokens, filters.searchQuery)) {
               ledgerRows.push({
                 id: tx.id,
                 date: dateKey,
                 account: `${accountName} → ${destName || '?'}`,
-                category: 'Transfer',
+                category: isCardPayment ? 'Card Payment (Debt Cleared)' : 'Transfer',
                 description: desc,
-                type: 'TRANSFER',
+                type: isCardPayment ? 'CARD PAYMENT' : 'TRANSFER',
                 amount: roundCurrency(tx.amount),
               });
             }
@@ -863,6 +871,13 @@ export function buildReport(
           tone: savingsRate >= 20 ? 'positive' : savingsRate >= 0 ? 'info' : 'warning',
           title: `Savings rate: ${savingsRate.toFixed(1)}%`,
           detail: `Kept ${fmtINRCompact(netCashFlow)} before investments (${fmtINRCompact(totalInvestment)}) and debt (${fmtINRCompact(totalDebt)}).`,
+        });
+      }
+      if (totalCardPayments > 0) {
+        insights.push({
+          tone: 'info',
+          title: `Card debt cleared: ${fmtINRCompact(totalCardPayments)}`,
+          detail: `Paid from bank to credit card(s). Excluded from expenses and debt outflow to avoid double-counting card purchases.`,
         });
       }
       if (expenseBreakdown.items[0]) {

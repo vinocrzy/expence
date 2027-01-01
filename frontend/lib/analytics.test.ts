@@ -10,9 +10,11 @@ import {
   computeCashFlowBreakdown,
   computeCashFlowSummary,
   computeCategoryBreakdown,
+  computeCreditCardPayments,
   computeMonthlyStats,
   computePiggyNetFlow,
   getUnaccountableCategoryIds,
+  isCreditCardPayment,
 } from './analytics';
 import type { Category, Transaction } from './db-types';
 
@@ -205,5 +207,38 @@ describe('dual savings rate and 4-slice cash flow breakdown', () => {
     expect(summary.freeCashFlow).toBe(10000); // 6k piggy + 4k free cash
     expect(summary.freeCashFlow - piggySaved).toBe(4000);
     expect(summary.realSavingsRate).toBeCloseTo(25, 5); // 15k gold + 10k cash (zero double-counting)
+  });
+
+  it('tracks Bank -> Credit Card transfers as card debt cleared without double-counting outflow', () => {
+    const txs: Transaction[] = [
+      { id: 'i1', amount: 100000, type: 'INCOME', date: '2026-12-01T10:00:00Z', accountId: 'bank-1', householdId: 'h1' },
+      // Spend ₹15,000 on credit card
+      { id: 'e1', amount: 15000, type: 'EXPENSE', date: '2026-12-05T10:00:00Z', accountId: 'cc-1', householdId: 'h1' },
+      // Transfer ₹15,000 from bank to credit card (bill payment / debt clearing)
+      { id: 'p1', amount: 15000, type: 'TRANSFER', date: '2026-12-15T10:00:00Z', accountId: 'bank-1', transferAccountId: 'cc-1', householdId: 'h1' },
+      // Transfer ₹5,000 from bank to another bank (internal transfer)
+      { id: 't1', amount: 5000, type: 'TRANSFER', date: '2026-12-16T10:00:00Z', accountId: 'bank-1', transferAccountId: 'bank-2', householdId: 'h1' },
+    ];
+    const cardIds = new Set(['cc-1']);
+
+    expect(isCreditCardPayment(txs[2], cardIds)).toBe(true);
+    expect(isCreditCardPayment(txs[3], cardIds)).toBe(false);
+    expect(isCreditCardPayment(txs[1], cardIds)).toBe(false);
+    expect(computeCreditCardPayments(txs, cardIds)).toBe(15000);
+
+    const summary = computeCashFlowSummary(
+      txs,
+      new Date('2026-12-01T00:00:00Z'),
+      new Date('2026-12-31T23:59:59Z'),
+      cardIds,
+    );
+
+    expect(summary.totalExpense).toBe(15000);
+    expect(summary.totalDebt).toBe(0);
+    expect(summary.creditCardPayments).toBe(15000);
+    // Outflow stays ₹15,000 (card spend counted once; bill payment not double-counted)
+    expect(summary.totalOutflow).toBe(15000);
+    expect(summary.freeCashFlow).toBe(85000);
+    expect(summary.realSavingsRate).toBeCloseTo(85, 5);
   });
 });

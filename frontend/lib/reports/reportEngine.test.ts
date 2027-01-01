@@ -331,6 +331,25 @@ describe('reportEngine', () => {
     expect(card.opening).toBe(-19000);
   });
 
+  it('distinguishes bank-to-card transfers as Card Payment (Debt Cleared) without double-counting', () => {
+    const report = buildReport(
+      'CONSOLIDATED',
+      { startDate: '2026-11-01', endDate: '2026-11-30' },
+      baseDataset
+    );
+    const ledger = report.tables.find((t) => t.id === 'ledger')!;
+    const ccRow = ledger.rows.find((r) => r.id === 'tx-cc-bill')!;
+    const cashRow = ledger.rows.find((r) => r.id === 'tx-transfer-cash')!;
+
+    expect(ccRow.category).toBe('Card Payment (Debt Cleared)');
+    expect(ccRow.type).toBe('CARD PAYMENT');
+    expect(cashRow.category).toBe('Transfer');
+    expect(cashRow.type).toBe('TRANSFER');
+    expect(report.insights.some((i) => i.title.includes('Card debt cleared: ₹10,000'))).toBe(true);
+    // Expense KPI excludes the ₹10,000 bill payment (20000 rent + 2000 food split + 8000 Goa = 30000)
+    expect(report.kpis.find((k) => k.id === 'expense')?.value).toBe(30000);
+  });
+
   it('computes live Budget vs Actual using transactions instead of stale totalSpent', () => {
     const report = buildReport(
       'BUDGET_VS_ACTUAL',

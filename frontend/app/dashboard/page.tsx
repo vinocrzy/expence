@@ -151,9 +151,14 @@ export default function DashboardPage() {
     [loans]
   );
 
+  const creditCardIds = useMemo(
+    () => new Set(creditCards.map((c) => c.id)),
+    [creditCards]
+  );
+
   const cashFlow = useMemo(
-    () => computeCashFlowSummary(trendTransactions, startOfTrend, endOfTrend),
-    [trendTransactions, startOfTrend, endOfTrend]
+    () => computeCashFlowSummary(trendTransactions, startOfTrend, endOfTrend, creditCardIds),
+    [trendTransactions, startOfTrend, endOfTrend, creditCardIds]
   );
 
   const piggySaved30D = useMemo(
@@ -292,6 +297,7 @@ export default function DashboardPage() {
             debt={cashFlow.totalDebt}
             investment={cashFlow.totalInvestment}
             piggySaved={piggySaved30D}
+            creditCardPayments={cashFlow.creditCardPayments}
             title="30-Day Money Allocation"
             subtitle="Income split into Living Expenses, Debt Repayments, Investments, Piggy Bank & Free Cash"
             compact
@@ -567,7 +573,15 @@ export default function DashboardPage() {
             setSelectedTransaction(null);
           }}
           initialData={selectedTransaction}
-          accounts={accounts}
+          accounts={[
+            ...accounts,
+            ...creditCards.map((cc) => ({
+              id: cc.id,
+              name: cc.name || cc.bankName || 'Credit Card',
+              currency: 'INR',
+              type: 'CREDIT_CARD',
+            })),
+          ]}
           onSubmit={handleUpdateTransaction}
           recentTransactions={transactions}
         />

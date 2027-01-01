@@ -14,6 +14,7 @@ import {
   ArrowRight,
   CheckCircle2,
   Calendar,
+  HandCoins,
 } from 'lucide-react';
 import { Category, Transaction, TransactionSplit } from '../lib/db-types';
 import { categoryService, transactionService, budgetService, getHouseholdId } from '../lib/localdb-services';
@@ -47,6 +48,7 @@ interface Account {
   id: string;
   name: string;
   currency: string;
+  type?: string;
   isPiggyBank?: boolean;
 }
 
@@ -174,6 +176,13 @@ function TransactionModal({
   // Virtual Pantry live capture
   const [aiPantryItems, setAiPantryItems] = useState<ExtractedPantryItem[] | null>(null);
   const [syncToPantry, setSyncToPantry] = useState(true);
+
+  const isCardPaymentTransfer = useMemo(
+    () =>
+      type === 'TRANSFER' &&
+      accounts.find((a) => a.id === transferAccountId)?.type === 'CREDIT_CARD',
+    [type, transferAccountId, accounts],
+  );
 
   const activeTypeMeta = useMemo(
     () => TX_TYPES.find((t) => t.value === type) || TX_TYPES[0],
@@ -979,7 +988,7 @@ function TransactionModal({
                           .filter((a) => a.id !== accountId)
                           .map((acc) => ({
                             value: acc.id,
-                            label: `${acc.name} (${acc.currency})${acc.isPiggyBank ? ' · Piggy' : ''}`,
+                            label: `${acc.name} (${acc.currency})${acc.type === 'CREDIT_CARD' ? ' · Card' : ''}${acc.isPiggyBank ? ' · Piggy' : ''}`,
                           }))}
                         className={`w-full px-3 py-2.5 bg-black/45 border border-white/10 rounded-xl text-sm text-white focus:outline-none focus:border-blue-500/60 ${
                           isEditMode ? 'opacity-50 cursor-not-allowed' : ''
@@ -987,6 +996,13 @@ function TransactionModal({
                       />
                     </div>
                   </div>
+
+                  {isCardPaymentTransfer && (
+                    <p className="flex items-start gap-2 text-xs text-purple-200 bg-purple-500/10 border border-purple-500/25 rounded-xl px-3 py-2">
+                      <HandCoins className="w-4 h-4 shrink-0 mt-0.5 text-purple-400" />
+                      Credit card debt clearing — lowers card due & bank balance without double-counting expenses.
+                    </p>
+                  )}
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div className="space-y-1.5">
@@ -1044,6 +1060,13 @@ function TransactionModal({
                   </div>
 
                   {/* Account + Date balanced 2-col row */}
+                  {isCardPaymentTransfer && (
+                    <p className="flex items-start gap-2 text-xs text-purple-200 bg-purple-500/10 border border-purple-500/25 rounded-xl px-3 py-2">
+                      <HandCoins className="w-4 h-4 shrink-0 mt-0.5 text-purple-400" />
+                      Credit card debt clearing — lowers card due & bank balance without double-counting expenses.
+                    </p>
+                  )}
+
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div className="space-y-1.5">
                       <label className="text-[10px] font-bold uppercase tracking-wider text-gray-400">
@@ -1251,8 +1274,8 @@ function TransactionModal({
                 : isEditMode
                   ? 'Save Changes'
                   : effectiveAmountDisplay
-                    ? `Save ${activeTypeMeta.label} · ${effectiveAmountDisplay}`
-                    : `Save ${activeTypeMeta.label}`}
+                    ? `Save ${isCardPaymentTransfer ? 'Card Payment' : activeTypeMeta.label} · ${effectiveAmountDisplay}`
+                    : `Save ${isCardPaymentTransfer ? 'Card Payment' : activeTypeMeta.label}`}
             </button>
           </div>
         </form>

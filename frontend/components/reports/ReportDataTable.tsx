@@ -57,7 +57,7 @@ function renderCellContent(value: ReportCellValue, col: ReportColumn) {
         ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/20'
         : upper === 'NEAR LIMIT' || upper === 'WARNING' || upper === 'LIABILITY' || upper === 'DEBT' || upper === 'STCG'
         ? 'bg-amber-500/15 text-amber-300 border-amber-500/20'
-        : upper === 'INVESTMENT' || upper === 'TRANSFER' || upper === 'EVENT'
+        : upper === 'INVESTMENT' || upper === 'TRANSFER' || upper === 'CARD PAYMENT' || upper === 'EVENT'
         ? 'bg-purple-500/15 text-purple-300 border-purple-500/20'
         : 'bg-white/5 text-gray-300 border-white/10';
     return (

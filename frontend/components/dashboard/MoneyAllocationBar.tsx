@@ -9,6 +9,8 @@ export interface MoneyAllocationBarProps {
   investment: number;
   /** Net cash moved into the piggy bank account in this period (already part of Cash Saved). */
   piggySaved?: number;
+  /** Bank -> Credit Card transfers (debt cleared). Shown as info only; excluded from outflow to avoid double-counting. */
+  creditCardPayments?: number;
   title?: string;
   subtitle?: string;
   compact?: boolean;
@@ -30,6 +32,7 @@ export default function MoneyAllocationBar({
   debt,
   investment,
   piggySaved = 0,
+  creditCardPayments = 0,
   title = 'Money Allocation',
   subtitle = 'Every rupee of income split into Living, Debt, Wealth & Cash Saved',
   compact = false,
@@ -214,6 +217,21 @@ export default function MoneyAllocationBar({
           </div>
         ))}
       </div>
+
+      {creditCardPayments > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-white/5 text-[11px] text-gray-400">
+          <span className="flex items-center gap-1.5">
+            <span className="w-2 h-2 rounded-full bg-purple-400 shrink-0" />
+            Card debt cleared:{' '}
+            <span className="font-mono font-bold text-purple-300 tabular-nums">
+              {fmtINR(creditCardPayments)}
+            </span>
+          </span>
+          <span className="text-gray-500">
+            Excluded from outflow (card purchases already counted)
+          </span>
+        </div>
+      )}
     </div>
   );
 }

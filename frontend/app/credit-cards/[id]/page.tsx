@@ -50,7 +50,6 @@ export default function CreditCardDetailsPage({ params }: { params: Promise<{ id
   // Transaction Modal State
   const [isTransactionModalOpen, setIsTransactionModalOpen] = useState(false);
   const [transactionInitialData, setTransactionInitialData] = useState<any>(null);
-  const [pendingPaymentUpdate, setPendingPaymentUpdate] = useState<{amount: number} | null>(null);
 
   useEffect(() => {
     fetchData();
@@ -102,18 +101,15 @@ export default function CreditCardDetailsPage({ params }: { params: Promise<{ id
       const { amount, sourceAccountId, date, recordTransaction } = data;
       
       if (recordTransaction) {
-          // Close Payment Modal first? Or keep open? Usually close.
           setIsPaymentOpen(false);
-
-           setTransactionInitialData({
+          setTransactionInitialData({
               amount: amount,
               description: `Bill Payment for ${card.bankName || ''} ${card.name}`.trim(),
-              categoryId: '', 
-              accountId: sourceAccountId, 
+              accountId: sourceAccountId,
+              transferAccountId: card.id,
               date: date,
-                type: 'DEBT'
+              type: 'TRANSFER',
           });
-          setPendingPaymentUpdate({ amount });
           setIsTransactionModalOpen(true);
       } else {
           await creditCardService.recordPayment(card.id, amount);
@@ -123,11 +119,8 @@ export default function CreditCardDetailsPage({ params }: { params: Promise<{ id
   };
   
   const handleTransactionSuccess = async () => {
-      if (pendingPaymentUpdate && card) {
-          await creditCardService.recordPayment(card.id, pendingPaymentUpdate.amount);
-          await fetchData();
-          setPendingPaymentUpdate(null);
-      }
+      // transactionService.create already applies the TRANSFER to the card's outstanding balance.
+      await fetchData();
   };
 
   const handleEditSubmit = async (data: Partial<CreditCard>) => {
@@ -563,7 +556,17 @@ export default function CreditCardDetailsPage({ params }: { params: Promise<{ id
                 onClose={() => setIsTransactionModalOpen(false)}
                 initialData={transactionInitialData}
                 onSuccess={handleTransactionSuccess}
-                accounts={accounts}
+                accounts={[
+                  ...accounts,
+                  ...(card
+                    ? [{
+                        id: card.id,
+                        name: `${card.bankName ? `${card.bankName} ` : ''}${card.name}`.trim(),
+                        currency: 'INR',
+                        type: 'CREDIT_CARD',
+                      }]
+                    : []),
+                ]}
              />
         )}
       </main>

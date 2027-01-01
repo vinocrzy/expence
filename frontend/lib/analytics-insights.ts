@@ -29,7 +29,11 @@ import type {
   Budget,
   HouseholdSettings,
 } from './db-types';
-import { computeCashFlowBreakdown, getUnaccountableCategoryIds } from './analytics';
+import {
+  computeCashFlowBreakdown,
+  computeCreditCardPayments,
+  getUnaccountableCategoryIds,
+} from './analytics';
 import { getBudgetPeriodWindow, calculateBudgetSpent } from './budget-engine';
 import type { StockTransaction, Holding } from './portfolio/types';
 
@@ -65,6 +69,8 @@ export interface PeriodSummary {
   expense: number;
   investment: number;
   debt: number;
+  /** Bank -> Credit Card transfers (debt cleared). Excluded from totalOutflow to avoid double-counting card expenses. */
+  creditCardPayments: number;
   totalOutflow: number;
   /** Cash left after living expenses, debt repayments, and investments */
   freeCashFlow: number;
@@ -522,7 +528,8 @@ function computeSummaryForSlice(
   categoryLookup: Map<string, Category>,
   categoryFilterSet: Set<string> | null,
   rangeEnd: Date,
-  now: Date
+  now: Date,
+  creditCardIds?: ReadonlySet<string>
 ): PeriodSummary {
   let income = 0;
   let expense = 0;
@@ -531,6 +538,7 @@ function computeSummaryForSlice(
   let incomeTxCount = 0;
   const expenseAmounts: number[] = [];
   const spendDays = new Set<string>();
+  const creditCardPayments = computeCreditCardPayments(txs, creditCardIds);
 
   for (const t of txs) {
     if (t.type === 'TRANSFER') continue;
@@ -583,6 +591,7 @@ function computeSummaryForSlice(
     expense,
     investment,
     debt,
+    creditCardPayments,
     totalOutflow: breakdown.totalOutflow,
     freeCashFlow: breakdown.freeCashFlow,
     cashSavingsRate: breakdown.cashSavingsRate,
@@ -675,6 +684,8 @@ export function computeDeepAnalytics({
     })
     .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
 
+  const creditCardIds = new Set(creditCards.map((c) => c.id));
+
   // 1. Summary & Deltas
   const summary = computeSummaryForSlice(
     currentTxs,
@@ -683,7 +694,8 @@ export function computeDeepAnalytics({
     categoryLookup,
     categoryFilterSet,
     window.end,
-    now
+    now,
+    creditCardIds
   );
 
   const prevDays =
@@ -700,7 +712,8 @@ export function computeDeepAnalytics({
           categoryLookup,
           categoryFilterSet,
           window.prevEnd,
-          now
+          now,
+          creditCardIds
         )
       : null;
 

@@ -473,6 +473,36 @@ export function computePiggyNetFlow(
 }
 
 /**
+ * True when a TRANSFER moves money into a credit card (paying down card debt
+ * rather than transferring between liquid bank/cash accounts).
+ */
+export function isCreditCardPayment(
+  tx: Pick<Transaction, 'type' | 'transferAccountId'>,
+  creditCardIds?: ReadonlySet<string> | string[],
+): boolean {
+  if (tx.type !== 'TRANSFER' || !tx.transferAccountId || !creditCardIds) return false;
+  return Array.isArray(creditCardIds)
+    ? creditCardIds.includes(tx.transferAccountId)
+    : creditCardIds.has(tx.transferAccountId);
+}
+
+/**
+ * Total credit card debt cleared via Bank -> Credit Card transfers in the given transactions.
+ * Kept separate from totalOutflow / totalDebt so card purchases aren't double-counted.
+ */
+export function computeCreditCardPayments(
+  transactions: Transaction[],
+  creditCardIds?: ReadonlySet<string> | string[],
+): number {
+  if (!creditCardIds) return 0;
+  const idSet = creditCardIds instanceof Set ? creditCardIds : new Set(creditCardIds);
+  if (idSet.size === 0) return 0;
+  return transactions
+    .filter((tx) => isCreditCardPayment(tx, idSet))
+    .reduce((sum, tx) => sum + tx.amount, 0);
+}
+
+/**
  * Get cash flow summary
  */
 export interface CashFlowSummary {
@@ -480,6 +510,8 @@ export interface CashFlowSummary {
   totalExpense: number;
   totalInvestment: number;
   totalDebt: number;
+  /** Bank -> Credit Card transfers (debt cleared). Excluded from totalOutflow to avoid double-counting card expenses. */
+  creditCardPayments: number;
   totalOutflow: number;
   /** Cash left after expense, debt, and investment */
   freeCashFlow: number;
@@ -505,7 +537,8 @@ export interface CashFlowSummary {
 export function computeCashFlowSummary(
   transactions: Transaction[],
   startDate: Date,
-  endDate: Date
+  endDate: Date,
+  creditCardIds?: ReadonlySet<string> | string[],
 ): CashFlowSummary {
   const income = transactions
     .filter(t => t.type === 'INCOME')
@@ -519,6 +552,7 @@ export function computeCashFlowSummary(
   const debt = transactions
     .filter(t => t.type === 'DEBT')
     .reduce((sum, t) => sum + t.amount, 0);
+  const creditCardPayments = computeCreditCardPayments(transactions, creditCardIds);
 
   const breakdown = computeCashFlowBreakdown(income, expense, investment, debt);
   const days = Math.ceil((endDate.getTime() - startDate.getTime()) / (1000 * 60 * 60 * 24));
@@ -528,6 +562,7 @@ export function computeCashFlowSummary(
     totalExpense: expense,
     totalInvestment: investment,
     totalDebt: debt,
+    creditCardPayments,
     totalOutflow: breakdown.totalOutflow,
     freeCashFlow: breakdown.freeCashFlow,
     cashSavingsRate: breakdown.cashSavingsRate,

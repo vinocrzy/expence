@@ -32,8 +32,11 @@ export function TransactionCard({
   const [isExpanded, setIsExpanded] = useState(false)
   const [isMenuOpen, setIsMenuOpen] = useState(false)
 
+  const isCardPayment = transaction.type === 'TRANSFER' && destinationAccount?.type === 'CREDIT_CARD'
+
   // Icon Logic
   const getIcon = (type: string) => {
+    if (isCardPayment) return <HandCoins className="h-5 w-5 text-purple-400" />
     switch (type) {
       case 'INCOME': return <ArrowDownLeft className="h-5 w-5 text-emerald-400" />
       case 'EXPENSE': return <ArrowUpRight className="h-5 w-5 text-rose-400" />
@@ -46,6 +49,7 @@ export function TransactionCard({
 
   // Amount Color Logic
   const getAmountColor = (type: string) => {
+    if (isCardPayment) return "text-purple-400"
     switch (type) {
       case 'INCOME': return "text-emerald-400"
       case 'EXPENSE': return "text-white" // Standard white for expense in dark mode often looks cleaner
@@ -58,7 +62,9 @@ export function TransactionCard({
 
   const isSplit = Boolean(transaction.isSplit && transaction.splits?.length)
   const displayCategory = transaction.type === 'TRANSFER' 
-    ? (destinationAccount ? `Transfer to ${destinationAccount.name}` : 'Transfer')
+    ? (isCardPayment
+        ? `Card Payment · ${destinationAccount.name}`
+        : (destinationAccount ? `Transfer to ${destinationAccount.name}` : 'Transfer'))
     : (isSplit ? getSplitPreviewLabel(transaction.splits, categories, 2) : (category?.name || 'Uncategorized'));
   const currency = accountCurrency || account?.currency || '₹'
 
@@ -79,9 +85,9 @@ export function TransactionCard({
             "bg-white/5 border border-white/5", // Subtle glass effect
             transaction.type === 'INCOME' && "bg-emerald-500/10 border-emerald-500/20",
             transaction.type === 'EXPENSE' && "bg-rose-500/10 border-rose-500/20",
-            transaction.type === 'TRANSFER' && "bg-blue-500/10 border-blue-500/20",
+            transaction.type === 'TRANSFER' && !isCardPayment && "bg-blue-500/10 border-blue-500/20",
             transaction.type === 'INVESTMENT' && "bg-amber-500/10 border-amber-500/20",
-            transaction.type === 'DEBT' && "bg-purple-500/10 border-purple-500/20"
+            (transaction.type === 'DEBT' || isCardPayment) && "bg-purple-500/10 border-purple-500/20"
         )}>
             {getIcon(transaction.type)}
         </div>
@@ -97,7 +103,7 @@ export function TransactionCard({
                     "text-[17px] font-bold font-mono tracking-tight whitespace-nowrap",
                     getAmountColor(transaction.type)
                 )}>
-                    {transaction.type === 'EXPENSE' || transaction.type === 'INVESTMENT' || transaction.type === 'DEBT' ? '-' : '+'}
+                    {transaction.type === 'EXPENSE' || transaction.type === 'INVESTMENT' || transaction.type === 'DEBT' || isCardPayment ? '-' : '+'}
                     {currency} {Number(transaction.amount).toLocaleString()}
                 </span>
             </div>
@@ -111,7 +117,14 @@ export function TransactionCard({
                         {!isSplit && category?.color && transaction.type !== 'TRANSFER' && (
                             <div className="w-1.5 h-1.5 rounded-full" style={{ backgroundColor: category.color }} />
                         )}
-                        <span className={cn("truncate", isSplit && "text-indigo-400 font-medium", transaction.type === 'TRANSFER' && "text-blue-400")}>
+                        <span
+                            className={cn(
+                                "truncate",
+                                isSplit && "text-indigo-400 font-medium",
+                                transaction.type === 'TRANSFER' && (isCardPayment ? "text-purple-400 font-medium" : "text-blue-400")
+                            )}
+                            title={isCardPayment ? "Clears credit card debt without double-counting expenses" : undefined}
+                        >
                             {displayCategory}
                         </span>
                         {isSplit && <ChevronDown className={cn("h-3 w-3 text-indigo-400 transition-transform", isExpanded && "rotate-180")} />}
